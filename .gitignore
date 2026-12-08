@@ -1,0 +1,12 @@
+build/
+dist/
+packages/
+*.obj
+*.pdb
+*.sys
+*.cat
+*.cer
+*.pfx
+*.exe
+*.zip
+.DS_Store

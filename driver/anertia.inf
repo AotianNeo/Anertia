@@ -1,0 +1,73 @@
+;
+; Anertia — Automatic Mechanical HDD Accelerator (Boot-Start Volume Upper Filter)
+; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-25H2) x64
+; Supports WinPE offline injection via DISM /Image:C:\ /Add-Driver /ForceUnsigned
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Volume
+ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
+Provider    = %ProviderName%
+DriverVer   = 12/09/2026,1.0.0.0
+CatalogFile = anertia.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir       = 12
+Anertia_CopyFiles  = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+anertia.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Anertia_Models,NTamd64
+
+[Anertia_Models.NTamd64]
+%Anertia.DeviceDesc% = Anertia_Install, STORAGE\Volume
+
+[Anertia_Install.NT]
+Include   = volume.inf
+Needs     = volume_install
+CopyFiles = Anertia_CopyFiles
+
+[Anertia_Install.NT.HW]
+Include = volume.inf
+Needs   = volume_install.HW
+AddReg  = Anertia_HW_AddReg
+
+[Anertia_HW_AddReg]
+HKR,,"UpperFilters",0x00010008,"Anertia"
+
+[Anertia_Install.NT.Services]
+Include    = volume.inf
+Needs      = volume_install.Services
+AddService = Anertia,,Anertia_Service_Inst
+
+[Anertia_CopyFiles]
+anertia.sys,,,0x00004000
+
+[Anertia_Service_Inst]
+DisplayName    = %Anertia.ServiceDesc%
+ServiceType    = 1              ; SERVICE_KERNEL_DRIVER
+StartType      = 0              ; SERVICE_BOOT_START (loads Phase 0 before OS C:\ mount)
+ErrorControl   = 1              ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\anertia.sys
+LoadOrderGroup = "PnP Filter"
+AddReg         = Anertia_Params_AddReg
+
+[Anertia_Params_AddReg]
+HKR,"Parameters","DeferWriteMs",0x00010001,15000
+HKR,"Parameters","MaxRamMB",0x00010001,0
+HKR,"Parameters","MinRamMB",0x00010001,0
+HKR,"Parameters","HonorAppFlush",0x00010001,0
+
+[Strings]
+ProviderName          = "Anertia Project"
+ManufacturerName      = "Anertia Project"
+DiskName              = "Anertia HDD Accelerator Driver Package"
+Anertia.DeviceDesc  = "Anertia Accelerated Storage Volume"
+Anertia.ServiceDesc = "Anertia HDD Volume Accelerator Driver"

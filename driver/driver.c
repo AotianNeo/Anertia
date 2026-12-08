@@ -1,0 +1,460 @@
+#include "anertia_drv.h"
+
+IC_GLOBALS g_Ic;
+
+/* ==================== Global Volume Registry ==================== */
+
+void IcRegisterVolume(IC_VOLUME_EXT *Ext) {
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    Ext->VolumeId = ++g_Ic.NextVolumeId;
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        if (g_Ic.Volumes[i] == NULL) {
+            g_Ic.Volumes[i] = Ext;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+}
+
+void IcUnregisterVolume(IC_VOLUME_EXT *Ext) {
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        if (g_Ic.Volumes[i] == Ext) {
+            g_Ic.Volumes[i] = NULL;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+}
+
+IC_VOLUME_EXT *IcFindVolumeByIdLocked(ULONG VolumeId) {
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        if (g_Ic.Volumes[i] != NULL && g_Ic.Volumes[i]->VolumeId == VolumeId) {
+            return g_Ic.Volumes[i];
+        }
+    }
+    return NULL;
+}
+
+/* ==================== Standard WDM Forward Helpers ==================== */
+
+NTSTATUS IcPassThroughIrp(PDEVICE_OBJECT LowerDevice, PIRP Irp) {
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(LowerDevice, Irp);
+}
+
+static NTSTATUS IcSyncForwardCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+NTSTATUS IcForwardIrpSync(PDEVICE_OBJECT LowerDevice, PIRP Irp) {
+    KEVENT evt;
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, IcSyncForwardCompletion, &evt, TRUE, TRUE, TRUE);
+    NTSTATUS st = IoCallDriver(LowerDevice, Irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        st = Irp->IoStatus.Status;
+    }
+    return st;
+}
+
+/* ==================== Idempotent Anti-Double-Attach Check ==================== */
+
+static BOOLEAN IsDriverAlreadyAttached(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject) {
+    PDEVICE_OBJECT cur = IoGetAttachedDeviceReference(PhysicalDeviceObject);
+    BOOLEAN found = FALSE;
+    while (cur != NULL) {
+        if (cur->DriverObject == DriverObject) {
+            found = TRUE;
+            ObDereferenceObject(cur);
+            break;
+        }
+        PDEVICE_OBJECT lower = IoGetLowerDeviceObject(cur);
+        ObDereferenceObject(cur);
+        cur = lower;
+    }
+    return found;
+}
+
+/* ==================== PnP AddDevice ==================== */
+
+static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject) {
+    /* Guard against double attachment if both Class UpperFilters and Device UpperFilters are configured */
+    if (IsDriverAlreadyAttached(DriverObject, PhysicalDeviceObject)) {
+        return STATUS_SUCCESS;
+    }
+
+    PDEVICE_OBJECT filterDev = NULL;
+    NTSTATUS st = IoCreateDevice(
+        DriverObject,
+        sizeof(IC_VOLUME_EXT),
+        NULL,
+        FILE_DEVICE_DISK,
+        FILE_DEVICE_SECURE_OPEN,
+        FALSE,
+        &filterDev
+    );
+    if (!NT_SUCCESS(st)) return st;
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)filterDev->DeviceExtension;
+    RtlZeroMemory(ext, sizeof(*ext));
+    ext->Common.Magic           = IC_DEV_MAGIC_VOL;
+    ext->Common.IsControlDevice = FALSE;
+    ext->Self                   = filterDev;
+    ext->PhysicalDeviceObject   = PhysicalDeviceObject;
+
+    KeInitializeSpinLock(&ext->QueueLock);
+    InitializeListHead(&ext->ReadQueue);
+    InitializeListHead(&ext->WriteQueue);
+    InitializeListHead(&ext->CmdQueue);
+    KeInitializeEvent(&ext->WorkEvent, NotificationEvent, FALSE);
+    IoInitializeRemoveLock(&ext->RemoveLock, IC_DRV_POOL_TAG, 0, 0);
+
+    ext->LowerDeviceObject = IoAttachDeviceToDeviceStack(filterDev, PhysicalDeviceObject);
+    if (ext->LowerDeviceObject == NULL) {
+        IoDeleteDevice(filterDev);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    filterDev->DeviceType = ext->LowerDeviceObject->DeviceType;
+    filterDev->Characteristics = ext->LowerDeviceObject->Characteristics;
+    filterDev->Flags |= ext->LowerDeviceObject->Flags & (DO_DIRECT_IO | DO_BUFFERED_IO | DO_POWER_PAGABLE);
+    filterDev->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    IcRegisterVolume(ext);
+    return STATUS_SUCCESS;
+}
+
+/* ==================== IRP_MJ_CREATE / CLOSE / CLEANUP / DEFAULT ==================== */
+
+static NTSTATUS AnertiaDispatchDefault(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
+    if (common->IsControlDevice) {
+        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        NTSTATUS st = (sp->MajorFunction == IRP_MJ_CREATE ||
+                       sp->MajorFunction == IRP_MJ_CLOSE ||
+                       sp->MajorFunction == IRP_MJ_CLEANUP)
+                      ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Status = st;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return st;
+    }
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLock(&ext->RemoveLock, Irp);
+    if (!NT_SUCCESS(rl)) {
+        Irp->IoStatus.Status = rl;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return rl;
+    }
+    NTSTATUS st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+    IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+    return st;
+}
+
+/* ==================== IRP_MJ_DEVICE_CONTROL ==================== */
+
+static NTSTATUS AnertiaDispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
+    if (common->IsControlDevice) {
+        return IcDispatchControlIoctl(DeviceObject, Irp);
+    }
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLock(&ext->RemoveLock, Irp);
+    if (!NT_SUCCESS(rl)) {
+        Irp->IoStatus.Status = rl;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return rl;
+    }
+
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+
+    /* Flush all dirty writes cleanly before volume lock / dismount / offline! */
+    if ((code == IOCTL_VOLUME_OFFLINE || code == FSCTL_LOCK_VOLUME || code == FSCTL_DISMOUNT_VOLUME) &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
+        (void)IcFlushVolumeSync(ext, TRUE);
+    }
+
+    NTSTATUS st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+    IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+    return st;
+}
+
+/* ==================== IRP_MJ_PNP (Start, UsageNotification, Remove) ==================== */
+
+static NTSTATUS AnertiaHandleUsageNotification(IC_VOLUME_EXT *Ext, PIRP Irp) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    DEVICE_USAGE_NOTIFICATION_TYPE usageType = sp->Parameters.UsageNotification.Type;
+    BOOLEAN inPath = sp->Parameters.UsageNotification.InPath;
+
+    BOOLEAN clearedPageable = FALSE;
+    if (inPath && (Ext->Self->Flags & DO_POWER_PAGABLE)) {
+        Ext->Self->Flags &= ~DO_POWER_PAGABLE;
+        clearedPageable = TRUE;
+    }
+
+    NTSTATUS st = IcForwardIrpSync(Ext->LowerDeviceObject, Irp);
+    if (NT_SUCCESS(st)) {
+        if (usageType == DeviceUsageTypePaging) {
+            if (inPath) InterlockedIncrement(&Ext->PagingCount);
+            else InterlockedDecrement(&Ext->PagingCount);
+        } else if (usageType == DeviceUsageTypeHibernation) {
+            if (inPath) InterlockedIncrement(&Ext->HibernationCount);
+            else InterlockedDecrement(&Ext->HibernationCount);
+        } else if (usageType == DeviceUsageTypeDumpFile) {
+            if (inPath) InterlockedIncrement(&Ext->DumpCount);
+            else InterlockedDecrement(&Ext->DumpCount);
+        }
+
+        if (Ext->PagingCount == 0 && Ext->HibernationCount == 0 && Ext->DumpCount == 0 &&
+            (Ext->LowerDeviceObject->Flags & DO_POWER_PAGABLE)) {
+            Ext->Self->Flags |= DO_POWER_PAGABLE;
+        }
+    } else if (clearedPageable) {
+        Ext->Self->Flags |= DO_POWER_PAGABLE;
+    }
+
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static NTSTATUS AnertiaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
+    if (common->IsControlDevice) {
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLock(&ext->RemoveLock, Irp);
+    if (!NT_SUCCESS(rl)) {
+        Irp->IoStatus.Status = rl;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return rl;
+    }
+
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    UCHAR minor = sp->MinorFunction;
+    NTSTATUS st;
+
+    switch (minor) {
+        case IRP_MN_START_DEVICE:
+            st = IcForwardIrpSync(ext->LowerDeviceObject, Irp);
+            if (NT_SUCCESS(st)) {
+                (void)IcProbeAndStartVolumeCache(ext);
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+
+        case IRP_MN_DEVICE_USAGE_NOTIFICATION:
+            st = AnertiaHandleUsageNotification(ext, Irp);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+
+        case IRP_MN_QUERY_REMOVE_DEVICE:
+            if (InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
+                (void)IcFlushVolumeSync(ext, TRUE);
+            }
+            st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+
+        case IRP_MN_SURPRISE_REMOVAL:
+            InterlockedExchange(&ext->Removing, 1);
+            IcStopAndCleanupVolumeCache(ext, FALSE);
+            st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+
+        case IRP_MN_REMOVE_DEVICE:
+            InterlockedExchange(&ext->Removing, 1);
+            IcStopAndCleanupVolumeCache(ext, TRUE);
+            IcUnregisterVolume(ext);
+
+            /* Wait for all in-flight IRPs before detaching and deleting device object */
+            IoReleaseRemoveLockAndWait(&ext->RemoveLock, Irp);
+            st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+            IoDetachDevice(ext->LowerDeviceObject);
+            IoDeleteDevice(DeviceObject);
+            return st;
+
+        default:
+            st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+    }
+}
+
+/* ==================== IRP_MJ_POWER & IRP_MJ_SHUTDOWN ==================== */
+
+static NTSTATUS AnertiaDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
+    if (common->IsControlDevice) {
+        PoStartNextPowerIrp(Irp);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLock(&ext->RemoveLock, Irp);
+    if (!NT_SUCCESS(rl)) {
+        PoStartNextPowerIrp(Irp);
+        Irp->IoStatus.Status = rl;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return rl;
+    }
+
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->MinorFunction == IRP_MN_SET_POWER && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
+        if ((sp->Parameters.Power.Type == SystemPowerState &&
+             sp->Parameters.Power.State.SystemState > PowerSystemWorking) ||
+            (sp->Parameters.Power.Type == DevicePowerState &&
+             sp->Parameters.Power.State.DeviceState > PowerDeviceD0)) {
+            /* Guarantee zero unflushed dirty blocks before Sleep / Hibernate / Shutdown! */
+            (void)IcFlushVolumeSync(ext, TRUE);
+        }
+    }
+
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    NTSTATUS st = PoCallDriver(ext->LowerDeviceObject, Irp);
+    IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+    return st;
+}
+
+static NTSTATUS AnertiaDispatchShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
+    if (common->IsControlDevice) {
+        /* System shutdown barrier: flush ALL active HDD caches & destage CoW logs! */
+        IcFlushAllVolumesSync(TRUE);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
+    if (InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
+        (void)IcFlushVolumeSync(ext, TRUE);
+    }
+    return IcPassThroughIrp(ext->LowerDeviceObject, Irp);
+}
+
+/* ==================== DriverUnload & DriverEntry ==================== */
+
+static void AnertiaDriverUnload(PDRIVER_OBJECT DriverObject) {
+    UNREFERENCED_PARAMETER(DriverObject);
+    IcStopMemoryWatcher();
+
+    if (g_Ic.ControlDevice != NULL) {
+        IC_CONTROL_EXT *cext = (IC_CONTROL_EXT *)g_Ic.ControlDevice->DeviceExtension;
+        IoUnregisterShutdownNotification(g_Ic.ControlDevice);
+        if (cext->SymLinkCreated) {
+            UNICODE_STRING dosName;
+            RtlInitUnicodeString(&dosName, ANERTIA_DOS_DEVICE_NAME);
+            IoDeleteSymbolicLink(&dosName);
+        }
+        IoDeleteDevice(g_Ic.ControlDevice);
+        g_Ic.ControlDevice = NULL;
+    }
+
+    if (g_Ic.RegistryPath.Buffer != NULL) {
+        ic_free(g_Ic.RegistryPath.Buffer, IC_DRV_POOL_TAG);
+        g_Ic.RegistryPath.Buffer = NULL;
+    }
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    RtlZeroMemory(&g_Ic, sizeof(g_Ic));
+    g_Ic.DriverObject = DriverObject;
+    ExInitializeFastMutex(&g_Ic.VolumeListLock);
+
+    if (RegistryPath != NULL && RegistryPath->Length > 0) {
+        g_Ic.RegistryPath.Buffer = (PWCH)ic_alloc_zero(RegistryPath->Length + sizeof(WCHAR), IC_DRV_POOL_TAG);
+        if (g_Ic.RegistryPath.Buffer != NULL) {
+            g_Ic.RegistryPath.MaximumLength = (USHORT)(RegistryPath->Length + sizeof(WCHAR));
+            RtlCopyUnicodeString(&g_Ic.RegistryPath, RegistryPath);
+        }
+    }
+
+    g_Ic.TotalPhysicalRamBytes = IcQueryTotalPhysicalRamBytes();
+    IcLoadRegistryParameters(RegistryPath);
+
+    /* Wire all WDM dispatch routines */
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
+        DriverObject->MajorFunction[i] = AnertiaDispatchDefault;
+    }
+    DriverObject->MajorFunction[IRP_MJ_READ]           = IcDispatchReadWriteFlush;
+    DriverObject->MajorFunction[IRP_MJ_WRITE]          = IcDispatchReadWriteFlush;
+    DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS]  = IcDispatchReadWriteFlush;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AnertiaDispatchDeviceControl;
+    DriverObject->MajorFunction[IRP_MJ_PNP]            = AnertiaDispatchPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER]          = AnertiaDispatchPower;
+    DriverObject->MajorFunction[IRP_MJ_SHUTDOWN]       = AnertiaDispatchShutdown;
+    DriverObject->DriverExtension->AddDevice           = AnertiaAddDevice;
+    DriverObject->DriverUnload                         = AnertiaDriverUnload;
+
+    /* Create Admin-only Control Device (\Device\AnertiaCtl -> \\.\Anertia) */
+    UNICODE_STRING ntName;
+    RtlInitUnicodeString(&ntName, ANERTIA_NT_DEVICE_NAME);
+
+    /* SDDL_DEVOBJ_SYS_ALL_ADM_ALL: only SYSTEM and Administrators can open \\.\Anertia! */
+    PDEVICE_OBJECT ctrlDev = NULL;
+    NTSTATUS st = IoCreateDeviceSecure(
+        DriverObject,
+        sizeof(IC_CONTROL_EXT),
+        &ntName,
+        ANERTIA_DEVICE_TYPE,
+        FILE_DEVICE_SECURE_OPEN,
+        FALSE,
+        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
+        NULL,
+        &ctrlDev
+    );
+    if (!NT_SUCCESS(st)) {
+        /* Fallback without wdmsec if needed */
+        st = IoCreateDevice(DriverObject, sizeof(IC_CONTROL_EXT), &ntName,
+                            ANERTIA_DEVICE_TYPE, FILE_DEVICE_SECURE_OPEN, FALSE, &ctrlDev);
+        if (!NT_SUCCESS(st)) {
+            if (g_Ic.RegistryPath.Buffer) ic_free(g_Ic.RegistryPath.Buffer, IC_DRV_POOL_TAG);
+            return st;
+        }
+    }
+
+    IC_CONTROL_EXT *cext = (IC_CONTROL_EXT *)ctrlDev->DeviceExtension;
+    RtlZeroMemory(cext, sizeof(*cext));
+    cext->Common.Magic = IC_DEV_MAGIC_CTRL;
+    cext->Common.IsControlDevice = TRUE;
+    cext->Self = ctrlDev;
+
+    UNICODE_STRING dosName;
+    RtlInitUnicodeString(&dosName, ANERTIA_DOS_DEVICE_NAME);
+    if (NT_SUCCESS(IoCreateSymbolicLink(&dosName, &ntName))) {
+        cext->SymLinkCreated = TRUE;
+    }
+
+    ctrlDev->Flags |= DO_BUFFERED_IO;
+    ctrlDev->Flags &= ~DO_DEVICE_INITIALIZING;
+    g_Ic.ControlDevice = ctrlDev;
+
+    (void)IoRegisterShutdownNotification(ctrlDev);
+    (void)IcStartMemoryWatcher();
+    return STATUS_SUCCESS;
+}

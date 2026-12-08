@@ -1,0 +1,362 @@
+#include "anertia_drv.h"
+
+static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->volume_id        = Ext->VolumeId;
+    Out->disk_number      = Ext->DiskNumber;
+    Out->partition_number = Ext->PartitionNumber;
+    Out->sector_size      = Ext->SectorSize;
+    Out->block_size       = IC_BLOCK_SIZE;
+    Out->volume_bytes     = Ext->VolumeBytes;
+    Out->defer_write_ms   = Ext->DeferWriteMs;
+    Out->max_ram_mb       = Ext->MaxRamMb;
+    Out->min_ram_mb       = Ext->MinRamMb;
+
+    ic_u32 flags = 0;
+    if (Ext->IsRotationalHdd) flags |= IC_VOL_FLAG_ROTATIONAL;
+    if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) flags |= IC_VOL_FLAG_CACHING_ACTIVE;
+    if (Ext->DeferWriteMs > 0) flags |= IC_VOL_FLAG_DEFER_WRITE;
+    if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) flags |= IC_VOL_FLAG_PAUSED;
+    if (InterlockedCompareExchange(&Ext->LowMemShrunk, 0, 0) != 0) flags |= IC_VOL_FLAG_LOW_MEM_SHRINK;
+    if (Ext->CowLog != NULL) flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
+    if (InterlockedCompareExchange(&Ext->PagingCount, 0, 0) > 0) flags |= IC_VOL_FLAG_HAS_PAGING;
+    if (Ext->HonorAppFlush) flags |= IC_VOL_FLAG_HONOR_APP_FLUSH;
+    Out->flags = flags;
+
+    if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0 && Ext->WorkerThreadObj != NULL) {
+        IC_STATS st;
+        RtlZeroMemory(&st, sizeof(st));
+        IC_WORKER_CMD cmd;
+        RtlZeroMemory(&cmd, sizeof(cmd));
+        cmd.Type = IC_CMD_GET_STATS;
+        cmd.OutPtr = &st;
+        if (NT_SUCCESS(IcSubmitWorkerCommandSync(Ext, &cmd))) {
+            Out->cache_budget_bytes      = (ic_u64)st.target_blocks * IC_BLOCK_SIZE;
+            Out->cache_used_bytes        = (ic_u64)st.live_blocks * IC_BLOCK_SIZE;
+            Out->dirty_bytes             = (ic_u64)st.dirty_blocks * IC_BLOCK_SIZE;
+            Out->read_hits               = st.read_hits;
+            Out->read_misses             = st.read_misses;
+            Out->read_partial_hits       = st.read_partial_hits;
+            Out->write_absorbed          = st.write_absorbed;
+            Out->write_coalesced         = st.write_coalesced;
+            Out->write_around_bypass     = st.write_around_bypass;
+            Out->paging_bypass_writes    = st.paging_bypass_writes;
+            Out->elevator_flushes        = st.elevator_flushes;
+            Out->elevator_blocks_flushed = st.elevator_blocks_flushed;
+            Out->cow_segments_written    = st.cow_segments_written;
+            Out->cow_blocks_logged       = st.cow_blocks_logged;
+            Out->cow_blocks_destaged     = st.cow_blocks_destaged;
+            Out->cow_read_hits           = st.cow_read_hits;
+            Out->boot_trace_count        = st.boot_trace_count;
+            if (Ext->CowLog != NULL) Out->flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
+        }
+    }
+}
+
+static IC_VOLUME_EXT *AcquireVolumeById(ULONG VolumeId, PVOID LockTag) {
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    IC_VOLUME_EXT *v = IcFindVolumeByIdLocked(VolumeId);
+    if (v != NULL) {
+        if (!NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, LockTag))) {
+            v = NULL;
+        }
+    }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+    return v;
+}
+
+NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code   = sp->Parameters.DeviceIoControl.IoControlCode;
+    ULONG inLen  = sp->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID buf    = Irp->AssociatedIrp.SystemBuffer;
+
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+
+    switch (code) {
+        case IOCTL_ANERTIA_GET_GLOBAL_STATUS: {
+            if (outLen < sizeof(IC_GLOBAL_STATUS) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_GLOBAL_STATUS gs;
+            RtlZeroMemory(&gs, sizeof(gs));
+            gs.abi_version              = ANERTIA_ABI_VERSION;
+            gs.version_major            = ANERTIA_VERSION_MAJOR;
+            gs.version_minor            = ANERTIA_VERSION_MINOR;
+            gs.version_patch            = ANERTIA_VERSION_PATCH;
+            gs.total_physical_ram_bytes = g_Ic.TotalPhysicalRamBytes;
+            gs.low_memory_events        = (ic_u32)InterlockedCompareExchange(&g_Ic.LowMemoryEvents, 0, 0);
+
+            IC_VOLUME_EXT *snap[IC_MAX_VOLUMES];
+            ULONG n = 0;
+            ExAcquireFastMutex(&g_Ic.VolumeListLock);
+            for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+                if (g_Ic.Volumes[i] != NULL &&
+                    NT_SUCCESS(IoAcquireRemoveLock(&g_Ic.Volumes[i]->RemoveLock, Irp))) {
+                    snap[n++] = g_Ic.Volumes[i];
+                }
+            }
+            ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+            gs.volume_count = n;
+            for (ULONG i = 0; i < n; ++i) {
+                IC_VOLUME_INFO vi;
+                FillVolumeInfo(snap[i], &vi);
+                if (vi.flags & IC_VOL_FLAG_CACHING_ACTIVE) {
+                    gs.active_hdd_volumes++;
+                    gs.total_cache_budget_bytes += vi.cache_budget_bytes;
+                    gs.total_cache_used_bytes   += vi.cache_used_bytes;
+                    gs.total_dirty_bytes        += vi.dirty_bytes;
+                }
+                IoReleaseRemoveLock(&snap[i]->RemoveLock, Irp);
+            }
+            RtlCopyMemory(buf, &gs, sizeof(gs));
+            status = STATUS_SUCCESS;
+            info = sizeof(gs);
+            break;
+        }
+
+        case IOCTL_ANERTIA_LIST_VOLUMES: {
+            if (outLen < sizeof(IC_VOLUME_LIST) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_VOLUME_LIST *vl = (IC_VOLUME_LIST *)buf;
+            RtlZeroMemory(vl, sizeof(*vl));
+
+            IC_VOLUME_EXT *snap[IC_MAX_VOLUMES];
+            ULONG n = 0;
+            ExAcquireFastMutex(&g_Ic.VolumeListLock);
+            for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+                if (g_Ic.Volumes[i] != NULL &&
+                    NT_SUCCESS(IoAcquireRemoveLock(&g_Ic.Volumes[i]->RemoveLock, Irp))) {
+                    snap[n++] = g_Ic.Volumes[i];
+                }
+            }
+            ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+            vl->count = n;
+            for (ULONG i = 0; i < n; ++i) {
+                FillVolumeInfo(snap[i], &vl->volumes[i]);
+                IoReleaseRemoveLock(&snap[i]->RemoveLock, Irp);
+            }
+            status = STATUS_SUCCESS;
+            info = sizeof(*vl);
+            break;
+        }
+
+        case IOCTL_ANERTIA_FLUSH_VOLUME: {
+            if (inLen < sizeof(IC_FLUSH_REQUEST) || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_FLUSH_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            if (req.volume_id == 0xFFFFFFFFu) {
+                IcFlushAllVolumesSync(req.destage_cow != 0);
+                status = STATUS_SUCCESS;
+            } else {
+                IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+                if (v == NULL) {
+                    status = STATUS_NOT_FOUND;
+                } else {
+                    status = IcFlushVolumeSync(v, req.destage_cow != 0);
+                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_ANERTIA_SET_POLICY: {
+            if (inLen < sizeof(IC_POLICY_REQUEST) || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_POLICY_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+
+            IC_VOLUME_EXT *snap[IC_MAX_VOLUMES];
+            ULONG n = 0;
+            ExAcquireFastMutex(&g_Ic.VolumeListLock);
+            for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+                IC_VOLUME_EXT *v = g_Ic.Volumes[i];
+                if (v != NULL && (req.volume_id == 0xFFFFFFFFu || v->VolumeId == req.volume_id)) {
+                    if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, Irp))) {
+                        snap[n++] = v;
+                    }
+                }
+            }
+            ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+            status = (n > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+            for (ULONG i = 0; i < n; ++i) {
+                if (InterlockedCompareExchange(&snap[i]->CachingActive, 0, 0) != 0) {
+                    IC_WORKER_CMD cmd;
+                    RtlZeroMemory(&cmd, sizeof(cmd));
+                    cmd.Type = IC_CMD_SET_POLICY;
+                    cmd.InPtr = &req;
+                    NTSTATUS cst = IcSubmitWorkerCommandSync(snap[i], &cmd);
+                    if (!NT_SUCCESS(cst)) status = cst;
+                }
+                IoReleaseRemoveLock(&snap[i]->RemoveLock, Irp);
+            }
+            break;
+        }
+
+        case IOCTL_ANERTIA_GET_BOOT_TRACE: {
+            if (inLen < sizeof(IC_BOOT_TRACE_REQUEST) || outLen < sizeof(IC_BOOT_TRACE_RESPONSE) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_BOOT_TRACE_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            ULONG maxFit = (outLen - sizeof(IC_BOOT_TRACE_RESPONSE)) / sizeof(ic_u64);
+            ULONG want = (req.max_entries > 0 && req.max_entries < maxFit) ? req.max_entries : maxFit;
+            if (want > IC_MAX_PREFETCH_BLOCKS) want = IC_MAX_PREFETCH_BLOCKS;
+
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_BOOT_TRACE_RESPONSE *resp = (IC_BOOT_TRACE_RESPONSE *)buf;
+            RtlZeroMemory(resp, sizeof(*resp));
+            resp->volume_id = v->VolumeId;
+            resp->block_size = IC_BLOCK_SIZE;
+
+            if (want > 0 && InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0) {
+                IC_WORKER_CMD cmd;
+                RtlZeroMemory(&cmd, sizeof(cmd));
+                cmd.Type = IC_CMD_GET_BOOT_TRACE;
+                cmd.UlongArg1 = want;
+                cmd.OutPtr = (ic_u8 *)buf + sizeof(IC_BOOT_TRACE_RESPONSE);
+                status = IcSubmitWorkerCommandSync(v, &cmd);
+                if (NT_SUCCESS(status)) {
+                    resp->count = cmd.OutCount;
+                    info = sizeof(IC_BOOT_TRACE_RESPONSE) + (ULONG_PTR)cmd.OutCount * sizeof(ic_u64);
+                }
+            } else {
+                status = STATUS_SUCCESS;
+                info = sizeof(IC_BOOT_TRACE_RESPONSE);
+            }
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_PREFETCH_BLOCKS: {
+            if (inLen < sizeof(IC_PREFETCH_REQUEST) || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const IC_PREFETCH_REQUEST *req = (const IC_PREFETCH_REQUEST *)buf;
+            if (req->count == 0 || req->count > IC_MAX_PREFETCH_BLOCKS ||
+                inLen < sizeof(IC_PREFETCH_REQUEST) + req->count * sizeof(ic_u64)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_VOLUME_EXT *v = AcquireVolumeById(req->volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_WORKER_CMD cmd;
+            RtlZeroMemory(&cmd, sizeof(cmd));
+            cmd.Type = IC_CMD_PREFETCH;
+            cmd.InPtr = (const ic_u8 *)buf + sizeof(IC_PREFETCH_REQUEST);
+            cmd.UlongArg1 = req->count;
+            status = IcSubmitWorkerCommandSync(v, &cmd);
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_ATTACH_COW_LOG: {
+            if (inLen < sizeof(IC_COW_ATTACH_REQUEST) || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_COW_ATTACH_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            if (req.extent_count == 0 || req.extent_count > IC_MAX_COW_EXTENTS) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_WORKER_CMD cmd;
+            RtlZeroMemory(&cmd, sizeof(cmd));
+            cmd.Type = IC_CMD_ATTACH_COW;
+            cmd.InPtr = &req;
+            status = IcSubmitWorkerCommandSync(v, &cmd);
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_DETACH_COW_LOG: {
+            if (inLen < sizeof(IC_COW_DETACH_REQUEST) || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_COW_DETACH_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_WORKER_CMD cmd;
+            RtlZeroMemory(&cmd, sizeof(cmd));
+            cmd.Type = IC_CMD_DETACH_COW;
+            cmd.BoolArg1 = (req.flush_before_detach != 0);
+            status = IcSubmitWorkerCommandSync(v, &cmd);
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_HOTPACK_SAVE:
+        case IOCTL_ANERTIA_HOTPACK_LOAD: {
+            if (inLen < sizeof(IC_HOTPACK_REQUEST) || outLen < sizeof(IC_HOTPACK_RESPONSE) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_HOTPACK_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            if (req.extent_count == 0 || req.extent_count > IC_MAX_COW_EXTENTS) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_HOTPACK_RESPONSE resp;
+            RtlZeroMemory(&resp, sizeof(resp));
+            IC_WORKER_CMD cmd;
+            RtlZeroMemory(&cmd, sizeof(cmd));
+            cmd.Type = (code == IOCTL_ANERTIA_HOTPACK_SAVE) ? IC_CMD_HOTPACK_SAVE : IC_CMD_HOTPACK_LOAD;
+            cmd.InPtr = &req;
+            cmd.OutPtr = &resp;
+            status = IcSubmitWorkerCommandSync(v, &cmd);
+            RtlCopyMemory(buf, &resp, sizeof(resp));
+            info = sizeof(resp);
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        default:
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+    }
+
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = info;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
+}

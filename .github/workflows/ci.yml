@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  core-and-go-tests:
+    name: C11 Core Fuzz (ASan/UBSan) & Go Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite
+        run: |
+          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
+            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
+            -o /tmp/test_anertia
+          /tmp/test_anertia
+
+      - name: Run Go Unit Tests & Cross-Compile Check
+        working-directory: cmd
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Verify Pure-English README.md
+        run: |
+          python3 - <<'PY'
+          import re
+          lines = open('README.md', encoding='utf-8').read().splitlines()
+          for idx, line in enumerate(lines, 1):
+              if idx <= 12 and 'README.zh-CN.md' in line:
+                  continue
+              if re.search(r'[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af]', line):
+                  raise SystemExit(f"Non-English CJK found in README.md line {idx}: {line}")
+          print(f"README.md pure-English OK ({len(lines)} lines)")
+          PY
+
+  build-wdk-windows:
+    name: Build Real WDK x64 Kernel Driver & WinPE Package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - uses: NuGet/setup-nuget@v2
+
+      - name: Restore Official Microsoft.Windows.WDK.x64 NuGet
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory packages -NonInteractive
+
+      - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
+        shell: pwsh
+        run: |
+          .\driver\build_wdk.ps1 -OutDir dist\package -WdkPackagesDir packages -DriverVersion 1.0.0.0
+
+      - name: Verify Win10/11 Kernel Imports & Digital Signature
+        shell: pwsh
+        run: |
+          $sys = "dist\package\anertia.sys"
+          $cat = "dist\package\anertia.cat"
+          if (-not (Test-Path $sys) -or -not (Test-Path $cat)) { throw "Missing signed driver output!" }
+          $sigSys = Get-AuthenticodeSignature $sys
+          $sigCat = Get-AuthenticodeSignature $cat
+          Write-Host "anertia.sys Signature Status : $($sigSys.Status) ($($sigSys.SignerCertificate.Subject))"
+          Write-Host "anertia.cat Signature Status : $($sigCat.Status) ($($sigCat.SignerCertificate.Subject))"
+          if (-not $sigSys.SignerCertificate -or -not $sigCat.SignerCertificate) {
+              throw "Driver or catalog is not signed!"
+          }
+
+      - name: Build Go CLI (anertia-ctl.exe) & SCM Service (anertia-svc.exe)
+        shell: pwsh
+        run: |
+          Push-Location cmd
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go test -count=1 ./...
+          go build -ldflags="-s -w" -o ..\dist\package\anertia-ctl.exe .\anertia-ctl
+          go build -ldflags="-s -w" -o ..\dist\package\anertia-svc.exe .\anertia-svc
+          Pop-Location
+
+      - name: Assemble Ready-to-Use WinPE / Windows Bundle
+        shell: pwsh
+        run: |
+          Copy-Item scripts\*.cmd dist\package\
+          Copy-Item README.md, README.zh-CN.md, LICENSE dist\package\
+          Get-ChildItem dist\package | Format-Table Name, Length
+          Compress-Archive -Path dist\package\* -DestinationPath dist\Anertia-win64-pe.zip -Force
+
+      - name: Upload Signed Driver & WinPE Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anertia-win64-pe
+          path: |
+            dist/Anertia-win64-pe.zip
+            dist/package/anertia.sys
+            dist/package/anertia.inf
+            dist/package/anertia.cat
+            dist/package/AnertiaTest.cer
+            dist/package/anertia-ctl.exe
+            dist/package/anertia-svc.exe
