@@ -38,24 +38,23 @@ Write-Host "Using MSVC: $clExe"
 
 # 2. Locate WDK Include / Lib / Tools from NuGet packages (fallback to local Windows Kits)
 $pkgAbs = Join-Path $RootDir $WdkPackagesDir
-$kmIncDir = $null
-$sharedIncDir = $null
-$kmLibDir = $null
+$kmIncDirs = @()
+$sharedIncDirs = @()
+$crtIncDirs = @()
+$kmLibDirs = @()
 $inf2catExe = $null
 $infverifExe = $null
 $signtoolExe = $null
 
 if (Test-Path $pkgAbs) {
-    $kmInc = Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "km" -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } | Select-Object -First 1
-    if ($kmInc) {
-        $kmIncDir = $kmInc.FullName
-        $sharedCand = Join-Path (Split-Path $kmIncDir -Parent) "shared"
-        if (Test-Path $sharedCand) { $sharedIncDir = $sharedCand }
-    }
-    $kmLib = Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "x64" -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "ntoskrnl.lib") } | Select-Object -First 1
-    if ($kmLib) { $kmLibDir = $kmLib.FullName }
+    $kmIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "km" -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } | ForEach-Object { $_.FullName })
+    $sharedIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName })
+    $crtIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "crt" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\km\\crt$" } | ForEach-Object { $_.FullName })
+    $kmLibDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "x64" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\km\\x64$" } | ForEach-Object { $_.FullName })
 
     $inf2catCand = Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($inf2catCand) { $inf2catExe = $inf2catCand.FullName }
@@ -68,12 +67,12 @@ if (Test-Path $pkgAbs) {
     if ($signCand) { $signtoolExe = $signCand.FullName }
 }
 
-# Search Windows Kits for any missing shared headers or SignTool
+# Search Windows Kits for any fallback shared headers or SignTool
 $winKits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-if (-not $sharedIncDir -and (Test-Path $winKits)) {
+if ((@($sharedIncDirs | Where-Object { Test-Path (Join-Path $_ "ntdef.h") }).Count -eq 0) -and (Test-Path $winKits)) {
     $sc = Get-ChildItem -Path (Join-Path $winKits "Include") -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
         Where-Object { Test-Path (Join-Path $_.FullName "ntdef.h") } | Sort-Object FullName -Descending | Select-Object -First 1
-    if ($sc) { $sharedIncDir = $sc.FullName }
+    if ($sc) { $sharedIncDirs += $sc.FullName }
 }
 if (-not $signtoolExe -and (Test-Path $winKits)) {
     $st = Get-ChildItem -Path (Join-Path $winKits "bin") -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
@@ -81,13 +80,13 @@ if (-not $signtoolExe -and (Test-Path $winKits)) {
     if ($st) { $signtoolExe = $st.FullName }
 }
 
-if (-not $kmIncDir -or -not $sharedIncDir -or -not $kmLibDir) {
-    throw "WDK headers/libs not found! kmInc=$kmIncDir sharedInc=$sharedIncDir kmLib=$kmLibDir"
+if ($kmIncDirs.Count -eq 0 -or $sharedIncDirs.Count -eq 0 -or $kmLibDirs.Count -eq 0) {
+    throw "WDK headers/libs not found! kmInc=$($kmIncDirs -join ';') sharedInc=$($sharedIncDirs -join ';') kmLib=$($kmLibDirs -join ';')"
 }
 
-Write-Host "WDK KM Include     : $kmIncDir"
-Write-Host "WDK Shared Include : $sharedIncDir"
-Write-Host "WDK KM Lib x64     : $kmLibDir"
+Write-Host "WDK KM Include     : $($kmIncDirs -join '; ')"
+Write-Host "WDK Shared Include : $($sharedIncDirs -join '; ')"
+Write-Host "WDK KM Lib x64     : $($kmLibDirs -join '; ')"
 Write-Host "Inf2Cat            : $inf2catExe"
 Write-Host "InfVerif           : $infverifExe"
 Write-Host "SignTool           : $signtoolExe"
@@ -104,18 +103,17 @@ $sources = @(
     (Join-Path $RootDir "driver\driver.c")
 )
 
-$crtInc = Join-Path (Split-Path $kmIncDir -Parent) "km\crt"
 $cflags = @(
     "/nologo", "/c", "/kernel", "/W4", "/WX", "/O2", "/Oi", "/GS", "/sdl-",
     "/Zp8", "/Gy", "/Zi", "/Zl",
-    "/D_AMD64_", "/DAMD64", "/D_KERNEL_MODE", "/DWINNT=1",
+    "/D_AMD64_", "/DAMD64", "/DWINNT=1",
     "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000006", # Win10 1809 (RS5) minimum ABI -> runs on ALL Win10 1809+ & Win11!
-    "/DPOOL_NX_OPTIN=1",
-    "/I$kmIncDir",
-    "/I$sharedIncDir",
-    "/I$vcInc"
+    "/DPOOL_NX_OPTIN=1"
 )
-if (Test-Path $crtInc) { $cflags += "/I$crtInc" }
+foreach ($d in $kmIncDirs)     { $cflags += "/I$d" }
+foreach ($d in $sharedIncDirs) { $cflags += "/I$d" }
+foreach ($d in $crtIncDirs)    { $cflags += "/I$d" }
+$cflags += "/I$vcInc"
 
 $objs = @()
 foreach ($src in $sources) {
@@ -143,8 +141,10 @@ $lflags = @(
     "/MERGE:_TEXT=.text;_PAGE=PAGE",
     "/DEBUG:FULL",
     "/PDB:$pdbOut",
-    "/OUT:$sysOut",
-    "/LIBPATH:$kmLibDir",
+    "/OUT:$sysOut"
+)
+foreach ($d in $kmLibDirs) { $lflags += "/LIBPATH:$d" }
+$lflags += @(
     "/LIBPATH:$vcLib",
     "ntoskrnl.lib",
     "hal.lib",

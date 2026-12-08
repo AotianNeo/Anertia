@@ -385,7 +385,7 @@ static void test_cow_crash_recovery(void) {
             for (ic_u32 i = 0; i < n; ++i) {
                 ic_u32 slen = (1u + (ic_u32)(xorshift64(&rng) % 8u)) * 512u;
                 ic_u64 target = (xorshift64(&rng) % ((cow_off - slen) / 512u)) * 512u;
-                for (ic_u32 k = 0; k < slen; ++k) payload[i][k] = (ic_u8)((round * 13 + b * 7 + i + k) & 0xFFu);
+                for (ic_u32 k = 0; k < slen; ++k) payload[i][k] = (ic_u8)(((ic_u32)round * 13u + (ic_u32)b * 7u + i + k) & 0xFFu);
                 slices[i].target_byte_offset = target;
                 slices[i].length_bytes = slen;
                 slices[i].data = payload[i];
