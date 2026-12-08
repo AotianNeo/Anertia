@@ -266,7 +266,7 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             IC_WORKER_CMD cmd;
             RtlZeroMemory(&cmd, sizeof(cmd));
             cmd.Type = IC_CMD_PREFETCH;
-            cmd.InPtr = (const ic_u8 *)buf + sizeof(IC_PREFETCH_REQUEST);
+            cmd.InPtr = (ic_u8 *)buf + sizeof(IC_PREFETCH_REQUEST);
             cmd.UlongArg1 = req->count;
             status = IcSubmitWorkerCommandSync(v, &cmd);
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
