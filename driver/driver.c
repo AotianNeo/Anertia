@@ -67,18 +67,16 @@ NTSTATUS IcForwardIrpSync(PDEVICE_OBJECT LowerDevice, PIRP Irp) {
 /* ==================== Idempotent Anti-Double-Attach Check ==================== */
 
 static BOOLEAN IsDriverAlreadyAttached(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject) {
-    PDEVICE_OBJECT cur = IoGetAttachedDeviceReference(PhysicalDeviceObject);
+    UNREFERENCED_PARAMETER(DriverObject);
     BOOLEAN found = FALSE;
-    while (cur != NULL) {
-        if (cur->DriverObject == DriverObject) {
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        if (g_Ic.Volumes[i] != NULL && g_Ic.Volumes[i]->PhysicalDeviceObject == PhysicalDeviceObject) {
             found = TRUE;
-            ObDereferenceObject(cur);
             break;
         }
-        PDEVICE_OBJECT lower = IoGetLowerDeviceObject(cur);
-        ObDereferenceObject(cur);
-        cur = lower;
     }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
     return found;
 }
 
