@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
+
+	"github.com/AotianNeo/Anertia/internal/ioctl"
 )
 
 var (
@@ -19,6 +22,8 @@ var (
 	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
 	procRegQueryValueEx = advapi32.NewProc("RegQueryValueExW")
 	procRegSetValueExW  = advapi32.NewProc("RegSetValueExW")
+	procRegEnumKeyExW   = advapi32.NewProc("RegEnumKeyExW")
+	procRegDeleteValueW = advapi32.NewProc("RegDeleteValueW")
 	procRegDeleteTreeW  = advapi32.NewProc("RegDeleteTreeW")
 	procRegFlushKey     = advapi32.NewProc("RegFlushKey")
 	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
@@ -82,6 +87,98 @@ func regDeleteTree(root syscall.Handle, subkey string) {
 		return
 	}
 	procRegDeleteTreeW.Call(uintptr(root), uintptr(unsafe.Pointer(p)))
+}
+
+func regDeleteValue(h syscall.Handle, name string) {
+	np, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return
+	}
+	procRegDeleteValueW.Call(uintptr(h), uintptr(unsafe.Pointer(np)))
+}
+
+func regEnumSubkeys(root syscall.Handle, subkey string) []string {
+	h, err := regOpenKey(root, subkey, keyRead)
+	if err != nil {
+		return nil
+	}
+	defer regCloseKey(h)
+
+	var out []string
+	var nameBuf [256]uint16
+	for idx := uint32(0); ; idx++ {
+		nameLen := uint32(len(nameBuf))
+		r, _, _ := procRegEnumKeyExW.Call(
+			uintptr(h),
+			uintptr(idx),
+			uintptr(unsafe.Pointer(&nameBuf[0])),
+			uintptr(unsafe.Pointer(&nameLen)),
+			0, 0, 0, 0,
+		)
+		if r != 0 {
+			break
+		}
+		out = append(out, syscall.UTF16ToString(nameBuf[:nameLen]))
+	}
+	return out
+}
+
+func regQueryDwordChecked(h syscall.Handle, name string) (uint32, bool) {
+	raw, vtype, err := regQueryBytes(h, name)
+	if err != nil || vtype != regDword || len(raw) < 4 {
+		return 0, false
+	}
+	return uint32(raw[0]) | (uint32(raw[1]) << 8) | (uint32(raw[2]) << 16) | (uint32(raw[3]) << 24), true
+}
+
+func regQueryString(h syscall.Handle, name string) string {
+	raw, vtype, err := regQueryBytes(h, name)
+	if err != nil || (vtype != regSZ && vtype != regExpandSZ) || len(raw) < 2 {
+		return ""
+	}
+	u16 := make([]uint16, len(raw)/2)
+	for i := range u16 {
+		u16[i] = uint16(raw[i*2]) | (uint16(raw[i*2+1]) << 8)
+	}
+	return strings.TrimRight(syscall.UTF16ToString(u16), "\x00")
+}
+
+// stripDeviceVolumeUpperFilters enumerates Enum\STORAGE\Volume\* subkeys and strips any residual
+// device-level UpperFilters entry matching filterName to prevent 0x7B INACCESSIBLE_BOOT_DEVICE on uninstall.
+func stripDeviceVolumeUpperFilters(csBase string, filterName string) int {
+	enumBase := csBase + `\Enum\STORAGE\Volume`
+	subkeys := regEnumSubkeys(hkeyLocalMachine, enumBase)
+	cleanedCount := 0
+	for _, sub := range subkeys {
+		devPath := enumBase + `\` + sub
+		hRead, rerr := regOpenKey(hkeyLocalMachine, devPath, keyRead)
+		if rerr != nil {
+			continue
+		}
+		raw, vtype, qerr := regQueryBytes(hRead, "UpperFilters")
+		regCloseKey(hRead)
+		if qerr != nil || vtype != regMultiSZ {
+			continue
+		}
+		existing := DecodeMultiSZ(raw)
+		updated, changed, deleteVal := PlanDeviceUpperFiltersScrub(existing, filterName)
+		if !changed {
+			continue
+		}
+		hWrite, werr := regOpenKey(hkeyLocalMachine, devPath, keyRead|keyWrite)
+		if werr != nil {
+			continue
+		}
+		if deleteVal {
+			regDeleteValue(hWrite, "UpperFilters")
+		} else {
+			_ = regSetBytes(hWrite, "UpperFilters", regMultiSZ, EncodeMultiSZ(updated))
+		}
+		regFlushKey(hWrite)
+		regCloseKey(hWrite)
+		cleanedCount++
+	}
+	return cleanedCount
 }
 
 func regSetDword(h syscall.Handle, name string, val uint32) error {
@@ -242,7 +339,22 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 	}
 	regCloseKey(hClass)
 
+	// Always scrub any residual device-level Enum\STORAGE\Volume\* UpperFilters entries (P0-4 0x7B guard)
+	stripDeviceVolumeUpperFilters(csBase, DriverService)
+
 	if !add {
+		// Remove VSS FilesNotToSnapshot exclusion entry
+		if hVss, verr := regOpenKey(hkeyLocalMachine, csBase+`\Control\BackupRestore\FilesNotToSnapshot`, keyWrite); verr == nil {
+			regDeleteValue(hVss, DriverService)
+			regFlushKey(hVss)
+			regCloseKey(hVss)
+		}
+		// Restore Windows SysMain (SuperFetch) service back to Automatic (Start = 2)
+		if hSysMain, serr := regOpenKey(hkeyLocalMachine, csBase+`\Services\SysMain`, keyWrite); serr == nil {
+			_ = regSetDword(hSysMain, "Start", 2)
+			regFlushKey(hSysMain)
+			regCloseKey(hSysMain)
+		}
 		regDeleteTree(hkeyLocalMachine, csBase+`\Services\`+DriverService)
 		regDeleteTree(hkeyLocalMachine, csBase+`\Services\`+UserService)
 		return updated, nil
@@ -269,9 +381,9 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 			deferMs = 15000
 		}
 		_ = regSetDword(hParam, "DeferWriteMs", deferMs)
-		_ = regSetDword(hParam, "MaxRamMB", 0) // Auto elastic sizing (16 GB RAM -> 512 MB..4.5 GB)
+		_ = regSetDword(hParam, "MaxRamMB", 0) // Auto elastic sizing
 		_ = regSetDword(hParam, "MinRamMB", 0)
-		_ = regSetDword(hParam, "HonorAppFlush", 0)
+		_ = regSetDword(hParam, "HonorAppFlush", 1) // Strict durability default (P0-A)
 		if opts.PowerPolicyMode <= PowerPolicyForceSafe3s {
 			_ = regSetDword(hParam, "PowerPolicyMode", opts.PowerPolicyMode)
 		}
@@ -285,6 +397,7 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		} else {
 			_ = regSetDword(hParam, "CacheNonSystemDisks", 0)
 		}
+		regFlushKey(hParam)
 		regCloseKey(hParam)
 	}
 
@@ -304,7 +417,14 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		}
 	}
 
-	// 4. Safe offline NTFS HDD optimization: suppress unnecessary LastAccess timestamp writes (Windows system-managed)
+	// 4. Register Anertia CoW/HotPack backing containers in VSS FilesNotToSnapshot (prevents volsnap.sys double write amp)
+	if hVss, verr := regCreateKey(hkeyLocalMachine, csBase+`\Control\BackupRestore\FilesNotToSnapshot`); verr == nil {
+		_ = regSetBytes(hVss, DriverService, regMultiSZ, EncodeMultiSZ(FilesNotToSnapshotEntries()))
+		regFlushKey(hVss)
+		regCloseKey(hVss)
+	}
+
+	// 5. Safe offline NTFS HDD optimization: suppress unnecessary LastAccess timestamp writes (Windows system-managed)
 	if hFs, ferr := regCreateKey(hkeyLocalMachine, csBase+`\Control\FileSystem`); ferr == nil {
 		_ = regSetDword(hFs, "NtfsDisableLastAccessUpdate", 0x80000001)
 		regCloseKey(hFs)
@@ -338,6 +458,88 @@ func injectCertIntoSoftwareHive(hivePrefix string, certPath string) (string, err
 		regCloseKey(h)
 	}
 	return thumb, nil
+}
+
+func removeCertFromSoftwareHive(hivePrefix string, thumb string) {
+	for _, key := range CertStoreSubkeysForThumbprint(hivePrefix, thumb) {
+		regDeleteTree(hkeyLocalMachine, key)
+	}
+}
+
+func saveInstallAuditMetadata(csBase string, certThumb string, priorTestSigningKnown bool, priorTestSigningOn bool) {
+	hParam, err := regCreateKey(hkeyLocalMachine, csBase+`\Services\`+DriverService+`\Parameters`)
+	if err != nil {
+		return
+	}
+	defer regCloseKey(hParam)
+	if len(certThumb) == 40 {
+		_ = regSetString(hParam, "InstalledCertThumbprint", strings.ToUpper(certThumb), false)
+	}
+	if priorTestSigningKnown {
+		// Preserve original PriorTestSigning if already captured on an earlier install!
+		if _, exists := regQueryDwordChecked(hParam, "PriorTestSigning"); !exists {
+			val := uint32(0)
+			if priorTestSigningOn {
+				val = 1
+			}
+			_ = regSetDword(hParam, "PriorTestSigning", val)
+		}
+	}
+	regFlushKey(hParam)
+}
+
+func readInstallAuditMetadata(csBase string, fallbackCertFile string) (certThumb string, priorTS uint32, priorTSKnown bool) {
+	if hParam, err := regOpenKey(hkeyLocalMachine, csBase+`\Services\`+DriverService+`\Parameters`, keyRead); err == nil {
+		certThumb = regQueryString(hParam, "InstalledCertThumbprint")
+		priorTS, priorTSKnown = regQueryDwordChecked(hParam, "PriorTestSigning")
+		regCloseKey(hParam)
+	}
+	if certThumb == "" && fallbackCertFile != "" {
+		if raw, err := os.ReadFile(fallbackCertFile); err == nil {
+			if _, thumb, berr := BuildWinCertBlob(raw); berr == nil {
+				certThumb = thumb
+			}
+		}
+	}
+	return certThumb, priorTS, priorTSKnown
+}
+
+func removeAnertiaBackingFiles(rootPrefix string) {
+	dataDir := filepath.Join(rootPrefix, "ProgramData", "Anertia")
+	for _, name := range []string{"anertia_cow.bin", "anertia_hotpack.bin"} {
+		fp := filepath.Join(dataDir, name)
+		ioctl.ClearSystemHiddenAttrs(fp)
+		_ = os.Remove(fp)
+	}
+}
+
+func queryOfflineBcdTestSigning(targetDrive string) (enabled bool, found bool) {
+	checkStore := func(bcdPath string) (bool, bool) {
+		if _, err := os.Stat(bcdPath); err != nil {
+			return false, false
+		}
+		out, err := runCmd("bcdedit.exe", "/store", bcdPath, "/enum", "{default}")
+		if err != nil {
+			return false, false
+		}
+		return ParseBcdTestSigningEnabled(out)
+	}
+	if len(targetDrive) > 2 {
+		if en, ok := checkStore(filepath.Join(targetDrive, "EFI", "Microsoft", "Boot", "BCD")); ok {
+			return en, true
+		}
+		return checkStore(filepath.Join(targetDrive, "Boot", "BCD"))
+	}
+	for ch := 'C'; ch <= 'Z'; ch++ {
+		d := fmt.Sprintf("%c:", ch)
+		if en, ok := checkStore(filepath.Join(d+`\`, "EFI", "Microsoft", "Boot", "BCD")); ok {
+			return en, true
+		}
+		if en, ok := checkStore(filepath.Join(d+`\`, "Boot", "BCD")); ok {
+			return en, true
+		}
+	}
+	return false, false
 }
 
 func patchOfflineBCDTestSigning(targetDrive string, enable bool) ([]string, []string) {
@@ -498,14 +700,27 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 		}
 	}
 
-	// 5. Enable testsigning on UEFI/MBR BCD store so Windows 10/11 loads the test-signed boot filter immediately
+	// 5. Enable testsigning on UEFI/MBR BCD store (recording original PriorTestSigning state first!)
+	priorTSOn, priorTSKnown := false, false
 	if !opts.SkipBCD {
+		if en, ok := queryOfflineBcdTestSigning(target); ok {
+			priorTSOn, priorTSKnown = en, true
+		} else {
+			priorTSOn, priorTSKnown = false, true
+		}
 		patched, bwarns := patchOfflineBCDTestSigning(target, true)
 		rep.BCDPathsPatched = patched
 		rep.Warnings = append(rep.Warnings, bwarns...)
 		if len(patched) == 0 {
 			rep.Warnings = append(rep.Warnings, "BCD not auto-located; run 'bcdedit /store <ESP>\\EFI\\Microsoft\\Boot\\BCD /set {default} testsigning on' if using test-signed build")
 		}
+	}
+	saveInstallAuditMetadata(sysMount+`\`+csName, rep.CertThumbprint, priorTSKnown, priorTSOn)
+
+	// Pre-create & lock down offline C:\ProgramData\Anertia directory with SYSTEM+Admin-only DACL
+	anertiaDataDir := filepath.Join(target+`\`, "ProgramData", "Anertia")
+	if os.MkdirAll(anertiaDataDir, 0o700) == nil {
+		_ = ioctl.LockdownPathSystemAdminOnly(anertiaDataDir)
 	}
 
 	return rep, nil
@@ -525,6 +740,7 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 	rep.TargetRoot = target
 
 	sysHivePath := filepath.Join(target+`\`, "Windows", "System32", "config", "SYSTEM")
+	swHivePath := filepath.Join(target+`\`, "Windows", "System32", "config", "SOFTWARE")
 	const sysMount = "AN_OFFLINE_SYS"
 	if out, err := runCmd("reg.exe", "load", `HKLM\`+sysMount, sysHivePath); err != nil {
 		return rep, fmt.Errorf("reg load offline SYSTEM hive failed: %s (%w)", out, err)
@@ -539,18 +755,46 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 	csName := fmt.Sprintf("ControlSet%03d", csNum)
 	rep.ControlSet = csName
 
+	// Read our saved cert thumbprint & original testsigning state BEFORE configureSystemHive deletes Services\Anertia
+	fallbackCert := filepath.Join(target+`\`, "Windows", "System32", "Anertia", CertFileName)
+	certThumb, priorTS, priorTSKnown := readInstallAuditMetadata(sysMount+`\`+csName, fallbackCert)
+
 	filters, err := configureSystemHive(sysMount, csName, opts, false)
 	if err != nil {
 		return rep, err
 	}
 	rep.UpperFiltersNow = filters
 
+	// Remove ONLY our own AnertiaTest certificate thumbprint from offline SOFTWARE hive
+	if certThumb != "" {
+		if _, serr := os.Stat(swHivePath); serr == nil {
+			const swMount = "AN_OFFLINE_SW"
+			if _, lerr := runCmd("reg.exe", "load", `HKLM\`+swMount, swHivePath); lerr == nil {
+				removeCertFromSoftwareHive(swMount, certThumb)
+				_, _ = runCmd("reg.exe", "unload", `HKLM\`+swMount)
+			}
+		}
+	}
+
+	// Best-effort offline DISM driver store cleanup when targeting a volume root
+	if len(target) == 2 {
+		if out, derr := runCmd("dism.exe", "/Image:"+target+`\`, "/Get-Drivers"); derr == nil {
+			for _, oem := range FindAnertiaOemInfs(out) {
+				_, _ = runCmd("dism.exe", "/Image:"+target+`\`, "/Remove-Driver", "/Driver:"+oem)
+			}
+		}
+	}
+
 	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", "drivers", DriverFileName))
 	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", SvcExeName))
 	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", CtlExeName))
 	_ = os.RemoveAll(filepath.Join(target+`\`, "Windows", "System32", "Anertia"))
+	removeAnertiaBackingFiles(target + `\`)
 
-	if opts.DisableTestSign {
+	disableTS, preserveNote := ShouldDisableTestSigningOnUninstall(priorTS, priorTSKnown, opts.DisableTestSign)
+	if preserveNote != "" {
+		rep.Warnings = append(rep.Warnings, preserveNote)
+	} else if disableTS {
 		patched, bwarns := patchOfflineBCDTestSigning(target, false)
 		rep.BCDPathsPatched = patched
 		rep.Warnings = append(rep.Warnings, bwarns...)
@@ -574,8 +818,24 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 		return rep, fmt.Errorf("missing %s in %s", DriverFileName, pkgDir)
 	}
 
+	// Snapshot original live BCD testsigning state BEFORE turning testsigning on!
+	priorTSOn, priorTSKnown := false, false
+	if !opts.SkipBCD {
+		if out, err := runCmd("bcdedit.exe", "/enum", "{current}"); err == nil {
+			en, _ := ParseBcdTestSigningEnabled(out)
+			priorTSOn, priorTSKnown = en, true
+		}
+	}
+
 	if err := copyFile(sysSrc, filepath.Join(sysRoot, "System32", "drivers", DriverFileName)); err != nil {
 		return rep, err
+	}
+	stageDir := filepath.Join(sysRoot, "System32", "Anertia")
+	for _, extra := range []string{InfFileName, CatFileName, CertFileName} {
+		p := filepath.Join(pkgDir, extra)
+		if _, err := os.Stat(p); err == nil {
+			_ = copyFile(p, filepath.Join(stageDir, extra))
+		}
 	}
 	for _, bin := range []string{CtlExeName, SvcExeName} {
 		p := filepath.Join(pkgDir, bin)
@@ -596,6 +856,13 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 			rep.CertThumbprint = thumb
 		}
 	}
+	saveInstallAuditMetadata(`SYSTEM\CurrentControlSet`, rep.CertThumbprint, priorTSKnown, priorTSOn)
+
+	// Pre-create & lock down C:\ProgramData\Anertia with explicit SYSTEM+Admin-only Protected DACL!
+	dataDir := filepath.Join(rep.TargetRoot+`\`, "ProgramData", "Anertia")
+	if os.MkdirAll(dataDir, 0o700) == nil {
+		_ = ioctl.LockdownPathSystemAdminOnly(dataDir)
+	}
 
 	if !opts.SkipBCD {
 		if out, berr := runCmd("bcdedit.exe", "/set", "testsigning", "on"); berr == nil {
@@ -608,16 +875,65 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 }
 
 // UninstallLive removes Anertia from the currently running Windows 10/11 system (reboot to finish unload).
+// Performs complete P0-4 cleanup: stops AnertiaSvc, strips both Class and device-level Enum\STORAGE\Volume\*
+// UpperFilters, deletes published OEM INF packages via pnputil, restores SysMain=auto, removes ONLY our own
+// test cert thumbprint, deletes CoW/HotPack backing files, and restores original PriorTestSigning state.
 func UninstallLive(disableTestSign bool) (InjectReport, error) {
 	var rep InjectReport
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	rep.TargetRoot = filepath.VolumeName(sysRoot)
 	rep.ControlSet = "CurrentControlSet"
+
+	// 1. Stop AnertiaSvc cleanly and wait briefly so backing-file locks & CoW detach finish cleanly
 	_, _ = runCmd("sc.exe", "stop", UserService)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := runCmd("sc.exe", "query", UserService)
+		if err != nil || strings.Contains(out, ": 1 ") {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// 2. Capture our own cert thumbprint and original PriorTestSigning state BEFORE deleting Services\Anertia
+	fallbackCert := filepath.Join(sysRoot, "System32", "Anertia", CertFileName)
+	certThumb, priorTS, priorTSKnown := readInstallAuditMetadata(`SYSTEM\CurrentControlSet`, fallbackCert)
+
+	// 3. Remove Class & Enum\STORAGE\Volume\* UpperFilters, VSS FilesNotToSnapshot, restore SysMain=2, delete service keys
 	filters, err := configureSystemHive("SYSTEM", "CurrentControlSet", InjectOptions{}, false)
 	if err != nil {
 		return rep, err
 	}
 	rep.UpperFiltersNow = filters
-	if disableTestSign {
+
+	// 4. Remove any published Anertia oem*.inf packages from Windows Driver Store via pnputil
+	if out, perr := runCmd("pnputil.exe", "/enum-drivers"); perr == nil {
+		for _, oem := range FindAnertiaOemInfs(out) {
+			_, _ = runCmd("pnputil.exe", "/delete-driver", oem, "/uninstall", "/force")
+		}
+	}
+
+	// 5. Restore SysMain service cleanly on live Windows
+	_, _ = runCmd("sc.exe", "config", "SysMain", "start=", "auto")
+	_, _ = runCmd("sc.exe", "start", "SysMain")
+
+	// 6. Remove ONLY our own AnertiaTest certificate thumbprint from ROOT & TrustedPublisher
+	if certThumb != "" {
+		removeCertFromSoftwareHive("SOFTWARE", certThumb)
+	}
+
+	// 7. Delete Anertia CoW/HotPack backing containers and staged metadata
+	removeAnertiaBackingFiles(rep.TargetRoot + `\`)
+	_ = os.RemoveAll(filepath.Join(sysRoot, "System32", "Anertia"))
+
+	// 8. Restore machine's original testsigning state rather than blindly flipping testsigning off!
+	disableTS, preserveNote := ShouldDisableTestSigningOnUninstall(priorTS, priorTSKnown, disableTestSign)
+	if preserveNote != "" {
+		rep.Warnings = append(rep.Warnings, preserveNote)
+	} else if disableTS {
 		if _, berr := runCmd("bcdedit.exe", "/set", "testsigning", "off"); berr == nil {
 			rep.BCDPathsPatched = []string{"LIVE_BCD"}
 		}

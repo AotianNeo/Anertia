@@ -76,19 +76,8 @@ static inline void ic_free(void *ptr, ic_u32 tag) {
 
 #endif /* _KERNEL_MODE */
 
-/* Portable IEEE/Castagnoli CRC32C (software lookup-free nibble/bit loop, zero global mutable state) */
-static __inline ic_u32 ic_crc32c_update(ic_u32 crc, const void *data, ic_u64 len) {
-    const ic_u8 *p = (const ic_u8 *)data;
-    ic_u32 c = ~crc;
-    for (ic_u64 i = 0; i < len; ++i) {
-        c ^= (ic_u32)p[i];
-        for (int b = 0; b < 8; ++b) {
-            ic_u32 mask = (ic_u32)(-(ic_i32)(c & 1u));
-            c = (c >> 1) ^ (0x82F63B78u & mask);
-        }
-    }
-    return ~c;
-}
+/* Fast Slicing-by-8 (and hardware ARM64 CRC32C when enabled) Castagnoli CRC32C (defined in cache_core.c) */
+ic_u32 ic_crc32c_update(ic_u32 crc, const void *data, ic_u64 len);
 
 static __inline ic_u32 ic_crc32c(const void *data, ic_u64 len) {
     return ic_crc32c_update(0u, data, len);

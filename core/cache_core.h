@@ -43,6 +43,7 @@ typedef struct _IC_CONFIG {
     ic_u32 boot_trace_window_ms;/* Record boot hotset reads during first N ms (default 60000) */
     ic_u32 honor_app_flush;     /* 0 = coalesce micro-flushes; 1 = strict sync on every flush */
     ic_u32 write_around_bytes;  /* Bypass threshold for large sequential writes */
+    ic_u32 sector_size;         /* Physical/logical sector size: 0 or 512 (512e), or 4096 (4Kn) */
 } IC_CONFIG;
 
 typedef struct _IC_STATS {

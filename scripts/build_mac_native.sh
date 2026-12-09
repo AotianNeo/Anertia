@@ -339,6 +339,7 @@ build_one_arch() {
       /nologo /c /kernel /W4 /WX /O2 /Oi /GS /Zp8 /Gy /Zl \
       "${arch_defs[@]}" \
       -DWINNT=1 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 -DPOOL_NX_OPTIN=1 \
+      -Wframe-larger-than=1024 \
       -Wno-nonportable-include-path -Wno-pragma-pack -Wno-microsoft-anon-tag \
       -imsvc "${wdk_km_inc}" \
       -imsvc "${wdk_shared_inc}" \

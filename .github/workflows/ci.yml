@@ -21,6 +21,10 @@ jobs:
 
       - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite & Physics Benchmark
         run: |
+          for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
+            clang -std=c11 -Wall -Wextra -Wconversion -Werror -Wframe-larger-than=1024 -O2 -c "$src" -o /tmp/frame_check.o
+          done
+          rm -f /tmp/frame_check.o
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
             -o /tmp/test_anertia
@@ -28,6 +32,7 @@ jobs:
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
             -lm -o /tmp/bench_hdd_physics
+          /tmp/bench_hdd_physics
           rm -f /tmp/test_anertia /tmp/bench_hdd_physics
 
       - name: Run Go Unit Tests & Cross-Compile Check (amd64 + arm64)

@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 /*
  * Anertia — Calibrated 1 TB 7200-RPM SATA HDD Physics A/B Benchmark
  *
@@ -374,7 +378,7 @@ static BENCH_ROW bench_desktop_4k_write_flush_storm(HDD_PHYSICS_DISK *hdd) {
     IC_DISK_OPS ops = make_hdd_ops(hdd);
     IC_COW_EXTENT cow_ext = { OUTER_COW_OFF, OUTER_COW_LEN };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops, HDD_TOTAL_BYTES, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL && cerr == IC_OK);
 
     /* Reset telemetry after one-time format so we measure the 10,000-write + 500-flush storm purely */
@@ -482,7 +486,7 @@ static BENCH_ROW bench_mixed_fg_read_under_write_storm(HDD_PHYSICS_DISK *hdd) {
     IC_DISK_OPS ops = make_hdd_ops(hdd);
     IC_COW_EXTENT cow_ext = { OUTER_COW_OFF, OUTER_COW_LEN };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops, HDD_TOTAL_BYTES, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL);
 
     IC_CONFIG cfg;

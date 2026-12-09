@@ -5,6 +5,7 @@ package ioctl
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -305,77 +306,34 @@ func EnsureContiguousOuterTrack(driveLetter string, filePath string, maxSplits i
 	}
 	defer syscall.CloseHandle(hFile)
 
-	var lastMoveErr error
-	movedOK := false
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			freshBM, rerr := readNtfsVolumeBitmap(hVol, dinfo.TotalClusters)
-			if rerr != nil {
-				break
+	movedOK, _, lastMoveErr := ExecuteMoveRunsWithRetry(
+		bestRuns,
+		dinfo.TotalClusters,
+		neededClusters,
+		maxSplits,
+		3,
+		func(startingVcn int64, startingLcn int64, clusterCount uint32) error {
+			mfd := moveFileData{
+				FileHandle:   uintptr(hFile),
+				StartingVcn:  startingVcn,
+				StartingLcn:  startingLcn,
+				ClusterCount: clusterCount,
 			}
-			bitmap = freshBM
-		}
-
-		var curVcn int64 = 0
-		var failedRun ClusterRun
-		attemptOK := true
-
-		for _, run := range bestRuns {
-			rem := run.ClusterCount
-			lcn := int64(run.StartLCN)
-			for rem > 0 {
-				chunk := rem
-				if chunk > 0x40000000 {
-					chunk = 0x40000000
-				}
-				mfd := moveFileData{
-					FileHandle:   uintptr(hFile),
-					StartingVcn:  curVcn,
-					StartingLcn:  lcn,
-					ClusterCount: uint32(chunk),
-				}
-				var ret uint32
-				merr := syscall.DeviceIoControl(
-					hVol,
-					fsctlMoveFile,
-					(*byte)(unsafe.Pointer(&mfd)),
-					uint32(unsafe.Sizeof(mfd)),
-					nil, 0,
-					&ret,
-					nil,
-				)
-				if merr != nil {
-					lastMoveErr = merr
-					failedRun = run
-					attemptOK = false
-					break
-				}
-				curVcn += int64(chunk)
-				lcn += int64(chunk)
-				rem -= chunk
-			}
-			if !attemptOK {
-				break
-			}
-		}
-
-		if attemptOK {
-			movedOK = true
-			break
-		}
-
-		// Retry once/twice right past the contested StartingLcn range
-		nextMinLCN := failedRun.StartLCN + failedRun.ClusterCount
-		freshBM, rerr := readNtfsVolumeBitmap(hVol, dinfo.TotalClusters)
-		if rerr != nil {
-			break
-		}
-		bitmap = freshBM
-		bestRuns = FindOutermostFreeRunsFrom(bitmap, nextMinLCN, dinfo.TotalClusters, neededClusters, maxSplits)
-		if len(bestRuns) == 0 {
-			break
-		}
-	}
+			var ret uint32
+			return syscall.DeviceIoControl(
+				hVol,
+				fsctlMoveFile,
+				(*byte)(unsafe.Pointer(&mfd)),
+				uint32(unsafe.Sizeof(mfd)),
+				nil, 0,
+				&ret,
+				nil,
+			)
+		},
+		func() ([]byte, error) {
+			return readNtfsVolumeBitmap(hVol, dinfo.TotalClusters)
+		},
+	)
 
 	if updated, qerr := queryHandlePhysicalExtents(hFile, filePath, dinfo.BytesPerCluster); qerr == nil {
 		metrics = ComputeOuterTrackMetrics(filePath, updated, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
@@ -413,6 +371,8 @@ func OpenAndLockFileClusters(driveLetter string, filePath string) (*LockedCluste
 	if err != nil {
 		return nil, err
 	}
+	_ = LockdownPathSystemAdminOnly(filepath.Dir(filePath))
+	_ = LockdownPathSystemAdminOnly(filePath)
 	_ = syscall.SetFileAttributes(fpPtr, fileAttrPinnedSystem)
 
 	hFile, err := syscall.CreateFile(

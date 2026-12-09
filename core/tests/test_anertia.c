@@ -1,6 +1,11 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <assert.h>
 
 #include "../cache_core.h"
@@ -25,6 +30,8 @@ typedef struct _MOCK_DISK {
     double simulated_hdd_ms;
 
     int foreground_waiters;
+    int fail_writes;
+    ic_u32 enforce_align;
 } MOCK_DISK;
 
 static void mock_account_seek(MOCK_DISK *d, ic_u64 off, ic_u32 len) {
@@ -40,7 +47,11 @@ static void mock_account_seek(MOCK_DISK *d, ic_u64 off, ic_u32 len) {
 
 static IC_RESULT mock_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
     MOCK_DISK *d = (MOCK_DISK *)ctx;
-    if (off + len > d->size) return IC_ERR_OUT_OF_RANGE;
+    if (d->enforce_align > 0u) {
+        assert((off & (d->enforce_align - 1u)) == 0u);
+        assert((len & (d->enforce_align - 1u)) == 0u);
+    }
+    if (off > d->size || (ic_u64)len > d->size - off) return IC_ERR_OUT_OF_RANGE;
     memcpy(buf, d->mem + off, len);
     d->read_ops++;
     d->read_bytes_total += len;
@@ -50,7 +61,12 @@ static IC_RESULT mock_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
 
 static IC_RESULT mock_write(void *ctx, ic_u64 off, const void *buf, ic_u32 len) {
     MOCK_DISK *d = (MOCK_DISK *)ctx;
-    if (off + len > d->size) return IC_ERR_OUT_OF_RANGE;
+    if (d->fail_writes) return IC_ERR_IO;
+    if (d->enforce_align > 0u) {
+        assert((off & (d->enforce_align - 1u)) == 0u);
+        assert((len & (d->enforce_align - 1u)) == 0u);
+    }
+    if (off > d->size || (ic_u64)len > d->size - off) return IC_ERR_OUT_OF_RANGE;
     memcpy(d->mem + off, buf, len);
     d->write_ops++;
     d->write_bytes_total += len;
@@ -116,16 +132,23 @@ static void test_auto_ram_budget(void) {
     IC_RAM_BUDGET b16 = ic_compute_auto_ram_budget(16ULL * 1024 * 1024 * 1024, 1);
     IC_RAM_BUDGET b32 = ic_compute_auto_ram_budget(32ULL * 1024 * 1024 * 1024, 1);
 
-    assert((ic_u64)b4.max_blocks * IC_BLOCK_SIZE == 512ULL * 1024 * 1024);
-    assert((ic_u64)b8.max_blocks * IC_BLOCK_SIZE == 2048ULL * 1024 * 1024);
-    assert((ic_u64)b16.max_blocks * IC_BLOCK_SIZE == 4608ULL * 1024 * 1024);
-    assert((ic_u64)b16.target_blocks * IC_BLOCK_SIZE == 3584ULL * 1024 * 1024);
-    assert((ic_u64)b16.min_blocks * IC_BLOCK_SIZE == 512ULL * 1024 * 1024);
-    assert((ic_u64)b32.max_blocks * IC_BLOCK_SIZE == 8192ULL * 1024 * 1024);
+    assert((ic_u64)b4.max_blocks * IC_BLOCK_SIZE == 384ULL * 1024 * 1024);
+    assert((ic_u64)b8.max_blocks * IC_BLOCK_SIZE == 1024ULL * 1024 * 1024);
+    assert((ic_u64)b16.max_blocks * IC_BLOCK_SIZE == 2048ULL * 1024 * 1024);
+    assert((ic_u64)b16.target_blocks * IC_BLOCK_SIZE == 1536ULL * 1024 * 1024);
+    assert((ic_u64)b16.min_blocks * IC_BLOCK_SIZE == 256ULL * 1024 * 1024);
+    assert((ic_u64)b32.max_blocks * IC_BLOCK_SIZE == 4096ULL * 1024 * 1024);
 
     IC_RAM_BUDGET b16_2hdd = ic_compute_auto_ram_budget(16ULL * 1024 * 1024 * 1024, 2);
     assert(b16_2hdd.max_blocks == b16.max_blocks / 2u);
-    printf("[PASS] test_auto_ram_budget (16GB -> 512MB..3584MB..4608MB elastic)\n");
+
+    /* Verify multi-partition floor invariant: active_hdd_count * per_min <= global max_mb even at 16 volumes! */
+    IC_RAM_BUDGET b4_16 = ic_compute_auto_ram_budget(4ULL * 1024 * 1024 * 1024, 16);
+    assert(16ULL * (ic_u64)b4_16.min_blocks * IC_BLOCK_SIZE <= 384ULL * 1024 * 1024);
+    IC_RAM_BUDGET b16_16 = ic_compute_auto_ram_budget(16ULL * 1024 * 1024 * 1024, 16);
+    assert(16ULL * (ic_u64)b16_16.min_blocks * IC_BLOCK_SIZE <= 2048ULL * 1024 * 1024);
+
+    printf("[PASS] test_auto_ram_budget (conservative NonPagedPoolNx: 16GB -> 256MB..1536MB..2048MB, 32GB cap 4096MB)\n");
 }
 
 /* ==================== Test 2: Zero-RMW Sector Bitmap Semantics ==================== */
@@ -249,7 +272,7 @@ static void run_fuzz_suite(int enable_cow) {
             { 30ULL * 1024 * 1024, 2ULL * 1024 * 1024 }
         };
         IC_RESULT cerr = IC_OK;
-        cow = ic_cow_open(&ops, exts, 2, 1, &cerr);
+        cow = ic_cow_open(&ops, vol_size, exts, 2, IC_COW_OPEN_FORMAT_FRESH, &cerr);
         assert(cow != NULL && cerr == IC_OK);
     }
 
@@ -373,7 +396,7 @@ static void test_cow_crash_recovery(void) {
 
         IC_DISK_OPS ops = mock_ops(&disk);
         IC_RESULT err = IC_OK;
-        IC_COW_LOG *cow = ic_cow_open(&ops, &ext, 1, 1, &err);
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
         assert(cow != NULL && err == IC_OK);
 
         /* Write 20..80 committed random bursts into the CoW log WITHOUT destaging to home LBAs! */
@@ -418,8 +441,8 @@ static void test_cow_crash_recovery(void) {
         /* SUDDEN POWER LOSS: destroy in-RAM CoW object with destage_before_close = 0! */
         ic_cow_close(cow, 0);
 
-        /* REBOOT: reopen CoW log with format_fresh = 0 -> MUST replay all valid committed segments to home LBAs! */
-        IC_COW_LOG *recovered = ic_cow_open(&ops, &ext, 1, 0, &err);
+        /* REBOOT: reopen CoW log with IC_COW_OPEN_RECOVER_ONLY -> MUST replay all valid committed segments to home LBAs! */
+        IC_COW_LOG *recovered = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
         assert(recovered != NULL && err == IC_OK);
         IC_COW_STATS rst;
         ic_cow_get_stats(recovered, &rst);
@@ -569,7 +592,7 @@ static void test_online_resize_invalidate_and_limits(void) {
     /* Attach a 1 MiB CoW log near LBA 0 (offset 128 KiB..1152 KiB, safely inside shrunk boundary) */
     IC_COW_EXTENT cow_ext = { 128ULL * 1024ULL, 1024ULL * 1024ULL };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops, init_vol_size, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL && cerr == IC_OK);
 
     IC_CONFIG cfg;
@@ -614,17 +637,15 @@ static void test_online_resize_invalidate_and_limits(void) {
     assert(ic_cache_read(c, 3200ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
     assert(ic_cache_read(c, 3200ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
 
-    /* Snapshot disk tail bytes >= shrink_size before shrink: shrink MUST NOT write past shrink_size! */
-    ic_u8 *tail_before_shrink = (ic_u8 *)malloc((size_t)(max_vol_size - shrink_size));
-    assert(tail_before_shrink != NULL);
-    memcpy(tail_before_shrink, disk.mem + shrink_size, (size_t)(max_vol_size - shrink_size));
-
-    /* 2. Execute Online Shrink down to 2 MiB + 8 KiB */
+    /* 2. Execute Online Shrink down to 2 MiB + 8 KiB:
+     *    P0-E.3 / T-C15: dirty tail blocks (high8k & 3.5 MiB) are safely flushed BEFORE shrink rather than lost,
+     *    and ALL cached L1/CoW entries >= shrink_size are then evicted from RAM! */
     assert(ic_cache_resize_volume(c, shrink_size) == IC_OK);
     assert(ic_cache_volume_bytes(c) == shrink_size);
-    /* Verify zero writes occurred at or beyond shrink_size */
-    assert(memcmp(disk.mem + shrink_size, tail_before_shrink, (size_t)(max_vol_size - shrink_size)) == 0);
-    free(tail_before_shrink);
+    /* Verify dirty tail blocks were flushed safely before shrinking (zero silent data loss!) */
+    assert(memcmp(disk.mem + 2ULL * 1024 * 1024 + 8192ULL, high8k, 8192) == 0);
+    assert(memcmp(disk.mem + 3584ULL * 1024ULL, w16k, IC_BLOCK_SIZE) == 0);
+    assert(memcmp(disk.mem + 2ULL * 1024 * 1024, low8k, 8192) == 0);
 
     /* Out-of-bounds I/O at or crossing shrink_size MUST fail cleanly */
     assert(ic_cache_read(c, shrink_size, r16k, 512) == IC_ERR_OUT_OF_RANGE);
@@ -724,7 +745,7 @@ static void test_adversarial_shadow_oracle_50k(void) {
     IC_DISK_OPS ops = mock_ops(&disk);
     IC_COW_EXTENT cow_ext = { cow_start, cow_bytes };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops, cur_vol_bytes, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL && cerr == IC_OK);
 
     IC_CONFIG cfg;
@@ -913,7 +934,7 @@ static void test_pause_resume_and_phase0_cow_replay(void) {
 
     IC_COW_EXTENT cow_ext = { cow_off, cow_len };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL && cerr == IC_OK);
     assert(ic_cow_pending_blocks(cow) == 0u);
 
@@ -982,15 +1003,15 @@ static void test_pause_resume_and_phase0_cow_replay(void) {
     ic_cow_close(cow, 0);
     ic_cache_destroy(c);
 
-    /* Phase-0 IRP_MN_START_DEVICE before NTFS mounts: ic_cow_open(..., 0) replays & reports pending > 0 */
-    IC_COW_LOG *phase0 = ic_cow_open(&ops, &cow_ext, 1, 0, &cerr);
+    /* Phase-0 Boot CoW Replay before NTFS mounts: ic_cow_open(..., IC_COW_OPEN_RECOVER_ONLY) replays & reports pending > 0 */
+    IC_COW_LOG *phase0 = ic_cow_open(&ops, vol_size, &cow_ext, 1, IC_COW_OPEN_RECOVER_ONLY, &cerr);
     assert(phase0 != NULL && cerr == IC_OK);
     assert(ic_cow_pending_blocks(phase0) > 0u);
     ic_cow_close(phase0, 1);
     assert(memcmp(disk.mem + 256ULL * 1024ULL, crash_block, 4096u) == 0);
 
     /* Subsequent attach by AnertiaSvc sees healed CoW superblock with pending == 0 */
-    IC_COW_LOG *svc_cow = ic_cow_open(&ops, &cow_ext, 1, 0, &cerr);
+    IC_COW_LOG *svc_cow = ic_cow_open(&ops, vol_size, &cow_ext, 1, IC_COW_OPEN_RECOVER_OR_FORMAT, &cerr);
     assert(svc_cow != NULL && cerr == IC_OK);
     assert(ic_cow_pending_blocks(svc_cow) == 0u);
     ic_cow_close(svc_cow, 1);
@@ -1050,7 +1071,7 @@ static void run_hdd_benchmark(void) {
     IC_DISK_OPS ops_cow = mock_ops(&d_cow);
     IC_COW_EXTENT ext = { 64ULL * 1024 * 1024, 64ULL * 1024 * 1024 };
     IC_RESULT cerr = IC_OK;
-    IC_COW_LOG *cow = ic_cow_open(&ops_cow, &ext, 1, 1, &cerr);
+    IC_COW_LOG *cow = ic_cow_open(&ops_cow, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
     assert(cow != NULL);
     IC_CACHE *c_cow = ic_cache_create(&cfg, &ops_cow);
     ic_cache_set_cow_log(c_cow, cow);
@@ -1081,6 +1102,1335 @@ static void run_hdd_benchmark(void) {
     free(offsets);
 }
 
+/* ============================================================================
+ * EXHAUSTIVE TWO-LAYER ADVERSARIAL TEST SUITE (T-C01 .. T-C19)
+ * Models volatile HDD DRAM write-cache vs durable magnetic platters:
+ *   - write_bytes() mutates ONLY volatile_mem (returns fail_write_err if injected)
+ *   - flush_disk() commits volatile_mem -> stable_mem (returns fail_flush_err if injected)
+ *   - adv_power_loss() wipes volatile_mem back to stable_mem!
+ * ============================================================================ */
+
+typedef struct _ADV_DISK {
+    ic_u8    *volatile_mem;
+    ic_u8    *stable_mem;
+    ic_u64    size;
+    ic_u64    clock_ms;
+    ic_u64    read_ops;
+    ic_u64    write_ops;
+    ic_u64    flush_ops;
+    ic_u32    enforce_align;
+    IC_RESULT fail_write_err;
+    IC_RESULT fail_flush_err;
+    int       foreground_waiters;
+} ADV_DISK;
+
+static ADV_DISK adv_disk_create(ic_u64 size_bytes) {
+    ADV_DISK d;
+    memset(&d, 0, sizeof(d));
+    d.size = size_bytes;
+    d.volatile_mem = (ic_u8 *)malloc((size_t)size_bytes);
+    d.stable_mem   = (ic_u8 *)malloc((size_t)size_bytes);
+    assert(d.volatile_mem != NULL && d.stable_mem != NULL);
+    for (ic_u64 i = 0; i < size_bytes; ++i) {
+        ic_u8 v = (ic_u8)((i * 131u + (i >> 9) * 19u + 0x2Du) & 0xFFu);
+        d.volatile_mem[i] = v;
+        d.stable_mem[i]   = v;
+    }
+    return d;
+}
+
+static void adv_disk_destroy(ADV_DISK *d) {
+    free(d->volatile_mem);
+    free(d->stable_mem);
+    d->volatile_mem = NULL;
+    d->stable_mem = NULL;
+}
+
+static void adv_power_loss(ADV_DISK *d) {
+    /* Sudden power cut: everything in HDD volatile DRAM cache not flushed to platter is lost! */
+    memcpy(d->volatile_mem, d->stable_mem, (size_t)d->size);
+}
+
+static IC_RESULT adv_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
+    ADV_DISK *d = (ADV_DISK *)ctx;
+    if (d->enforce_align > 0u) {
+        assert((off & (d->enforce_align - 1u)) == 0u);
+        assert((len & (d->enforce_align - 1u)) == 0u);
+    }
+    if (off > d->size || (ic_u64)len > d->size - off) return IC_ERR_OUT_OF_RANGE;
+    memcpy(buf, d->volatile_mem + off, len);
+    d->read_ops++;
+    return IC_OK;
+}
+
+static IC_RESULT adv_write(void *ctx, ic_u64 off, const void *buf, ic_u32 len) {
+    ADV_DISK *d = (ADV_DISK *)ctx;
+    if (d->fail_write_err != IC_OK) return d->fail_write_err;
+    if (d->enforce_align > 0u) {
+        assert((off & (d->enforce_align - 1u)) == 0u);
+        assert((len & (d->enforce_align - 1u)) == 0u);
+    }
+    if (off > d->size || (ic_u64)len > d->size - off) return IC_ERR_OUT_OF_RANGE;
+    memcpy(d->volatile_mem + off, buf, len);
+    d->write_ops++;
+    return IC_OK;
+}
+
+static IC_RESULT adv_flush(void *ctx) {
+    ADV_DISK *d = (ADV_DISK *)ctx;
+    if (d->fail_flush_err != IC_OK) return d->fail_flush_err;
+    memcpy(d->stable_mem, d->volatile_mem, (size_t)d->size);
+    d->flush_ops++;
+    return IC_OK;
+}
+
+static int adv_has_waiters(void *ctx) {
+    return ((ADV_DISK *)ctx)->foreground_waiters;
+}
+
+static ic_u64 adv_now_ms(void *ctx) {
+    return ((ADV_DISK *)ctx)->clock_ms;
+}
+
+static IC_DISK_OPS adv_ops(ADV_DISK *d) {
+    IC_DISK_OPS ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx                    = d;
+    ops.read_bytes             = adv_read;
+    ops.write_bytes            = adv_write;
+    ops.flush_disk             = adv_flush;
+    ops.has_foreground_waiters = adv_has_waiters;
+    ops.now_ms                 = adv_now_ms;
+    return ops;
+}
+
+static void adv_seal_seg_crc(IC_COW_SEG_HEADER *hdr, const ic_u8 *payload) {
+    hdr->payload_crc32c = (hdr->payload_bytes > 0u && payload != NULL)
+                          ? ic_crc32c(payload, hdr->payload_bytes) : 0u;
+    hdr->header_crc32c = 0u;
+    hdr->header_crc32c = ic_crc32c(hdr, IC_COW_PAGE_SIZE);
+}
+
+static void adv_seal_sb_crc(IC_COW_SUPERBLOCK *sb) {
+    sb->crc32c = ic_crc32c(sb, (ic_u64)((const ic_u8 *)&sb->crc32c - (const ic_u8 *)sb));
+}
+
+/* ==================== T-C01: Strict Flush Barrier w/o CoW + Power-Loss ==================== */
+
+static void test_tc01_strict_flush_no_cow_power_loss(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes    = vol_size;
+    cfg.max_blocks      = 128u;
+    cfg.target_blocks   = 128u;
+    cfg.min_blocks      = 32u;
+    cfg.defer_write_ms  = 15000u;
+    cfg.honor_app_flush = 0u; /* Even with honor_app_flush=0, cow==NULL MUST enforce strict barrier! */
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 expected[32][4096];
+    for (ic_u32 i = 0; i < 32u; ++i) {
+        memset(expected[i], (int)(0x40u + i), 4096u);
+        assert(ic_cache_write(c, (ic_u64)i * 65536ULL, expected[i], 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    /* Before flush, stable platters do NOT have the deferred writes */
+    assert(memcmp(d.stable_mem, expected[0], 4096u) != 0);
+
+    ic_u64 fl_before = d.flush_ops;
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    assert(d.flush_ops > fl_before);
+
+    /* Hard power loss right after app flush returns IC_OK */
+    adv_power_loss(&d);
+    for (ic_u32 i = 0; i < 32u; ++i) {
+        assert(memcmp(d.volatile_mem + (ic_u64)i * 65536ULL, expected[i], 4096u) == 0);
+        assert(memcmp(d.stable_mem + (ic_u64)i * 65536ULL, expected[i], 4096u) == 0);
+    }
+
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C01 strict_flush_no_cow_power_loss (32 dirty blocks durable across power-loss without CoW)\n");
+}
+
+/* ==================== T-C02: Flush When dirty_count == 0 Commits Volatile Disk ==================== */
+
+static void test_tc02_flush_when_dirty_zero_commits_volatile_disk(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_COW_EXTENT ext = { 6ULL * 1024 * 1024, 2ULL * 1024 * 1024 };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes    = vol_size;
+    cfg.max_blocks      = 64u;
+    cfg.target_blocks   = 64u;
+    cfg.min_blocks      = 16u;
+    cfg.defer_write_ms  = 1000u;
+    cfg.honor_app_flush = 0u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    ic_u8 wbuf[4096];
+    memset(wbuf, 0x9B, sizeof(wbuf));
+    assert(ic_cache_write(c, 8192ULL, wbuf, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+
+    /* Background elevator tick writes dirty block to HDD volatile_mem WITHOUT flush_disk() -> dirty_blocks drops to 0! */
+    d.clock_ms += 5000ULL;
+    assert(ic_cache_background_tick(c, 64u) == IC_OK);
+    IC_STATS st;
+    ic_cache_get_stats(c, &st);
+    assert(st.dirty_blocks == 0u);
+    assert(memcmp(d.volatile_mem + 8192ULL, wbuf, 4096u) == 0);
+    assert(memcmp(d.stable_mem + 8192ULL, wbuf, 4096u) != 0); /* Still only in HDD volatile DRAM! */
+
+    /* Application calls IRP_MJ_FLUSH_BUFFERS when dirty_blocks == 0 -> MUST still invoke flush_disk()! */
+    ic_u64 fl_before = d.flush_ops;
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    assert(d.flush_ops == fl_before + 1ULL);
+
+    /* Power loss after flush: stable platters MUST preserve the background-flushed block! */
+    adv_power_loss(&d);
+    assert(memcmp(d.volatile_mem + 8192ULL, wbuf, 4096u) == 0);
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C02 flush_when_dirty_zero_commits_volatile_disk (catches stale HDD volatile DRAM after bg elevator)\n");
+}
+
+/* ==================== T-C03: flush_disk() Error Propagation Preserves dirty_mask ==================== */
+
+static void test_tc03_flush_error_propagation_preserves_dirty(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    /* Part A: RAM-only strict flush failure MUST propagate IC_ERR_IO & NEVER clear dirty_mask! */
+    ic_u8 w[4096];
+    memset(w, 0x3D, sizeof(w));
+    for (ic_u32 i = 0; i < 8u; ++i) {
+        assert(ic_cache_write(c, (ic_u64)i * IC_BLOCK_SIZE, w, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    d.fail_flush_err = IC_ERR_IO;
+    assert(ic_cache_flush(c, 1, 0) == IC_ERR_IO);
+    IC_STATS st;
+    ic_cache_get_stats(c, &st);
+    assert(st.dirty_blocks == 8u);
+
+    /* Retry once hardware flush recovers -> succeeds cleanly & commits to stable_mem! */
+    d.fail_flush_err = IC_OK;
+    assert(ic_cache_flush(c, 1, 0) == IC_OK);
+    ic_cache_get_stats(c, &st);
+    assert(st.dirty_blocks == 0u);
+    adv_power_loss(&d);
+    for (ic_u32 i = 0; i < 8u; ++i) {
+        assert(memcmp(d.stable_mem + (ic_u64)i * IC_BLOCK_SIZE, w, 4096u) == 0);
+    }
+
+    /* Part B: CoW flush & CoW destage failure MUST propagate IC_ERR_IO & preserve dirty_blocks + active CoW nodes! */
+    IC_COW_EXTENT ext = { 6ULL * 1024 * 1024, 2ULL * 1024 * 1024 };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+    assert(cow != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    memset(w, 0x6F, sizeof(w));
+    for (ic_u32 i = 0; i < 4u; ++i) {
+        assert(ic_cache_write(c, (ic_u64)(10u + i) * IC_BLOCK_SIZE, w, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    d.fail_flush_err = IC_ERR_IO;
+    assert(ic_cache_flush(c, 0, 0) == IC_ERR_IO);
+    ic_cache_get_stats(c, &st);
+    assert(st.dirty_blocks == 4u);
+
+    d.fail_flush_err = IC_OK;
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    IC_COW_STATS cst;
+    ic_cow_get_stats(cow, &cst);
+    assert(cst.active_redirect_blocks == 4u);
+
+    d.fail_flush_err = IC_ERR_IO;
+    assert(ic_cow_destage(cow, 1, 0) == IC_ERR_IO);
+    ic_cow_get_stats(cow, &cst);
+    assert(cst.active_redirect_blocks == 4u);
+
+    d.fail_flush_err = IC_OK;
+    assert(ic_cow_destage(cow, 1, 0) == IC_OK);
+    ic_cow_get_stats(cow, &cst);
+    assert(cst.active_redirect_blocks == 0u);
+    adv_power_loss(&d);
+    for (ic_u32 i = 0; i < 4u; ++i) {
+        assert(memcmp(d.stable_mem + (ic_u64)(10u + i) * IC_BLOCK_SIZE, w, 4096u) == 0);
+    }
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C03 flush_error_propagation_preserves_dirty (RAM + CoW flush/destage never fake IC_OK or drop dirty)\n");
+}
+
+/* ==================== T-C04: CoW Segment & Superblock Commit Barrier + Staged Power-Loss ==================== */
+
+static void test_tc04_cow_commit_barrier_and_staged_power_loss(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 6ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 2ULL * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL);
+
+    ic_u8 seg1[4096], seg2[4096], orig2[4096];
+    memset(seg1, 0xA1, sizeof(seg1));
+    memset(seg2, 0xB2, sizeof(seg2));
+    memcpy(orig2, d.stable_mem + 32768ULL, sizeof(orig2));
+
+    /* Batch 1 commits with flush_disk() -> durable in stable_mem */
+    ic_u64 fl_before = d.flush_ops;
+    IC_COW_WRITE_SLICE s1 = { 0ULL, 4096u, seg1 };
+    assert(ic_cow_append_batch(cow, &s1, 1u) == IC_OK);
+    assert(d.flush_ops > fl_before);
+
+    /* Batch 2 fails its write-ahead flush_disk() -> volatile only, dropped on power-loss! */
+    d.fail_flush_err = IC_ERR_IO;
+    IC_COW_WRITE_SLICE s2 = { 32768ULL, 4096u, seg2 };
+    assert(ic_cow_append_batch(cow, &s2, 1u) == IC_ERR_IO);
+    d.fail_flush_err = IC_OK;
+
+    ic_cow_close(cow, 0);
+    adv_power_loss(&d);
+
+    /* Reboot Phase-0 recovery: Batch 1 replays cleanly, Batch 2 is NOT present, checkpoint is durable! */
+    IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+    assert(rec != NULL && err == IC_OK);
+    assert(memcmp(d.stable_mem + 0ULL, seg1, 4096u) == 0);
+    assert(memcmp(d.stable_mem + 32768ULL, orig2, 4096u) == 0);
+    ic_cow_close(rec, 1);
+
+    /* Second power-loss & reboot sees clean checkpoint (0 pending) */
+    adv_power_loss(&d);
+    IC_COW_LOG *rec2 = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+    assert(rec2 != NULL && ic_cow_pending_blocks(rec2) == 0u);
+    ic_cow_close(rec2, 1);
+
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C04 cow_commit_barrier_and_staged_power_loss (committed seg1 survives, unflushed seg2 dropped)\n");
+}
+
+/* ==================== T-C05: CoW WAW Tombstone Across ALL 5 Bypass Paths ==================== */
+
+static void test_tc05_cow_waw_tombstone_all_5_bypass_paths(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 12ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+
+    ic_u8 v1[4096], v2[4096], keepW[4096];
+    memset(v1, 0x11, sizeof(v1));
+    memset(v2, 0x22, sizeof(v2));
+    memset(keepW, 0x77, sizeof(keepW));
+
+    /* Paths 1..4: 0=PagingIO, 1=WriteThrough, 2=WriteAround(>=1MiB), 3=BgElevatorHomeWrite */
+    ic_u8 *big_v2 = (ic_u8 *)malloc(1024u * 1024u);
+    assert(big_v2 != NULL);
+    memset(big_v2, 0x22, 1024u * 1024u);
+
+    for (int path = 0; path < 4; ++path) {
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+
+        IC_CONFIG cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.volume_bytes       = vol_size;
+        cfg.max_blocks         = 128u;
+        cfg.target_blocks      = 128u;
+        cfg.min_blocks         = 32u;
+        cfg.defer_write_ms     = 5000u;
+        cfg.write_around_bytes = 1024u * 1024u;
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        ic_cache_set_cow_log(c, cow);
+
+        /* Step 1: Write V1 @ 0 and surviving neighbor keepW @ 4 MiB -> commit to CoW */
+        assert(ic_cache_write(c, 0ULL, v1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(ic_cache_write(c, 4ULL * 1024 * 1024, keepW, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(ic_cache_flush(c, 0, 0) == IC_OK);
+
+        /* Step 2: Overwrite offset 0 with V2 via bypass path #path */
+        if (path == 0) {
+            assert(ic_cache_write(c, 0ULL, v2, 4096u, IC_WRITE_FLAG_PAGING_IO) == IC_OK);
+        } else if (path == 1) {
+            assert(ic_cache_write(c, 0ULL, v2, 4096u, IC_WRITE_FLAG_WRITE_THROUGH) == IC_OK);
+        } else if (path == 2) {
+            assert(ic_cache_write(c, 0ULL, big_v2, 1024u * 1024u, IC_WRITE_FLAG_NONE) == IC_OK);
+        } else {
+            /* Background elevator home write: dirty V2 in L1, age out, run bg tick! */
+            assert(ic_cache_write(c, 0ULL, v2, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+            d.clock_ms += 10000ULL;
+            assert(ic_cache_background_tick(c, 64u) == IC_OK);
+        }
+
+        /* Step 3: Sudden hard power loss without clean close/destage! */
+        ic_cache_set_cow_log(c, NULL);
+        ic_cow_close(cow, 0);
+        ic_cache_destroy(c);
+        adv_power_loss(&d);
+
+        /* Step 4: Phase-0 RECOVER_ONLY -> offset 0 MUST keep V2 (never V1!), neighbor keepW MUST replay! */
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(d.stable_mem + 0ULL, v2, 4096u) == 0);
+        assert(memcmp(d.stable_mem + 4ULL * 1024 * 1024, keepW, 4096u) == 0);
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+    free(big_v2);
+
+    /* Path 5: Online Shrink -> tail CoW V1 purged + superblock checkpointed -> external V2 survives power-loss! */
+    {
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_COW_EXTENT low_ext = { 1024ULL * 1024ULL, 2ULL * 1024 * 1024 }; /* Inside shrunk 4 MiB boundary */
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &low_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+
+        IC_CONFIG cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.volume_bytes   = vol_size;
+        cfg.max_blocks     = 128u;
+        cfg.target_blocks  = 128u;
+        cfg.min_blocks     = 32u;
+        cfg.defer_write_ms = 15000u;
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        ic_cache_set_cow_log(c, cow);
+
+        const ic_u64 shrink_to = 4ULL * 1024 * 1024;
+        const ic_u64 tail_off  = 8ULL * 1024 * 1024;
+        assert(ic_cache_write(c, 0ULL, keepW, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(ic_cache_write(c, tail_off, v1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(ic_cache_flush(c, 0, 0) == IC_OK); /* Both in CoW */
+
+        assert(ic_cache_resize_volume(c, shrink_to) == IC_OK);
+        /* External partition now owns tail_off and writes V2 durably to platter */
+        assert(adv_write(&d, tail_off, v2, 4096u) == IC_OK);
+        assert(adv_flush(&d) == IC_OK);
+
+        ic_cache_set_cow_log(c, NULL);
+        ic_cow_close(cow, 0);
+        ic_cache_destroy(c);
+        adv_power_loss(&d);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, shrink_to, &low_ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(d.stable_mem + 0ULL, keepW, 4096u) == 0);
+        assert(memcmp(d.stable_mem + tail_off, v2, 4096u) == 0);
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+
+    printf("[PASS] T-C05 cow_waw_tombstone_all_5_bypass_paths (PagingIO, WT, WriteAround>=1M, BgElevator, OnlineShrink -> 0 V1 time-travel!)\n");
+}
+
+/* ==================== T-C06: RECOVER_ONLY Zero-Write Guarantee on Raw User Data ==================== */
+
+static void test_tc06_cow_recover_only_zero_writes_on_raw_data(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 4ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 2ULL * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+    ADV_DISK d = adv_disk_create(vol_size);
+    ic_u8 *snap = (ic_u8 *)malloc((size_t)vol_size);
+    assert(snap != NULL);
+    memcpy(snap, d.volatile_mem, (size_t)vol_size);
+
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+    assert(cow == NULL && err == IC_ERR_CORRUPT);
+    assert(d.write_ops == 0u && d.flush_ops == 0u);
+    assert(memcmp(d.volatile_mem, snap, (size_t)vol_size) == 0);
+    assert(memcmp(d.stable_mem, snap, (size_t)vol_size) == 0);
+
+    free(snap);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C06 cow_recover_only_zero_writes_on_raw_data (IC_ERR_CORRUPT with 0 bytes modified)\n");
+}
+
+/* ==================== T-C07: Dual Superblock Corruption Matrix ==================== */
+
+static void test_tc07_dual_superblock_corruption_matrix(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 6ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 2ULL * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+
+    ic_u8 p1[4096];
+    memset(p1, 0xE4, sizeof(p1));
+
+    /* Matrix 1 & 2: Corrupt Slot A alone, then Slot B alone -> RECOVER_ONLY succeeds from surviving slot! */
+    for (int corrupt_slot = 0; corrupt_slot < 2; ++corrupt_slot) {
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+        IC_COW_WRITE_SLICE s = { 0ULL, 4096u, p1 };
+        assert(ic_cow_append_batch(cow, &s, 1u) == IC_OK);
+        ic_cow_close(cow, 0);
+
+        /* Corrupt target superblock slot */
+        ic_u64 bad_off = cow_off + ((ic_u64)corrupt_slot * IC_COW_PAGE_SIZE);
+        d.volatile_mem[bad_off + 16u] ^= 0xFFu;
+        d.stable_mem[bad_off + 16u]   ^= 0xFFu;
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(d.stable_mem, p1, 4096u) == 0);
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+
+    /* Matrix 3: gen A (3) < gen B (5) -> RECOVER_ONLY MUST pick Slot B (gen=5)! */
+    {
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+        ic_cow_close(cow, 1);
+
+        IC_COW_SUPERBLOCK *sbA = (IC_COW_SUPERBLOCK *)(d.volatile_mem + cow_off);
+        IC_COW_SUPERBLOCK *sbB = (IC_COW_SUPERBLOCK *)(d.volatile_mem + cow_off + IC_COW_PAGE_SIZE);
+        sbA->generation = 3ULL;
+        sbA->checkpoint_seq = 10ULL;
+        adv_seal_sb_crc(sbA);
+        sbB->generation = 5ULL;
+        sbB->checkpoint_seq = 0ULL;
+        adv_seal_sb_crc(sbB);
+
+        /* Place a gen=5 segment at ring offset 0 */
+        ic_u8 *seg_ptr = d.volatile_mem + cow_off + IC_COW_RING_START;
+        memset(seg_ptr, 0, 8192u);
+        IC_COW_SEG_HEADER *hdr = (IC_COW_SEG_HEADER *)seg_ptr;
+        memcpy(hdr->magic, IC_COW_SEG_MAGIC, 8);
+        hdr->entry_count = 1u;
+        hdr->total_segment_bytes = 8192u;
+        hdr->generation = 5ULL;
+        hdr->seq = 1ULL;
+        hdr->payload_bytes = 4096u;
+        hdr->entries[0].target_byte_offset = 4096ULL;
+        hdr->entries[0].length_bytes = 4096u;
+        hdr->entries[0].payload_offset = 0u;
+        memcpy(seg_ptr + IC_COW_PAGE_SIZE, p1, 4096u);
+        adv_seal_seg_crc(hdr, seg_ptr + IC_COW_PAGE_SIZE);
+        assert(adv_flush(&d) == IC_OK);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(d.stable_mem + 4096ULL, p1, 4096u) == 0);
+        ic_cow_close(rec, 1);
+
+        /* Matrix 4: Corrupt BOTH slots -> RECOVER_ONLY fails 0-write, RECOVER_OR_FORMAT formats fresh! */
+        d.volatile_mem[cow_off] ^= 0xFFu;
+        d.volatile_mem[cow_off + IC_COW_PAGE_SIZE] ^= 0xFFu;
+        ic_u64 w0 = d.write_ops;
+        assert(ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err) == NULL);
+        assert(err == IC_ERR_CORRUPT && d.write_ops == w0);
+
+        IC_COW_LOG *fmt = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_OR_FORMAT, &err);
+        assert(fmt != NULL && err == IC_OK);
+        ic_cow_close(fmt, 1);
+        adv_disk_destroy(&d);
+    }
+
+    printf("[PASS] T-C07 dual_superblock_corruption_matrix (SlotA bad, SlotB bad, gen A<B winner, both bad RECOVER_ONLY vs FORMAT)\n");
+}
+
+/* ==================== T-C08: CoW Torn Write at Every Stage ==================== */
+
+static void test_tc08_cow_torn_write_every_stage(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 6ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 2ULL * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+    ic_u8 good1[4096], bad2[4096];
+    memset(good1, 0x51, sizeof(good1));
+    memset(bad2, 0x99, sizeof(bad2));
+
+    /* 5 stages: 0=partial header, 1=partial payload, 2=flipped header CRC bit, 3=torn wrap marker, 4=seq gap */
+    for (int stage = 0; stage < 5; ++stage) {
+        ADV_DISK d = adv_disk_create(vol_size);
+        ic_u8 orig2[4096];
+        memcpy(orig2, d.stable_mem + 16384ULL, sizeof(orig2));
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+
+        IC_COW_WRITE_SLICE s1 = { 0ULL, 4096u, good1 };
+        assert(ic_cow_append_batch(cow, &s1, 1u) == IC_OK); /* Lands at ring_off 0..8192 (seq=1) */
+        IC_COW_WRITE_SLICE s2 = { 16384ULL, 4096u, bad2 };
+        assert(ic_cow_append_batch(cow, &s2, 1u) == IC_OK); /* Lands at ring_off 8192..16384 (seq=2) */
+        ic_cow_close(cow, 0);
+
+        ic_u8 *seg2 = d.volatile_mem + cow_off + IC_COW_RING_START + 8192ULL;
+        if (stage == 0) {
+            /* Partial header: sector 0 landed while sectors 1..7 of the 4 KiB header retain prior platter bytes! */
+            memset(seg2 + 512u, 0xEE, IC_COW_PAGE_SIZE - 512u);
+        } else if (stage == 1) {
+            /* Partial payload: corrupt tail bytes of payload */
+            memset(seg2 + IC_COW_PAGE_SIZE + 2048u, 0xFF, 2048u);
+        } else if (stage == 2) {
+            /* Single flipped bit in header CRC32C */
+            ((IC_COW_SEG_HEADER *)seg2)->header_crc32c ^= 1u;
+        } else if (stage == 3) {
+            /* Torn wrap marker right after seg 1 */
+            memset(seg2, 0, IC_COW_PAGE_SIZE);
+            IC_COW_SEG_HEADER *wh = (IC_COW_SEG_HEADER *)seg2;
+            memcpy(wh->magic, IC_COW_WRAP_MAGIC, 8);
+            wh->generation = 1ULL;
+            wh->header_crc32c = ic_crc32c(seg2, IC_COW_PAGE_SIZE) ^ 0x80u; /* Torn wrap CRC! */
+        } else {
+            /* Sequence gap: valid CRC32C segment with seq = 3 (skipping seq = 2!) */
+            IC_COW_SEG_HEADER *h = (IC_COW_SEG_HEADER *)seg2;
+            h->seq = 3ULL;
+            adv_seal_seg_crc(h, seg2 + IC_COW_PAGE_SIZE);
+        }
+        assert(adv_flush(&d) == IC_OK);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(d.stable_mem + 0ULL, good1, 4096u) == 0);
+        assert(memcmp(d.stable_mem + 16384ULL, orig2, 4096u) == 0);
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+
+    printf("[PASS] T-C08 cow_torn_write_every_stage (partial hdr, partial payload, flipped CRC, torn wrap, seq gap)\n");
+}
+
+/* ==================== T-C09: Malicious Valid-CRC32C Metadata + >2 TiB 64-bit Log LBA ==================== */
+
+typedef struct _SPARSE_5TB_DISK {
+    ic_u64 vol_bytes;
+    ic_u64 cow_base;
+    ic_u64 win_log_off;
+    ic_u8  home_blk[IC_BLOCK_SIZE];
+    ic_u8  sb_pages[IC_COW_RING_START];
+    ic_u8  ring_win[65536];
+} SPARSE_5TB_DISK;
+
+static IC_RESULT sparse5tb_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
+    SPARSE_5TB_DISK *s = (SPARSE_5TB_DISK *)ctx;
+    if (off + len <= IC_BLOCK_SIZE) {
+        memcpy(buf, s->home_blk + off, len);
+        return IC_OK;
+    }
+    if (off >= s->cow_base && off + len <= s->cow_base + IC_COW_RING_START) {
+        memcpy(buf, s->sb_pages + (off - s->cow_base), len);
+        return IC_OK;
+    }
+    ic_u64 win_phys = s->cow_base + s->win_log_off;
+    if (off >= win_phys && off + len <= win_phys + sizeof(s->ring_win)) {
+        memcpy(buf, s->ring_win + (off - win_phys), len);
+        return IC_OK;
+    }
+    memset(buf, 0, len);
+    return IC_OK;
+}
+
+static IC_RESULT sparse5tb_write(void *ctx, ic_u64 off, const void *buf, ic_u32 len) {
+    SPARSE_5TB_DISK *s = (SPARSE_5TB_DISK *)ctx;
+    if (off + len <= IC_BLOCK_SIZE) {
+        memcpy(s->home_blk + off, buf, len);
+        return IC_OK;
+    }
+    if (off >= s->cow_base && off + len <= s->cow_base + IC_COW_RING_START) {
+        memcpy(s->sb_pages + (off - s->cow_base), buf, len);
+        return IC_OK;
+    }
+    ic_u64 win_phys = s->cow_base + s->win_log_off;
+    if (off >= win_phys && off + len <= win_phys + sizeof(s->ring_win)) {
+        memcpy(s->ring_win + (off - win_phys), buf, len);
+        return IC_OK;
+    }
+    return IC_ERR_OUT_OF_RANGE;
+}
+
+static IC_RESULT sparse5tb_flush(void *ctx) { (void)ctx; return IC_OK; }
+
+static void test_tc09_cow_malicious_valid_crc_and_gt_2tb_lba(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 6ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 2ULL * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+
+    /* Part A: 4 crafted malicious segments with 100% VALID header+payload CRC32C MUST ALL be rejected! */
+    for (int atk = 0; atk < 4; ++atk) {
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL);
+        ic_cow_close(cow, 1);
+
+        ic_u8 sb_snap[IC_COW_RING_START];
+        memcpy(sb_snap, d.stable_mem + cow_off, sizeof(sb_snap));
+
+        ic_u8 *seg = d.volatile_mem + cow_off + IC_COW_RING_START;
+        memset(seg, 0, 12288u);
+        IC_COW_SEG_HEADER *h = (IC_COW_SEG_HEADER *)seg;
+        memcpy(h->magic, IC_COW_SEG_MAGIC, 8);
+        h->generation = 1ULL;
+        h->seq = 1ULL;
+        h->payload_bytes = 4096u;
+        h->total_segment_bytes = 8192u;
+        memset(seg + IC_COW_PAGE_SIZE, 0xFA, 4096u);
+
+        if (atk == 0) {
+            /* Attack 0: OOB target beyond volume_bytes */
+            h->entry_count = 1u;
+            h->entries[0].target_byte_offset = vol_size;
+            h->entries[0].length_bytes = 4096u;
+            h->entries[0].payload_offset = 0u;
+        } else if (atk == 1) {
+            /* Attack 1: Self-overlap attempting to overwrite CoW superblock! */
+            h->entry_count = 1u;
+            h->entries[0].target_byte_offset = cow_off;
+            h->entries[0].length_bytes = 4096u;
+            h->entries[0].payload_offset = 0u;
+        } else if (atk == 2) {
+            /* Attack 2: Overlapping entry payload offsets (e[1] overlaps e[0]) */
+            h->entry_count = 2u;
+            h->entries[0].target_byte_offset = 0ULL;
+            h->entries[0].length_bytes = 4096u;
+            h->entries[0].payload_offset = 0u;
+            h->entries[1].target_byte_offset = 4096ULL;
+            h->entries[1].length_bytes = 2048u;
+            h->entries[1].payload_offset = 512u;
+        } else {
+            /* Attack 3: u64 target wraparound */
+            h->entry_count = 1u;
+            h->entries[0].target_byte_offset = 0xFFFFFFFFFFFFF000ULL;
+            h->entries[0].length_bytes = 8192u;
+            h->entries[0].payload_offset = 0u;
+        }
+        adv_seal_seg_crc(h, seg + IC_COW_PAGE_SIZE);
+        assert(adv_flush(&d) == IC_OK);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        IC_COW_STATS st;
+        ic_cow_get_stats(rec, &st);
+        assert(st.recovered_segments == 0u);
+        assert(memcmp(d.stable_mem + cow_off, sb_snap, sizeof(sb_snap)) == 0);
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+
+    /* Part B: >2 TiB 64-bit sector_log_lba proof on sparse 5 TiB virtual disk! */
+    {
+        SPARSE_5TB_DISK *sd = (SPARSE_5TB_DISK *)calloc(1, sizeof(SPARSE_5TB_DISK));
+        assert(sd != NULL);
+        const ic_u64 TiB = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+        sd->vol_bytes   = 5ULL * TiB;
+        sd->cow_base    = 1ULL * TiB;
+        const ic_u64 cow_len_3tb = 3ULL * TiB;
+        const ic_u64 tail_2_5tb  = (2ULL * TiB) + (512ULL * 1024ULL * 1024ULL * 1024ULL);
+        sd->win_log_off = IC_COW_RING_START + tail_2_5tb; /* > 2.5 TiB logical offset -> sector_log_lba > 2^32! */
+
+        /* Seed valid superblock pointing tail_offset to 2.5 TiB */
+        IC_COW_SUPERBLOCK *sb = (IC_COW_SUPERBLOCK *)sd->sb_pages;
+        memcpy(sb->magic, IC_COW_SUPER_MAGIC, 8);
+        sb->version = 1u;
+        sb->generation = 7ULL;
+        sb->total_bytes = cow_len_3tb;
+        sb->ring_start_offset = IC_COW_RING_START;
+        sb->ring_size_bytes = cow_len_3tb - IC_COW_RING_START;
+        sb->checkpoint_seq = 99ULL;
+        sb->tail_offset = tail_2_5tb;
+        adv_seal_sb_crc(sb);
+
+        IC_DISK_OPS sops;
+        memset(&sops, 0, sizeof(sops));
+        sops.ctx = sd;
+        sops.read_bytes = sparse5tb_read;
+        sops.write_bytes = sparse5tb_write;
+        sops.flush_disk = sparse5tb_flush;
+
+        IC_COW_EXTENT ext3t = { sd->cow_base, cow_len_3tb };
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&sops, sd->vol_bytes, &ext3t, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(cow != NULL && err == IC_OK);
+
+        ic_u8 pat[4096], outblk[IC_BLOCK_SIZE];
+        for (ic_u32 i = 0; i < 4096u; ++i) pat[i] = (ic_u8)((i * 37u + 0xA7u) & 0xFFu);
+        IC_COW_WRITE_SLICE sl = { 4096ULL, 4096u, pat };
+        assert(ic_cow_append_batch(cow, &sl, 1u) == IC_OK);
+
+        /* Verify 64-bit sector_log_lba read-back above 2.5 TiB! */
+        ic_u32 filled = 0;
+        memset(outblk, 0, sizeof(outblk));
+        assert(ic_cow_read_block(cow, 0ULL, 0x0000FF00u, outblk, &filled) == IC_OK);
+        assert(filled == 0x0000FF00u);
+        assert(memcmp(outblk + 4096u, pat, 4096u) == 0);
+
+        /* Simulate crash & verify Phase-0 recovery replays > 2.5 TiB segment to home LBA! */
+        ic_cow_close(cow, 0);
+        IC_COW_LOG *rec = ic_cow_open(&sops, sd->vol_bytes, &ext3t, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        assert(memcmp(sd->home_blk + 4096u, pat, 4096u) == 0);
+        ic_cow_close(rec, 1);
+        free(sd);
+    }
+
+    printf("[PASS] T-C09 cow_malicious_valid_crc_and_gt_2tb_lba (4 valid-CRC attacks blocked + 64-bit >2.5 TiB log LBA verified)\n");
+}
+
+/* ==================== T-C10: Sliding-Tail Reclamation Over >3x Ring Size ==================== */
+
+static void test_tc10_cow_sliding_tail_over_3x_ring_size(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 14ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 1024ULL * 1024ULL; /* Small 1 MiB CoW ring (ring_size = 1,040,384 B) */
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    ic_u8 *truth = (ic_u8 *)malloc((size_t)vol_size);
+    assert(truth != NULL);
+    memcpy(truth, d.stable_mem, (size_t)vol_size);
+
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL);
+
+    /* Stream 240 x 16 KiB segments = 4.8 MiB on-ring bytes (> 4.5x ring_size!) with partial sliding destage */
+    ic_u8 blk[IC_BLOCK_SIZE];
+    ic_u32 sliding_reclaims = 0;
+    for (ic_u32 i = 0; i < 240u; ++i) {
+        ic_u64 target = (ic_u64)i * IC_BLOCK_SIZE; /* Ascending LBAs so partial destage cleanly slides tail_offset! */
+        for (ic_u32 k = 0; k < IC_BLOCK_SIZE; ++k) blk[k] = (ic_u8)((i * 23u + (k >> 8)) & 0xFFu);
+        IC_COW_WRITE_SLICE sl = { target, IC_BLOCK_SIZE, blk };
+        assert(ic_cow_append_batch(cow, &sl, 1u) == IC_OK);
+        memcpy(truth + target, blk, IC_BLOCK_SIZE);
+
+        if (i >= 8u && (i % 4u) == 0u) {
+            IC_COW_STATS pre, post;
+            ic_cow_get_stats(cow, &pre);
+            /* Partial destage of 4 blocks while >= 5 blocks stay active in ring! */
+            assert(ic_cow_destage(cow, 0, 4u) == IC_OK);
+            ic_cow_get_stats(cow, &post);
+            assert(post.active_redirect_blocks > 0u);
+            if (post.ring_used_bytes < pre.ring_used_bytes) sliding_reclaims++;
+        }
+    }
+    assert(sliding_reclaims >= 40u);
+
+    /* Hard power loss right after >4x ring wraps -> Phase-0 recover MUST match ALL 240 blocks 100%! */
+    ic_cow_close(cow, 0);
+    adv_power_loss(&d);
+    IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+    assert(rec != NULL && err == IC_OK);
+    assert(memcmp(d.stable_mem, truth, 240ULL * IC_BLOCK_SIZE) == 0);
+    ic_cow_close(rec, 1);
+
+    free(truth);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C10 cow_sliding_tail_over_3x_ring_size (>4.5x ring_size streamed, %u sliding tail reclaims, crash-exact)\n",
+           sliding_reclaims);
+}
+
+/* ==================== T-C11: Unaligned Read Hitting L1 Dirty & L2 CoW ==================== */
+
+static void test_tc11_unaligned_read_l1_dirty_and_l2_cow(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_COW_EXTENT ext = { 6ULL * 1024 * 1024, 2ULL * 1024 * 1024 };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    ic_u8 w1[4096], w2[4096], r_unaligned[333];
+    memset(w1, 0xC3, sizeof(w1));
+    memset(w2, 0x5E, sizeof(w2));
+
+    /* L1 dirty hit */
+    assert(ic_cache_write(c, 0ULL, w1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_read(c, 137ULL, r_unaligned, sizeof(r_unaligned)) == IC_OK);
+    for (ic_u32 i = 0; i < sizeof(r_unaligned); ++i) assert(r_unaligned[i] == 0xC3u);
+
+    /* L2 CoW-only hit */
+    assert(ic_cache_write(c, 65536ULL, w2, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    assert(ic_cache_read(c, 65536ULL + 77ULL, r_unaligned, sizeof(r_unaligned)) == IC_OK);
+    for (ic_u32 i = 0; i < sizeof(r_unaligned); ++i) assert(r_unaligned[i] == 0x5Eu);
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C11 unaligned_read_l1_dirty_and_l2_cow (returns latest bytes from both L1 dirty & L2 CoW)\n");
+}
+
+/* ==================== T-C12: Paging Write IC_ERR_NO_MEMORY Preserves L1 & dirty_mask ==================== */
+
+static void test_tc12_paging_write_oom_preserves_l1_and_dirty_mask(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 good[4096], bad[4096], check[4096];
+    memset(good, 0x11, sizeof(good));
+    memset(bad, 0xEE, sizeof(bad));
+    assert(ic_cache_write(c, 131072ULL, good, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+
+    d.fail_write_err = IC_ERR_NO_MEMORY;
+    assert(ic_cache_write(c, 131072ULL, bad, 4096u, IC_WRITE_FLAG_PAGING_IO) == IC_ERR_NO_MEMORY);
+    d.fail_write_err = IC_OK;
+
+    IC_STATS st;
+    ic_cache_get_stats(c, &st);
+    assert(st.dirty_blocks == 1u);
+    assert(ic_cache_read(c, 131072ULL, check, 4096u) == IC_OK);
+    assert(memcmp(check, good, 4096u) == 0);
+    assert(ic_cache_flush(c, 1, 0) == IC_OK);
+    assert(memcmp(d.stable_mem + 131072ULL, good, 4096u) == 0);
+
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C12 paging_write_oom_preserves_l1_and_dirty_mask (zero silent loss on IC_ERR_NO_MEMORY)\n");
+}
+
+/* ==================== T-C13: 4Kn (sector_size = 4096) Strict Alignment on EVERY Lower I/O ==================== */
+
+static void test_tc13_4kn_strict_alignment_every_io(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    d.enforce_align = 4096u; /* Hard asserts (off % 4096 == 0 && len % 4096 == 0) on EVERY read & write! */
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_COW_EXTENT cow_ext = { 12ULL * 1024 * 1024, 2ULL * 1024 * 1024 };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    cfg.sector_size    = 4096u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    ic_u8 *truth = (ic_u8 *)malloc((size_t)vol_size);
+    assert(truth != NULL);
+    memcpy(truth, d.stable_mem, (size_t)vol_size);
+
+    ic_u8 buf16[16384];
+    ic_u64 rng = 0x4B4E4B4E99887766ULL;
+    for (ic_u32 i = 0; i < 1500u; ++i) {
+        ic_u32 len = (1u + (ic_u32)(xorshift64(&rng) % 4u)) * 4096u;
+        ic_u64 off = (xorshift64(&rng) % (((12ULL * 1024 * 1024) - len) / 4096ULL)) * 4096ULL;
+        if (i % 3u == 0) {
+            for (ic_u32 k = 0; k < len; ++k) buf16[k] = (ic_u8)((i * 19u + k) & 0xFFu);
+            assert(ic_cache_write(c, off, buf16, len, IC_WRITE_FLAG_NONE) == IC_OK);
+            memcpy(truth + off, buf16, len);
+        } else {
+            assert(ic_cache_read(c, off, buf16, len) == IC_OK);
+            assert(memcmp(buf16, truth + off, len) == 0);
+        }
+        if (i % 100u == 99u) assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    }
+    assert(ic_cache_flush(c, 1, 1) == IC_OK);
+    adv_power_loss(&d);
+    assert(memcmp(d.stable_mem, truth, 12ULL * 1024 * 1024) == 0);
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    free(truth);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C13 4kn_strict_alignment_every_io (1,500 mixed 4Kn ops -> 100%% 4 KiB-aligned disk I/Os)\n");
+}
+
+/* ==================== T-C14: u64 byte_offset + len Wraparound Rejected Safely ==================== */
+
+static void test_tc14_u64_offset_len_wraparound_rejected(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 buf[8192];
+    memset(buf, 0xAB, sizeof(buf));
+    assert(ic_cache_read(c, 0xFFFFFFFFFFFFF000ULL, buf, 8192u) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_write(c, 0xFFFFFFFFFFFFF000ULL, buf, 8192u, IC_WRITE_FLAG_NONE) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_read(c, 0xFFFFFFFFFFFFFFFFULL, buf, 512u) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_write(c, 0xFFFFFFFFFFFFFFFFULL, buf, 512u, IC_WRITE_FLAG_WRITE_THROUGH) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_read(c, vol_size - 512ULL, buf, 1024u) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_write(c, vol_size - 512ULL, buf, 1024u, IC_WRITE_FLAG_NONE) == IC_ERR_OUT_OF_RANGE);
+
+    IC_RESULT cerr = IC_OK;
+    IC_COW_EXTENT wrap_ext = { 0xFFFFFFFFFFFFF000ULL, 2ULL * 1024 * 1024 };
+    assert(ic_cow_open(&ops, vol_size, &wrap_ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr) == NULL);
+
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C14 u64_offset_len_wraparound_rejected (all u64 wrap & boundary straddlers cleanly rejected)\n");
+}
+
+/* ==================== T-C15: Online Shrink Flushes Dirty Tail Blocks + Extend Works ==================== */
+
+static void test_tc15_online_shrink_flushes_dirty_tail_and_extend(void) {
+    const ic_u64 max_size    = 8ULL * 1024 * 1024;
+    const ic_u64 init_size   = 6ULL * 1024 * 1024;
+    const ic_u64 shrink_size = 3ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(max_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = init_size;
+    cfg.max_blocks     = 128u;
+    cfg.target_blocks  = 128u;
+    cfg.min_blocks     = 32u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 head_pat[4096], tail_pat[4096], ext_pat[4096], rbuf[4096];
+    memset(head_pat, 0x31, sizeof(head_pat));
+    memset(tail_pat, 0x62, sizeof(tail_pat));
+    memset(ext_pat,  0x93, sizeof(ext_pat));
+
+    /* Dirty both kept head (< 3 MiB) AND tail (>= 3 MiB) in L1 RAM */
+    assert(ic_cache_write(c, 4096ULL, head_pat, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_write(c, 5ULL * 1024 * 1024, tail_pat, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+
+    /* Shrink to 3 MiB: dirty tail block MUST be flushed to stable_mem BEFORE shrinking, NOT discarded! */
+    assert(ic_cache_resize_volume(c, shrink_size) == IC_OK);
+    adv_power_loss(&d);
+    assert(memcmp(d.stable_mem + 4096ULL, head_pat, 4096u) == 0);
+    assert(memcmp(d.stable_mem + 5ULL * 1024 * 1024, tail_pat, 4096u) == 0);
+    assert(ic_cache_read(c, shrink_size, rbuf, 4096u) == IC_ERR_OUT_OF_RANGE);
+
+    /* Extend to 8 MiB and verify read/write at extended tail works cleanly */
+    assert(ic_cache_resize_volume(c, max_size) == IC_OK);
+    assert(ic_cache_read(c, 5ULL * 1024 * 1024, rbuf, 4096u) == IC_OK);
+    assert(memcmp(rbuf, tail_pat, 4096u) == 0);
+    assert(ic_cache_write(c, 7ULL * 1024 * 1024, ext_pat, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 1, 0) == IC_OK);
+    assert(memcmp(d.stable_mem + 7ULL * 1024 * 1024, ext_pat, 4096u) == 0);
+
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C15 online_shrink_flushes_dirty_tail_and_extend (dirty tail flushed durably before shrink + extend OK)\n");
+}
+
+/* ==================== T-C16: ARC Low-Memory Dynamic Halving Shadow Stress ==================== */
+
+static void test_tc16_arc_low_memory_halving_shadow_stress(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 12ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    ic_u8 *shadow = (ic_u8 *)malloc((size_t)vol_size);
+    assert(shadow != NULL);
+    memcpy(shadow, d.stable_mem, (size_t)vol_size);
+
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 256u; /* 4 MiB */
+    cfg.target_blocks  = 256u;
+    cfg.min_blocks     = 16u;  /* 256 KiB extreme low-memory floor! */
+    cfg.defer_write_ms = 3000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    ic_u8 wbuf[16384], rbuf[16384];
+    ic_u64 rng = 0x10C04E4055AA1234ULL;
+    ic_u32 shrink_ops = 0;
+
+    for (ic_u32 step = 0; step < 20000u; ++step) {
+        d.clock_ms += (xorshift64(&rng) % 25u);
+        ic_u32 act = (ic_u32)(xorshift64(&rng) % 100u);
+        if (act < 45u) {
+            ic_u32 len = (1u + (ic_u32)(xorshift64(&rng) % 32u)) * 512u;
+            ic_u64 off = (xorshift64(&rng) % ((cow_off - len) / 512ULL)) * 512ULL;
+            assert(ic_cache_read(c, off, rbuf, len) == IC_OK);
+            assert(memcmp(rbuf, shadow + off, len) == 0);
+        } else if (act < 85u) {
+            ic_u32 len = (1u + (ic_u32)(xorshift64(&rng) % 32u)) * 512u;
+            ic_u64 off = (xorshift64(&rng) % ((cow_off - len) / 512ULL)) * 512ULL;
+            ic_u8 pat = (ic_u8)((step * 29u + (off >> 9)) & 0xFFu);
+            memset(wbuf, pat, len);
+            assert(ic_cache_write(c, off, wbuf, len, IC_WRITE_FLAG_NONE) == IC_OK);
+            memcpy(shadow + off, wbuf, len);
+        } else if (act < 93u) {
+            assert(ic_cache_on_low_memory(c) == IC_OK);
+            IC_STATS st;
+            ic_cache_get_stats(c, &st);
+            assert(st.live_blocks <= st.target_blocks);
+            assert(st.target_blocks >= cfg.min_blocks);
+            shrink_ops++;
+        } else if (act < 97u) {
+            assert(ic_cache_on_memory_recovered(c) == IC_OK);
+        } else {
+            assert(ic_cache_flush(c, 0, 0) == IC_OK);
+        }
+    }
+
+    assert(ic_cache_flush(c, 1, 1) == IC_OK);
+    adv_power_loss(&d);
+    assert(memcmp(d.stable_mem, shadow, (size_t)cow_off) == 0);
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    free(shadow);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C16 arc_low_memory_halving_shadow_stress (20k ops, %u low-mem halvings -> 100%% byte-exact)\n",
+           shrink_ops);
+}
+
+/* ==================== T-C17: HotPack Atomic Publish, Anchor Tamper, Extent Guard & Single-Pass CRC ==================== */
+
+static void test_tc17_hotpack_atomic_tamper_extents_single_pass_crc(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 hp_off   = 12ULL * 1024 * 1024;
+    const ic_u64 hp_len   = 4ULL  * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 256u;
+    cfg.target_blocks  = 256u;
+    cfg.min_blocks     = 32u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    /* Reject bad extents (non-4K/non-512B, overlapping, OOB) */
+    IC_HOTPACK_RESULT hr;
+    IC_COW_EXTENT bad_align = { 513ULL, 1024ULL * 1024ULL };
+    IC_COW_EXTENT bad_512   = { 512ULL, 1024ULL * 1024ULL };
+    IC_COW_EXTENT bad_oob   = { vol_size - 4096ULL, 1024ULL * 1024ULL };
+    IC_COW_EXTENT bad_ov[2] = { { hp_off, 2ULL * 1024 * 1024 }, { hp_off + 1024ULL * 1024ULL, 2ULL * 1024 * 1024 } };
+    assert(ic_hotpack_save(c, &ops, &bad_align, 1, NULL, 0, &hr) == IC_ERR_INVALID_ARG);
+    assert(ic_hotpack_save(c, &ops, &bad_512, 1, NULL, 0, &hr) == IC_ERR_INVALID_ARG);
+    assert(ic_hotpack_save(c, &ops, &bad_oob, 1, NULL, 0, &hr) == IC_ERR_INVALID_ARG);
+    assert(ic_hotpack_save(c, &ops, bad_ov, 2, NULL, 0, &hr) == IC_ERR_INVALID_ARG);
+    assert(ic_hotpack_load(c, &ops, bad_ov, 2, &hr) == IC_ERR_INVALID_ARG);
+
+    /* Populate 64 hot T2 blocks & seal HotPack atomically */
+    ic_u8 buf[IC_BLOCK_SIZE];
+    for (int pass = 0; pass < 2; ++pass) {
+        for (ic_u32 i = 0; i < 64u; ++i) {
+            assert(ic_cache_read(c, (ic_u64)(i * 4u + 1u) * IC_BLOCK_SIZE, buf, IC_BLOCK_SIZE) == IC_OK);
+        }
+    }
+    IC_COW_EXTENT hp_ext = { hp_off, hp_len };
+    ic_u64 anchors[2] = { 0ULL, 65536ULL };
+    assert(ic_hotpack_save(c, &ops, &hp_ext, 1, anchors, 2, &hr) == IC_OK);
+    assert(hr.blocks_processed == 64u);
+    ic_cache_destroy(c);
+
+    /* 1. Unsealed / torn header (atomic publish guard) -> rejected cleanly */
+    ic_u8 saved_hdr[IC_HOTPACK_PAGE_SIZE];
+    memcpy(saved_hdr, d.stable_mem + hp_off, sizeof(saved_hdr));
+    d.volatile_mem[hp_off + 20u] ^= 0xFFu;
+    IC_CACHE *c_bad = ic_cache_create(&cfg, &ops);
+    assert(ic_hotpack_load(c_bad, &ops, &hp_ext, 1, &hr) == IC_ERR_CORRUPT);
+    assert(hr.rejected_corrupt == 1u && hr.blocks_processed == 0u);
+    ic_cache_destroy(c_bad);
+    memcpy(d.volatile_mem + hp_off, saved_hdr, sizeof(saved_hdr));
+
+    /* 2. Single-bit payload bit-rot -> caught by per-block CRC32C, other 63 blocks load cleanly! */
+    ic_u64 payload0_off = hp_off + IC_HOTPACK_PAGE_SIZE + 4096ULL;
+    d.volatile_mem[payload0_off + 123u] ^= 0x01u;
+    IC_CACHE *c_rot = ic_cache_create(&cfg, &ops);
+    assert(ic_hotpack_load(c_rot, &ops, &hp_ext, 1, &hr) == IC_OK);
+    assert(hr.rejected_corrupt == 1u && hr.blocks_processed == 63u);
+    ic_cache_destroy(c_rot);
+    d.volatile_mem[payload0_off + 123u] ^= 0x01u;
+
+    /* 3. Offline anchor tamper -> rejected 100% */
+    d.volatile_mem[anchors[1] + 5u] ^= 0x80u;
+    IC_CACHE *c_tamper = ic_cache_create(&cfg, &ops);
+    assert(ic_hotpack_load(c_tamper, &ops, &hp_ext, 1, &hr) == IC_ERR_CORRUPT);
+    assert(hr.rejected_offline_modified == 1u && hr.blocks_processed == 0u);
+    ic_cache_destroy(c_tamper);
+    d.volatile_mem[anchors[1] + 5u] ^= 0x80u;
+
+    /* 4. Clean load after power-loss verifies all 64 blocks byte-exact! */
+    adv_power_loss(&d);
+    IC_CACHE *c_ok = ic_cache_create(&cfg, &ops);
+    assert(ic_hotpack_load(c_ok, &ops, &hp_ext, 1, &hr) == IC_OK);
+    assert(hr.blocks_processed == 64u && hr.rejected_corrupt == 0u);
+    for (ic_u32 i = 0; i < 64u; ++i) {
+        assert(ic_cache_read(c_ok, (ic_u64)(i * 4u + 1u) * IC_BLOCK_SIZE, buf, IC_BLOCK_SIZE) == IC_OK);
+        assert(memcmp(buf, d.stable_mem + (ic_u64)(i * 4u + 1u) * IC_BLOCK_SIZE, IC_BLOCK_SIZE) == 0);
+    }
+    ic_cache_destroy(c_ok);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C17 hotpack_atomic_tamper_extents_single_pass_crc (atomic hdr, bit-rot, offline anchor, bad extents)\n");
+}
+
+/* ==================== T-C18: Slicing-by-8 CRC32C Bit-Exactness & >= 1000 MiB/s Throughput ==================== */
+
+static ic_u32 ref_crc32c_bit(ic_u32 crc, const void *data, ic_u64 len) {
+    const ic_u8 *p = (const ic_u8 *)data;
+    ic_u32 c = ~crc;
+    for (ic_u64 i = 0; i < len; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
+        }
+    }
+    return ~c;
+}
+
+static void test_tc18_crc32c_s8_bit_exact_and_throughput(void) {
+    assert(ic_crc32c("123456789", 9u) == 0xE3069283u);
+    assert(ic_crc32c("", 0u) == 0u);
+
+    ic_u8 sample[4112];
+    for (ic_u32 i = 0; i < sizeof(sample); ++i) sample[i] = (ic_u8)((i * 73u + 0x5Au) & 0xFFu);
+    for (ic_u32 off = 0; off < 8u; ++off) {
+        for (ic_u32 len = 0; len <= 129u; ++len) {
+            assert(ic_crc32c(sample + off, len) == ref_crc32c_bit(0u, sample + off, len));
+        }
+        assert(ic_crc32c(sample + off, 512u) == ref_crc32c_bit(0u, sample + off, 512u));
+        assert(ic_crc32c(sample + off, 4096u) == ref_crc32c_bit(0u, sample + off, 4096u));
+    }
+    ic_u32 inc = ic_crc32c_update(0u, sample, 137u);
+    inc = ic_crc32c_update(inc, sample + 137u, 3959u);
+    assert(inc == ic_crc32c(sample, 4096u));
+
+    /* Throughput benchmark (16 MiB buffer, best of 3 passes) */
+    const size_t bench_bytes = 16u * 1024u * 1024u;
+    ic_u8 *big = (ic_u8 *)malloc(bench_bytes);
+    assert(big != NULL);
+    for (size_t i = 0; i < bench_bytes; ++i) big[i] = (ic_u8)((i * 31u + 7u) & 0xFFu);
+
+    double best_mib_s = 0.0;
+    volatile ic_u32 sink = 0u;
+    for (int pass = 0; pass < 3; ++pass) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        sink ^= ic_crc32c(big, (ic_u64)bench_bytes);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double sec = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        if (sec > 0.0) {
+            double mib_s = 16.0 / sec;
+            if (mib_s > best_mib_s) best_mib_s = mib_s;
+        }
+    }
+    (void)sink;
+    free(big);
+    assert(best_mib_s >= 1000.0);
+    printf("[PASS] T-C18 crc32c_s8_bit_exact_and_throughput (RFC3720 0xE3069283 bit-exact, %.1f MiB/s >= 1000 MiB/s)\n",
+           best_mib_s);
+}
+
+/* ==================== T-C19: Multi-HDD Conservative NonPagedPoolNx RAM Budget ==================== */
+
+static void test_tc19_multi_hdd_conservative_ram_budget(void) {
+    static const ic_u64 ram_gbs[5]     = { 4ULL, 8ULL, 16ULL, 32ULL, 64ULL };
+    static const ic_u64 cap_mbs[5]     = { 384ULL, 1024ULL, 2048ULL, 4096ULL, 4096ULL };
+    static const ic_u32 disk_counts[4] = { 1u, 2u, 4u, 16u };
+
+    for (ic_u32 r = 0; r < 5u; ++r) {
+        ic_u64 ram_bytes = ram_gbs[r] * 1024ULL * 1024ULL * 1024ULL;
+        ic_u64 global_cap_bytes = cap_mbs[r] * 1024ULL * 1024ULL;
+        for (ic_u32 dc = 0; dc < 4u; ++dc) {
+            ic_u32 ndisks = disk_counts[dc];
+            IC_RAM_BUDGET b = ic_compute_auto_ram_budget(ram_bytes, ndisks);
+            assert(b.min_blocks > 0u);
+            assert(b.min_blocks <= b.target_blocks);
+            assert(b.target_blocks <= b.max_blocks);
+            assert((ic_u64)ndisks * (ic_u64)b.min_blocks * IC_BLOCK_SIZE <= global_cap_bytes);
+            assert((ic_u64)ndisks * (ic_u64)b.max_blocks * IC_BLOCK_SIZE <= global_cap_bytes);
+            if (ndisks == 1u) {
+                assert((ic_u64)b.max_blocks * IC_BLOCK_SIZE == global_cap_bytes);
+            }
+        }
+    }
+    printf("[PASS] T-C19 multi_hdd_conservative_ram_budget (4/8/16/32/64 GiB x 1/2/4/16 HDDs strictly <= NonPagedPoolNx cap)\n");
+}
+
 int main(void) {
     printf("=== Anertia Zero-Inertia Storage Engine Verification Suite ===\n");
     test_auto_ram_budget();
@@ -1094,7 +2444,29 @@ int main(void) {
     test_online_resize_invalidate_and_limits();
     test_adversarial_shadow_oracle_50k();
     test_pause_resume_and_phase0_cow_replay();
+
+    printf("\n--- Exhaustive Adversarial Failure-Mode Suite (T-C01 .. T-C19) ---\n");
+    test_tc01_strict_flush_no_cow_power_loss();
+    test_tc02_flush_when_dirty_zero_commits_volatile_disk();
+    test_tc03_flush_error_propagation_preserves_dirty();
+    test_tc04_cow_commit_barrier_and_staged_power_loss();
+    test_tc05_cow_waw_tombstone_all_5_bypass_paths();
+    test_tc06_cow_recover_only_zero_writes_on_raw_data();
+    test_tc07_dual_superblock_corruption_matrix();
+    test_tc08_cow_torn_write_every_stage();
+    test_tc09_cow_malicious_valid_crc_and_gt_2tb_lba();
+    test_tc10_cow_sliding_tail_over_3x_ring_size();
+    test_tc11_unaligned_read_l1_dirty_and_l2_cow();
+    test_tc12_paging_write_oom_preserves_l1_and_dirty_mask();
+    test_tc13_4kn_strict_alignment_every_io();
+    test_tc14_u64_offset_len_wraparound_rejected();
+    test_tc15_online_shrink_flushes_dirty_tail_and_extend();
+    test_tc16_arc_low_memory_halving_shadow_stress();
+    test_tc17_hotpack_atomic_tamper_extents_single_pass_crc();
+    test_tc18_crc32c_s8_bit_exact_and_throughput();
+    test_tc19_multi_hdd_conservative_ram_budget();
+
     run_hdd_benchmark();
-    printf("\nALL ANERTIA CORE TESTS PASSED!\n");
+    printf("\nALL ANERTIA CORE & ADVERSARIAL TESTS (T-C01..T-C19) PASSED!\n");
     return 0;
 }

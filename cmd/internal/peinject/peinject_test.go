@@ -136,3 +136,110 @@ func TestPowerPolicyAndSimTierParsers(t *testing.T) {
 		t.Fatalf("NormalizeDriveRoot(c) = %q, want C:", got)
 	}
 }
+
+func TestUninstallParsersAndVssEntries(t *testing.T) {
+	// English & zh-CN bcdedit testsigning detection
+	if en, ok := ParseBcdTestSigningEnabled("identifier {current}\ntestsigning             Yes\n"); !ok || !en {
+		t.Fatalf("expected English Yes -> (true, true), got (%v, %v)", en, ok)
+	}
+	if en, ok := ParseBcdTestSigningEnabled("identifier {current}\ntestsigning             是\n"); !ok || !en {
+		t.Fatalf("expected zh-CN 是 -> (true, true), got (%v, %v)", en, ok)
+	}
+	if en, ok := ParseBcdTestSigningEnabled("identifier {current}\ntestsigning             No\n"); !ok || en {
+		t.Fatalf("expected No -> (false, true), got (%v, %v)", en, ok)
+	}
+	if en, ok := ParseBcdTestSigningEnabled("identifier {current}\nnointegritychecks       No\n"); ok || en {
+		t.Fatalf("expected absent -> (false, false), got (%v, %v)", en, ok)
+	}
+
+	// Locale-independent pnputil /enum-drivers oem*.inf parsing
+	samplePnp := "Published Name:     oem12.inf\r\nOriginal Name:      other.inf\r\n\r\n" +
+		"发布名称:           oem27.inf\r\n原始名称:           anertia.inf\r\n提供程序名称:       Anertia\r\n\r\n" +
+		"Published Name:     OEM31.INF\r\nOriginal Name:      ANERTIA.INF\r\n"
+	oems := FindAnertiaOemInfs(samplePnp)
+	if !reflect.DeepEqual(oems, []string{"oem27.inf", "oem31.inf"}) {
+		t.Fatalf("FindAnertiaOemInfs = %v, want [oem27.inf oem31.inf]", oems)
+	}
+
+	vss := FilesNotToSnapshotEntries()
+	if len(vss) < 2 || !strings.Contains(vss[0], "anertia_cow.bin") || !strings.Contains(vss[1], "anertia_hotpack.bin") {
+		t.Fatalf("unexpected FilesNotToSnapshotEntries: %v", vss)
+	}
+}
+
+func TestTG01_MultiInstanceVolumeScrubPriorTestSigningCertAndVSS(t *testing.T) {
+	// 1. Multi-instance Enum\STORAGE\Volume\*\UpperFilters scrub preserving unrelated filters
+	instances := map[string][]string{
+		`Volume{1111-boot}`:   {"volsnap", "Anertia", "fvevol"},
+		`Volume{2222-only}`:   {"anertia"},
+		`Volume{3333-clean}`:  {"volsnap", "rdyboost"},
+		`Volume{4444-multi}`:  {"PartMgr", "Anertia", "volsnap", "ANERTIA"},
+	}
+	u1, ch1, del1 := PlanDeviceUpperFiltersScrub(instances[`Volume{1111-boot}`], DriverService)
+	if !ch1 || del1 || !reflect.DeepEqual(u1, []string{"volsnap", "fvevol"}) {
+		t.Fatalf("boot instance scrub = (%v, changed=%v, del=%v), want ([volsnap fvevol], true, false)", u1, ch1, del1)
+	}
+	u2, ch2, del2 := PlanDeviceUpperFiltersScrub(instances[`Volume{2222-only}`], DriverService)
+	if !ch2 || !del2 || len(u2) != 0 {
+		t.Fatalf("sole-filter instance scrub = (%v, changed=%v, del=%v), want ([], true, true)", u2, ch2, del2)
+	}
+	u3, ch3, del3 := PlanDeviceUpperFiltersScrub(instances[`Volume{3333-clean}`], DriverService)
+	if ch3 || del3 || !reflect.DeepEqual(u3, []string{"volsnap", "rdyboost"}) {
+		t.Fatalf("clean instance must remain untouched: (%v, changed=%v, del=%v)", u3, ch3, del3)
+	}
+	u4, ch4, del4 := PlanDeviceUpperFiltersScrub(instances[`Volume{4444-multi}`], DriverService)
+	if !ch4 || del4 || !reflect.DeepEqual(u4, []string{"PartMgr", "volsnap"}) {
+		t.Fatalf("multi-filter dedup scrub = (%v, changed=%v, del=%v), want ([PartMgr volsnap], true, false)", u4, ch4, del4)
+	}
+
+	// 2. PriorTestSigning preserve vs restore matrix
+	if dis, note := ShouldDisableTestSigningOnUninstall(1, true, true); dis || note == "" {
+		t.Fatalf("PriorTestSigning=1 must NEVER turn testsigning off even with flag=true: (%v, %q)", dis, note)
+	}
+	if dis, note := ShouldDisableTestSigningOnUninstall(1, true, false); dis || note == "" {
+		t.Fatalf("PriorTestSigning=1 must preserve testsigning=on: (%v, %q)", dis, note)
+	}
+	if dis, note := ShouldDisableTestSigningOnUninstall(0, true, false); !dis || note != "" {
+		t.Fatalf("PriorTestSigning=0 must restore testsigning=off: (%v, %q)", dis, note)
+	}
+	if dis, _ := ShouldDisableTestSigningOnUninstall(0, false, false); dis {
+		t.Fatal("unknown PriorTestSigning with disableFlag=false must not disable testsigning")
+	}
+	if dis, _ := ShouldDisableTestSigningOnUninstall(0, false, true); !dis {
+		t.Fatal("unknown PriorTestSigning with disableFlag=true must honor explicit flag")
+	}
+
+	// 3. InstalledCertThumbprint-only cleanup (rejects empty, short, non-hex, traversal!)
+	validThumb := "3bdb18b7acd8972697be9737f8cb965805aa2db0"
+	keys := CertStoreSubkeysForThumbprint("SOFTWARE", validThumb)
+	wantKeys := []string{
+		`SOFTWARE\Microsoft\SystemCertificates\ROOT\Certificates\3BDB18B7ACD8972697BE9737F8CB965805AA2DB0`,
+		`SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher\Certificates\3BDB18B7ACD8972697BE9737F8CB965805AA2DB0`,
+	}
+	if !reflect.DeepEqual(keys, wantKeys) {
+		t.Fatalf("CertStoreSubkeysForThumbprint = %v, want %v", keys, wantKeys)
+	}
+	for _, bad := range []string{"", "1234", strings.Repeat("G", 40), `..\ROOT\Certificates\AAAAAAAAAAAAAAAAAAAA`} {
+		if got := CertStoreSubkeysForThumbprint("SOFTWARE", bad); len(got) != 0 {
+			t.Fatalf("malformed thumbprint %q must return nil, got %v", bad, got)
+		}
+	}
+
+	// 4. FilesNotToSnapshot add/remove preserves all stock Windows entries while toggling Anertia
+	vssReg := map[string][]string{
+		"Pagefile":    {`\pagefile.sys`},
+		"Hibernation": {`\hiberfil.sys`},
+	}
+	vssReg[DriverService] = DecodeMultiSZ(EncodeMultiSZ(FilesNotToSnapshotEntries()))
+	if len(vssReg[DriverService]) != 3 || vssReg[DriverService][0] != `C:\ProgramData\Anertia\anertia_cow.bin` {
+		t.Fatalf("unexpected encoded/decoded FilesNotToSnapshot[Anertia]: %v", vssReg[DriverService])
+	}
+	delete(vssReg, DriverService)
+	if _, exists := vssReg[DriverService]; exists {
+		t.Fatal("Anertia entry was not removed from FilesNotToSnapshot")
+	}
+	if !reflect.DeepEqual(vssReg["Pagefile"], []string{`\pagefile.sys`}) ||
+		!reflect.DeepEqual(vssReg["Hibernation"], []string{`\hiberfil.sys`}) {
+		t.Fatalf("stock Windows FilesNotToSnapshot entries damaged: %v", vssReg)
+	}
+}

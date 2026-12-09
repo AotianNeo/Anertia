@@ -1,7 +1,6 @@
 ;
-; Anertia -- Zero-Inertia Kernel Storage Phase-Transition Engine (Boot-Start Volume Upper Filter)
+; Anertia -- Zero-Inertia Kernel Storage Phase-Transition Engine (Boot-Start Volume Class Upper Filter)
 ; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-26H1) x64 & ARM64
-; Supports Live OS Install & WinPE Offline Injection via DISM /Image:C:\ /Add-Driver /ForceUnsigned
 ;
 
 [Version]
@@ -14,8 +13,8 @@ CatalogFile = anertia.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir     = 12
-Anertia_CopyFiles  = 12
+DefaultDestDir    = 12
+Anertia_CopyFiles = 12
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -23,40 +22,32 @@ Anertia_CopyFiles  = 12
 [SourceDisksFiles]
 anertia.sys = 1,,
 
-[Manufacturer]
-%ManufacturerName% = Anertia_Models,NTamd64,NTARM64
+[DefaultInstall.NTamd64]
+OptionDesc = %Anertia.ServiceDesc%
+CopyFiles  = Anertia_CopyFiles
+AddReg     = Anertia_ClassFilter_AddReg
 
-[Anertia_Models.NTamd64]
-%Anertia.DeviceDesc% = Anertia_Install, STORAGE\Volume
+[DefaultInstall.NTamd64.Services]
+AddService = Anertia,,Anertia_Service_Inst
 
-[Anertia_Models.NTARM64]
-%Anertia.DeviceDesc% = Anertia_Install, STORAGE\Volume
+[DefaultInstall.NTARM64]
+OptionDesc = %Anertia.ServiceDesc%
+CopyFiles  = Anertia_CopyFiles
+AddReg     = Anertia_ClassFilter_AddReg
 
-[Anertia_Install.NT]
-Include   = volume.inf
-Needs     = volume_install
-CopyFiles = Anertia_CopyFiles
-
-[Anertia_Install.NT.HW]
-Include = volume.inf
-Needs   = volume_install.HW
-AddReg  = Anertia_HW_AddReg
-
-[Anertia_HW_AddReg]
-HKR,,"UpperFilters",0x00010008,"Anertia"
-
-[Anertia_Install.NT.Services]
-Include    = volume.inf
-Needs      = volume_install.Services
+[DefaultInstall.NTARM64.Services]
 AddService = Anertia,,Anertia_Service_Inst
 
 [Anertia_CopyFiles]
 anertia.sys,,,0x00004000
 
+[Anertia_ClassFilter_AddReg]
+HKLM,SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F},UpperFilters,0x00010008,"Anertia"
+
 [Anertia_Service_Inst]
 DisplayName    = %Anertia.ServiceDesc%
 ServiceType    = 1              ; SERVICE_KERNEL_DRIVER
-StartType      = 0              ; SERVICE_BOOT_START (loads Phase 0 before OS C:\ mount)
+StartType      = 0              ; SERVICE_BOOT_START
 ErrorControl   = 1              ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\anertia.sys
 LoadOrderGroup = "PnP Filter"
@@ -66,13 +57,11 @@ AddReg         = Anertia_Params_AddReg
 HKR,"Parameters","DeferWriteMs",0x00010001,15000
 HKR,"Parameters","MaxRamMB",0x00010001,0
 HKR,"Parameters","MinRamMB",0x00010001,0
-HKR,"Parameters","HonorAppFlush",0x00010001,0
+HKR,"Parameters","HonorAppFlush",0x00010001,1
 HKR,"Parameters","PowerPolicyMode",0x00010001,0
 HKR,"Parameters","CacheNonSystemDisks",0x00010001,0
 
 [Strings]
 ProviderName        = "Anertia Project"
-ManufacturerName    = "Anertia Project"
 DiskName            = "Anertia Zero-Inertia Storage Engine Driver Package"
-Anertia.DeviceDesc  = "Anertia Zero-Inertia Storage Volume"
 Anertia.ServiceDesc = "Anertia Zero-Inertia Kernel Storage Engine"

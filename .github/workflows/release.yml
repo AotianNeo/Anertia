@@ -24,8 +24,12 @@ jobs:
         with:
           go-version: '1.22'
           cache: false
-      - name: Run C11 Core ASan/UBSan Suite & Physics Benchmark Compile Check
+      - name: Run C11 Core ASan/UBSan Suite & Physics Benchmark
         run: |
+          for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
+            clang -std=c11 -Wall -Wextra -Wconversion -Werror -Wframe-larger-than=1024 -O2 -c "$src" -o /tmp/frame_check.o
+          done
+          rm -f /tmp/frame_check.o
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
             -o /tmp/test_anertia
@@ -33,6 +37,7 @@ jobs:
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
             -lm -o /tmp/bench_hdd_physics
+          /tmp/bench_hdd_physics
           rm -f /tmp/test_anertia /tmp/bench_hdd_physics
       - name: Run Go Tests & Windows Cross-Compile Vet
         working-directory: cmd
@@ -280,24 +285,23 @@ jobs:
           $zipX64   = "dist\Anertia-$tag-win-x64.zip"
           $zipArm64 = "dist\Anertia-$tag-win-arm64.zip"
           $notes = @"
-          ## Anertia $tag — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE (x64 & ARM64)
+          ## Anertia $tag — Zero-Inertia Kernel Storage Engine for Windows 10, Windows 11 & WinPE (x64 & ARM64)
 
           *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
           ### Highlights in $tag
-          - **Single-File Native Win32 & WinPE GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Pure-Go (`CGO_ENABLED=0`) Swiss Minimalist GDI interface with zero `.NET`/WebView2 dependency. Runs natively in both Live Windows 10/11 and minimal `X:\Windows` WinPE with automatic WinPE mode selection and `ntoskrnl.exe` architecture (`x64` vs `ARM64`) mismatch protection.
-          - **Boot-Start Phase-0 Pre-NTFS CoW Crash Replay & Early HotPack Preload**: Replays uncommitted `ANERCOW1`/`ANERSEG1` write-log segments back to home LBAs **synchronously before `ntfs.sys` mounts `C:`** (`EARLY_COW_REPLAYED`) and streams up to **1 GiB** of `ANERHOT1` HotPack blocks into RAM `T2` **~10s before `services.exe` starts** (`EARLY_HOTPACK_LOADED`).
-          - **Battery / UPS Power-Aware Adaptive Defer-Write**: Kernel-mode `ZwPowerInformation(SystemBatteryState)` watcher dynamically switches across `15,000 ms` coalescing on AC/UPS (`POWER_BATTERY_OK`), `3,000 ms` + sequential CoW flush commit on unbacked desktops (`POWER_SAFE_DESKTOP`), and instant dirty flush + `0 ms` Write-Through under low battery (`< 25%` DC, `POWER_LOW_BATTERY_WT`).
-          - **System-Disk Multi-Partition Scope, Per-Spindle Actuator Coordinator & Online Resize**: Accelerates all `>= 4 GiB` single-disk partitions (`C:`, `D:`, ...) on the OS boot spindle with automatic ARC RAM budget rebalancing (`512 MiB – 4.5 GiB`), cross-partition foreground read preemption, serialized background LBA elevator sweeps, and seamless online `diskpart extend` / `shrink`.
-          - **Outermost-Track Pinned Containers & Adaptive 1 GiB HotPack**: Relocates fragmented containers (`anertia_cow.bin`, `anertia_hotpack.bin`) toward LCN 0 (`FSCTL_GET_VOLUME_BITMAP` + `FSCTL_MOVE_FILE`), pins clusters exclusively via `FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS)` (`COW-PINNED`), auto-detaches safely on `IRP_MJ_CLEANUP`, and scales HotPack up to `1024 MiB` on >= 16 GB RAM PCs.
+          - **Single-File Multi-Language Native GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean with automatic OS locale detection. Runs natively on both Live Windows 10/11 and minimal WinPE with automatic architecture verification.
+          - **Instant Cold Boot & Early Crash Recovery**: Streams up to **1 GiB** of your hottest Windows and application data into RAM before the desktop starts, and heals interrupted writes automatically before the OS volume mounts after sudden power loss.
+          - **Automatic Battery / UPS / Desktop Power Protection**: Adapts write-buffering behavior to your power source and triggers an instant flush + write-through mode if laptop battery drops below 25%.
+          - **Elastic Memory & Multi-Partition HDD Coordination**: Dynamically scales memory between 512 MiB and 4.5 GiB on 16 GB PCs, accelerates all partitions on the OS hard drive while leaving SSDs untouched, yields immediately to games and browsers, and supports live partition resizing.
 
           ### Downloads
-          - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 10/11 & WinPE (**x64 / AMD64**)
+          - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 10/11 & WinPE (**x64**)
           - **`Anertia-Setup-arm64.exe`** — Standalone 1-click GUI Installer for Windows 11 & WinPE (**ARM64**)
-          - **`Anertia-$tag-win-x64.zip`** (`Anertia-win64-pe.zip`) — Full x64 Driver (`anertia.sys`) + GUI + CLI (`anertia-ctl.exe`) + Service (`anertia-svc.exe`) bundle
-          - **`Anertia-$tag-win-arm64.zip`** (`Anertia-win-arm64-pe.zip`) — Full ARM64 Driver (`anertia.sys`) + GUI + CLI (`anertia-ctl.exe`) + Service (`anertia-svc.exe`) bundle
+          - **`Anertia-$tag-win-x64.zip`** (`Anertia-win64-pe.zip`) — Full x64 Driver + GUI + CLI + Service bundle
+          - **`Anertia-$tag-win-arm64.zip`** (`Anertia-win-arm64-pe.zip`) — Full ARM64 Driver + GUI + CLI + Service bundle
 
-          > **Note on Driver Signing**: Community builds are Authenticode-signed with the bundled `AnertiaTest.cer` (`Anertia Test Root CA`) test certificate unless an EV/WHQL certificate is supplied via repository secrets. `Anertia-Setup-*.exe` automatically installs the certificate and enables `testsigning` (requires Secure Boot disabled).
+          > **Note on Driver Signing**: Community builds are signed with the bundled `AnertiaTest.cer` test certificate unless a commercial code-signing certificate is configured. `Anertia-Setup-*.exe` installs the certificate and enables test-signing automatically (requires Secure Boot disabled).
           "@
           gh release create $tag `
               "dist\Anertia-Setup-x64.exe" `

@@ -16,11 +16,23 @@ import (
 	"github.com/AotianNeo/Anertia/internal/tuner"
 )
 
+// cowAttachFailurePolicyRequest builds the strict 0 ms Write-Through fallback policy applied
+// whenever cluster-pinned CoW attach fails on startup.
+func cowAttachFailurePolicyRequest(volID uint32) ioctl.PolicyRequest {
+	return ioctl.PolicyRequest{
+		VolumeID:      volID,
+		SetMask:       ioctl.PolicySetDeferMs | ioctl.PolicySetHonorAppFlush,
+		DeferWriteMs:  0,
+		HonorAppFlush: 1,
+	}
+}
+
 func setupServiceLogger(osDrive string, foreground bool) *os.File {
 	logDir := tuner.DataDirForDrive(osDrive)
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		return nil
 	}
+	_ = ioctl.LockdownPathSystemAdminOnly(logDir)
 	logPath := filepath.Join(logDir, "anertia-svc.log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -102,13 +114,15 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 
 		// 2a. Relocate to outermost platter LCN, hard-pin clusters (dwShareMode=0 + MARK_HANDLE_PROTECT_CLUSTERS),
 		// and attach L2 Sequential CoW Write-Log with AUTO_DETACH_ON_CLOSE + BackingFileHandle!
+		// P0 safety: if pinned CoW attach fails, immediately enforce 0 ms Write-Through + strict flush!
 		if lc, cerr := tuner.AttachLockedCowForDrive(client, osDrive, 0, false, true); cerr == nil {
 			lockedCow = lc
 			cowAttached = true
 			log.Printf("Attached & pinned L2 Sequential CoW Write-Log on %s (%s) — %s",
 				osDrive, lc.Path, ioctl.FormatOuterTrackSummary(lc.Metrics))
 		} else {
-			log.Printf("CoW log attach note on %s: %v", osDrive, cerr)
+			log.Printf("CoW cluster-pinned attach failed on %s (%v); enforcing 0 ms Write-Through + strict flush!", osDrive, cerr)
+			_ = client.SetPolicy(cowAttachFailurePolicyRequest(vol.VolumeID))
 		}
 
 		// 2b. Check whether Boot-Start Phase-0 already preloaded HotPack in kernel ~10s before services.exe;

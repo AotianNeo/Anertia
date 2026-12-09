@@ -5,6 +5,7 @@ package main
 import (
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -16,17 +17,19 @@ var (
 )
 
 const (
-	serviceWin32OwnProcess     = 0x00000010
-	serviceStartPending        = 0x00000002
-	serviceStopPending         = 0x00000003
-	serviceRunning             = 0x00000004
-	serviceStopped             = 0x00000001
-	serviceAcceptStop          = 0x00000001
-	serviceAcceptShutdown      = 0x00000004
-	serviceAcceptPreshutdown   = 0x00000100
-	serviceControlStop         = 0x00000001
-	serviceControlShutdown     = 0x00000005
-	serviceControlPreshutdown  = 0x0000000F
+	serviceWin32OwnProcess    = 0x00000010
+	serviceStartPending       = 0x00000002
+	serviceStopPending        = 0x00000003
+	serviceRunning            = 0x00000004
+	serviceStopped            = 0x00000001
+	serviceAcceptStop         = 0x00000001
+	serviceAcceptShutdown     = 0x00000004
+	serviceAcceptPreshutdown  = 0x00000100
+	serviceControlStop        = 0x00000001
+	serviceControlShutdown    = 0x00000005
+	serviceControlPreshutdown = 0x0000000F
+
+	stopPendingWaitHintMs = 30000
 )
 
 type serviceTableEntry struct {
@@ -45,14 +48,19 @@ type serviceStatus struct {
 }
 
 var (
-	gSvcName    string
-	gSvcRunner  func(<-chan struct{})
-	gSvcHandle  uintptr
-	gStopCh     chan struct{}
-	gStopOnce   sync.Once
+	gSvcName       string
+	gSvcRunner     func(<-chan struct{})
+	gSvcHandle     uintptr
+	gStateMu       sync.Mutex
+	gStopCh        chan struct{}
+	gStoppedDone   chan struct{}
+	gHeartbeatDone chan struct{}
+	gStopOnce      sync.Once
 )
 
-func setSvcState(state, accepted, waitHint uint32) {
+func setSvcState(state, accepted, checkPoint, waitHint uint32) {
+	gStateMu.Lock()
+	defer gStateMu.Unlock()
 	if gSvcHandle == 0 {
 		return
 	}
@@ -60,6 +68,7 @@ func setSvcState(state, accepted, waitHint uint32) {
 		ServiceType:      serviceWin32OwnProcess,
 		CurrentState:     state,
 		ControlsAccepted: accepted,
+		CheckPoint:       checkPoint,
 		WaitHint:         waitHint,
 	}
 	procSetServiceStatus.Call(gSvcHandle, uintptr(unsafe.Pointer(&st)))
@@ -68,8 +77,28 @@ func setSvcState(state, accepted, waitHint uint32) {
 func ctrlHandlerEx(control, eventType uint32, eventData, ctx uintptr) uintptr {
 	switch control {
 	case serviceControlStop, serviceControlShutdown, serviceControlPreshutdown:
-		setSvcState(serviceStopPending, 0, 15000)
-		gStopOnce.Do(func() { close(gStopCh) })
+		gStopOnce.Do(func() {
+			setSvcState(serviceStopPending, 0, 1, stopPendingWaitHintMs)
+			hbDone := make(chan struct{})
+			gHeartbeatDone = hbDone
+			// Increment CheckPoint every 1s with WaitHint=30000ms while HotPack seal & CoW destage flush on slow HDDs!
+			go func() {
+				defer close(hbDone)
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				cp := uint32(1)
+				for {
+					select {
+					case <-gStoppedDone:
+						return
+					case <-ticker.C:
+						cp++
+						setSvcState(serviceStopPending, 0, cp, stopPendingWaitHintMs)
+					}
+				}
+			}()
+			close(gStopCh)
+		})
 		return 0
 	default:
 		return 0
@@ -84,14 +113,20 @@ func svcMain(argc uint32, argv **uint16) uintptr {
 		0,
 	)
 	gSvcHandle = h
-	setSvcState(serviceStartPending, 0, 5000)
+	setSvcState(serviceStartPending, 0, 1, 10000)
 
 	gStopCh = make(chan struct{})
-	setSvcState(serviceRunning, serviceAcceptStop|serviceAcceptShutdown|serviceAcceptPreshutdown, 0)
+	gStoppedDone = make(chan struct{})
+	gHeartbeatDone = nil
+	setSvcState(serviceRunning, serviceAcceptStop|serviceAcceptShutdown|serviceAcceptPreshutdown, 0, 0)
 	if gSvcRunner != nil {
 		gSvcRunner(gStopCh)
 	}
-	setSvcState(serviceStopped, 0, 0)
+	close(gStoppedDone)
+	if hbDone := gHeartbeatDone; hbDone != nil {
+		<-hbDone
+	}
+	setSvcState(serviceStopped, 0, 0, 0)
 	return 0
 }
 

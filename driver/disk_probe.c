@@ -72,7 +72,7 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     g_Ic.RegDeferWriteMs        = IC_DEFAULT_DEFER_MS;
     g_Ic.RegMaxRamMb            = 0; /* 0 = automatic elastic sizing */
     g_Ic.RegMinRamMb            = 0;
-    g_Ic.RegHonorAppFlush       = 0;
+    g_Ic.RegHonorAppFlush       = 1; /* Safe default: never swallow flushes without CoW! */
     g_Ic.RegForceAllDisks       = 0;
     g_Ic.RegCacheNonSystemDisks = 0;
     g_Ic.RegPowerPolicyMode     = 0;
@@ -107,7 +107,7 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
         g_Ic.RegDeferWriteMs        = ReadRegDword(hKey, L"DeferWriteMs", IC_DEFAULT_DEFER_MS);
         g_Ic.RegMaxRamMb            = ReadRegDword(hKey, L"MaxRamMB", 0);
         g_Ic.RegMinRamMb            = ReadRegDword(hKey, L"MinRamMB", 0);
-        g_Ic.RegHonorAppFlush       = ReadRegDword(hKey, L"HonorAppFlush", 0);
+        g_Ic.RegHonorAppFlush       = ReadRegDword(hKey, L"HonorAppFlush", 1);
         g_Ic.RegForceAllDisks       = ReadRegDword(hKey, L"ForceEnableOnAllDisks", 0);
         g_Ic.RegCacheNonSystemDisks = ReadRegDword(hKey, L"CacheNonSystemDisks", 0);
         g_Ic.RegPowerPolicyMode     = (LONG)ReadRegDword(hKey, L"PowerPolicyMode", 0);
@@ -152,6 +152,38 @@ void IcReloadDynamicPowerRegistryParams(void) {
         InterlockedExchange(&g_Ic.RegSimulatePowerTier, (LONG)sim);
         ZwClose(hKey);
     }
+    ic_free(buf, IC_DRV_POOL_TAG);
+}
+
+/* Clear Parameters\BootCowArmed = 0 + ZwFlushKey on caller PASSIVE_LEVEL thread (NEVER inside C: worker!) */
+void IcClearBootCowArmedRegistry(void) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (g_Ic.RegistryPath.Buffer == NULL || g_Ic.RegistryPath.Length == 0) return;
+
+    USHORT extraBytes = (USHORT)(sizeof(L"\\Parameters"));
+    USHORT totalLen = (USHORT)(g_Ic.RegistryPath.Length + extraBytes);
+    PWCHAR buf = (PWCHAR)ic_alloc_zero(totalLen, IC_DRV_POOL_TAG);
+    if (!buf) return;
+
+    UNICODE_STRING paramPath;
+    paramPath.Buffer = buf;
+    paramPath.Length = 0;
+    paramPath.MaximumLength = totalLen;
+    RtlCopyUnicodeString(&paramPath, &g_Ic.RegistryPath);
+    RtlAppendUnicodeToString(&paramPath, L"\\Parameters");
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &paramPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_SET_VALUE, &oa))) {
+        UNICODE_STRING valName;
+        ULONG zeroVal = 0u;
+        RtlInitUnicodeString(&valName, L"BootCowArmed");
+        (void)ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &zeroVal, sizeof(zeroVal));
+        (void)ZwFlushKey(hKey);
+        ZwClose(hKey);
+    }
+    g_Ic.RegBootCowArmed = 0;
     ic_free(buf, IC_DRV_POOL_TAG);
 }
 
@@ -227,14 +259,14 @@ static void ProbeDeviceDescriptor(PDEVICE_OBJECT LowerDev, BOOLEAN *OutRemovable
     q.PropertyId = StorageDeviceProperty;
     q.QueryType = PropertyStandardQuery;
 
-    UCHAR buf[512];
-    RtlZeroMemory(buf, sizeof(buf));
+    UCHAR *buf = (UCHAR *)ic_alloc_zero(512u, IC_DRV_POOL_TAG);
+    if (!buf) return;
     ULONG_PTR ret = 0;
     NTSTATUS st = IcSendSyncIoctl(
         LowerDev,
         IOCTL_STORAGE_QUERY_PROPERTY,
         &q, sizeof(q),
-        buf, sizeof(buf),
+        buf, 512u,
         &ret
     );
     if (NT_SUCCESS(st) && ret >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
@@ -243,6 +275,7 @@ static void ProbeDeviceDescriptor(PDEVICE_OBJECT LowerDev, BOOLEAN *OutRemovable
             *OutRemovable = TRUE;
         }
     }
+    ic_free(buf, IC_DRV_POOL_TAG);
 }
 
 static void ProbeSectorAlignment(PDEVICE_OBJECT LowerDev, ULONG *OutSectorSize) {
@@ -402,12 +435,13 @@ static BOOLEAN VerifyBootNtfsIdentityForLength(IC_VOLUME_EXT *Ext, ULONGLONG Vol
         return FALSE;
     }
 
-    ic_u8 *sec0 = (ic_u8 *)ic_alloc_zero(IC_SECTOR_SIZE, IC_DRV_POOL_TAG);
+    ULONG readLen = (Ext->SectorSize >= 4096u) ? 4096u : IC_SECTOR_SIZE;
+    ic_u8 *sec0 = (ic_u8 *)ic_alloc_zero(readLen, IC_DRV_POOL_TAG);
     if (sec0 == NULL) {
         return FALSE;
     }
 
-    IC_RESULT rr = IcLowerDiskRead(Ext, 0ULL, sec0, IC_SECTOR_SIZE);
+    IC_RESULT rr = IcLowerDiskRead(Ext, 0ULL, sec0, readLen);
     BOOLEAN matched = FALSE;
     if (rr == IC_OK && memcmp(sec0 + 0x03u, "NTFS    ", 8u) == 0) {
         ULONGLONG liveSerial = 0;
@@ -545,26 +579,25 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     Ext->SpindleSlot   = (Ext->DiskNumber != 0xFFFFFFFFu)
                          ? (LONG)(Ext->DiskNumber & IC_SPINDLE_MASK) : -1;
 
-    /* Compute power-tier initial DeferWriteMs & HonorAppFlush before first block enters cache */
+    /* Compute safe initial DeferWriteMs & HonorAppFlush before first block enters cache:
+     * Without an attached Outer-Track CoW log, default to 0 ms Write-Through + HonorAppFlush=TRUE
+     * unless the user explicitly opted into PowerPolicyMode=1 (ForceAggressive15s). */
     {
         LONG curTier = InterlockedCompareExchange(&g_Ic.CurrentPowerTier, 0, 0);
         if (curTier < (LONG)IC_POWER_TIER_BATTERY_OK || curTier > (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
             curTier = (LONG)IcQueryEffectivePowerTier(0);
             InterlockedExchange(&g_Ic.CurrentPowerTier, curTier);
         }
-        if (curTier == (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
+        LONG mode = InterlockedCompareExchange(&g_Ic.RegPowerPolicyMode, 0, 0);
+        if (Ext->LowerFlushUnsupported || curTier == (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
             Ext->DeferWriteMs  = 0u;
             Ext->HonorAppFlush = TRUE;
-        } else if (curTier == (LONG)IC_POWER_TIER_SAFE_DESKTOP) {
-            ULONG defMs = g_Ic.RegDeferWriteMs;
-            if (defMs == IC_DEFAULT_DEFER_MS || defMs > IC_SAFE_DESKTOP_DEFER_MS) {
-                defMs = IC_SAFE_DESKTOP_DEFER_MS;
-            }
-            Ext->DeferWriteMs  = defMs;
+        } else if (mode == 1) {
+            Ext->DeferWriteMs  = g_Ic.RegDeferWriteMs;
             Ext->HonorAppFlush = TRUE; /* Switches to FALSE automatically once CowLog attaches! */
         } else {
-            Ext->DeferWriteMs  = g_Ic.RegDeferWriteMs;
-            Ext->HonorAppFlush = (g_Ic.RegHonorAppFlush != 0) ? TRUE : FALSE;
+            Ext->DeferWriteMs  = 0u;
+            Ext->HonorAppFlush = TRUE;
         }
     }
 
@@ -577,8 +610,10 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     Ext->DiskOps.now_ms                 = IcKernelNowMs;
 
     /*
-     * Boot-Start Phase-0 Pre-NTFS CoW Crash Replay & Early HotPack Arming:
-     * Executes synchronously inside IRP_MN_START_DEVICE BEFORE ntfs.sys mounts C:!
+     * Boot-Start Phase-0 Pre-NTFS CoW Crash Replay & Early HotPack Arming (Non-Blocking PnP!):
+     * We validate the NTFS VBR identity here and arm Ext->Phase0CowArmed / Ext->EarlyHotPackArmed
+     * so IcVolumeWorkerThread executes heavy CoW replay + HotPack preload BEFORE dequeuing the
+     * very first NTFS IRP — zero IRP_MN_START_DEVICE blocking and strict causal ordering!
      */
     if (Ext->IsSystemBoot && !Ext->Phase0BootChecked) {
         Ext->Phase0BootChecked = TRUE;
@@ -589,19 +624,9 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
                 (g_Ic.RegBootCowLength & 4095ULL) == 0 &&
                 g_Ic.RegBootCowOffset < Ext->VolumeBytes &&
                 g_Ic.RegBootCowLength <= (Ext->VolumeBytes - g_Ic.RegBootCowOffset)) {
-                IC_COW_EXTENT cowExt;
-                cowExt.start_byte_offset = g_Ic.RegBootCowOffset;
-                cowExt.length_bytes      = g_Ic.RegBootCowLength;
-                IC_RESULT cerr = IC_OK;
-                IC_COW_LOG *bootCow = ic_cow_open(&Ext->DiskOps, &cowExt, 1u, 0, &cerr);
-                if (bootCow != NULL) {
-                    BOOLEAN hadPending = (ic_cow_pending_blocks(bootCow) > 0u) ? TRUE : FALSE;
-                    ic_cow_close(bootCow, 1);
-                    (void)IcLowerDiskFlush(Ext);
-                    if (hadPending) {
-                        InterlockedExchange(&Ext->EarlyCowReplayed, 1);
-                    }
-                }
+                Ext->Phase0CowExtent.start_byte_offset = g_Ic.RegBootCowOffset;
+                Ext->Phase0CowExtent.length_bytes      = g_Ic.RegBootCowLength;
+                Ext->Phase0CowArmed                    = TRUE;
             }
 
             if (g_Ic.RegBootHotPackArmed != 0 &&
@@ -629,6 +654,7 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     cfg.boot_trace_window_ms = IC_DEFAULT_BOOT_WINDOW_MS;
     cfg.honor_app_flush      = Ext->HonorAppFlush ? 1u : 0u;
     cfg.write_around_bytes   = IC_WRITE_AROUND_THRESHOLD;
+    cfg.sector_size          = Ext->SectorSize;
 
     Ext->Cache = ic_cache_create(&cfg, &Ext->DiskOps);
     if (Ext->Cache == NULL) {
@@ -636,6 +662,7 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     }
     (void)ic_cache_set_limits(Ext->Cache, budget.max_blocks, budget.target_blocks, budget.min_blocks);
 
+    InterlockedExchange(&Ext->StoppingCache, 0);
     NTSTATUS st = IcStartVolumeWorker(Ext);
     if (!NT_SUCCESS(st)) {
         ic_cache_destroy(Ext->Cache);
@@ -790,12 +817,24 @@ NTSTATUS IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext) {
 
 void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
     if (!Ext) return;
+    if (InterlockedCompareExchange(&Ext->StoppingCache, 1, 0) != 0) return;
 
-    LONG wasActive = InterlockedExchange(&Ext->CachingActive, 0);
-    if (wasActive != 0) {
+    if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) {
+        /*
+         * P0-E.4 Race-Free Stop Sequence:
+         *   When FlushDirty is TRUE (normal REMOVE_DEVICE), pause cleanly FIRST while CachingActive==1
+         *   so the worker drains all queued IRPs, flushes L1 + destages CoW, and flips Paused=1
+         *   atomically under QueueLock BEFORE CachingActive drops to 0!
+         */
         if (FlushDirty && Ext->WorkerThreadObj != NULL) {
-            (void)IcFlushVolumeSync(Ext, TRUE);
+            (void)IcPauseVolumeSync(Ext);
         }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        InterlockedExchange(&Ext->CachingActive, 0);
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+
         IcStopVolumeWorker(Ext);
         if (Ext->Cache != NULL) {
             ic_cache_destroy(Ext->Cache);

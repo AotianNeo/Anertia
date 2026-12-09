@@ -131,9 +131,6 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         if (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
             IcTryResolveAndActivateSystemVolumes();
         }
-        if (code == IOCTL_ANERTIA_GET_GLOBAL_STATUS || code == IOCTL_ANERTIA_LIST_VOLUMES) {
-            IcEvaluateAndApplyPowerPolicy(FALSE);
-        }
     }
 
     switch (code) {
@@ -340,13 +337,28 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            IC_COW_ATTACH_REQUEST req;
-            RtlCopyMemory(&req, buf, sizeof(req));
-            if (req.extent_count == 0 || req.extent_count > IC_MAX_COW_EXTENTS) {
+            const IC_COW_ATTACH_REQUEST *req = (const IC_COW_ATTACH_REQUEST *)buf;
+            if (req->extent_count == 0 || req->extent_count > IC_MAX_COW_EXTENTS) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            /* Mandatory backing_file_handle: reject 0 or INVALID_HANDLE_VALUE so clusters are ALWAYS kernel-pinned! */
+            if (req->backing_file_handle == 0 || req->backing_file_handle == ~(ic_u64)0) {
+                status = STATUS_INVALID_HANDLE;
+                break;
+            }
+#if !defined(_WIN64)
+            if (req->backing_file_handle > (ic_u64)(~(ULONG_PTR)0)) {
+                status = STATUS_INVALID_HANDLE;
+                break;
+            }
+#endif
+            if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                status = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
+
+            IC_VOLUME_EXT *v = AcquireVolumeById(req->volume_id, Irp);
             if (v == NULL) {
                 status = STATUS_NOT_FOUND;
                 break;
@@ -354,55 +366,65 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
             /* Reference user-mode backing file HANDLE in caller's process context at PASSIVE_LEVEL
              * BEFORE queuing to the System worker thread (where user handles are invalid!). */
-            PFILE_OBJECT backingFileObj = NULL;
-            if (req.backing_file_handle != 0) {
-                if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
-                    status = STATUS_INVALID_DEVICE_STATE;
-                    break;
-                }
-                if (req.backing_file_handle == ~(ic_u64)0) {
+            PVOID rawFileObj = NULL;
+            status = ObReferenceObjectByHandle(
+                (HANDLE)(ULONG_PTR)req->backing_file_handle,
+                FILE_READ_DATA | FILE_WRITE_DATA,
+                *IoFileObjectType,
+                UserMode,
+                &rawFileObj,
+                NULL
+            );
+            if (!NT_SUCCESS(status)) {
+                IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                break;
+            }
+            PFILE_OBJECT backingFileObj = (PFILE_OBJECT)rawFileObj;
+
+            /* P0-B.5 Ownership Guard: reject self-handle (\Device\AnertiaCtl) & cross-volume handles! */
+            {
+                PDEVICE_OBJECT relDev = IoGetRelatedDeviceObject(backingFileObj);
+                if (relDev == g_Ic.ControlDevice || backingFileObj->DeviceObject == g_Ic.ControlDevice) {
+                    ObDereferenceObject(backingFileObj);
                     IoReleaseRemoveLock(&v->RemoveLock, Irp);
                     status = STATUS_INVALID_HANDLE;
                     break;
                 }
-#if !defined(_WIN64)
-                if (req.backing_file_handle > (ic_u64)(~(ULONG_PTR)0)) {
+                PDEVICE_OBJECT volDev = (backingFileObj->Vpb != NULL && backingFileObj->Vpb->RealDevice != NULL)
+                                        ? backingFileObj->Vpb->RealDevice
+                                        : backingFileObj->DeviceObject;
+                BOOLEAN sameVol = FALSE;
+                if (volDev != NULL) {
+                    PDEVICE_OBJECT baseDev = IoGetDeviceAttachmentBaseRef(volDev);
+                    if (baseDev != NULL) {
+                        if (baseDev == v->PhysicalDeviceObject || baseDev == v->LowerDeviceObject) {
+                            sameVol = TRUE;
+                        }
+                        ObDereferenceObject(baseDev);
+                    }
+                }
+                if (!sameVol) {
+                    ObDereferenceObject(backingFileObj);
                     IoReleaseRemoveLock(&v->RemoveLock, Irp);
-                    status = STATUS_INVALID_HANDLE;
+                    status = STATUS_INVALID_PARAMETER;
                     break;
                 }
-#endif
-                PVOID rawFileObj = NULL;
-                status = ObReferenceObjectByHandle(
-                    (HANDLE)(ULONG_PTR)req.backing_file_handle,
-                    FILE_READ_DATA | FILE_WRITE_DATA,
-                    *IoFileObjectType,
-                    UserMode,
-                    &rawFileObj,
-                    NULL
-                );
-                if (!NT_SUCCESS(status)) {
-                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
-                    break;
-                }
-                backingFileObj = (PFILE_OBJECT)rawFileObj;
             }
 
             PFILE_OBJECT ownerCtrlFileObj =
-                ((req.flags & IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE) != 0) ? sp->FileObject : NULL;
+                ((req->flags & IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE) != 0) ? sp->FileObject : NULL;
 
             IC_WORKER_CMD cmd;
             RtlZeroMemory(&cmd, sizeof(cmd));
             cmd.Type    = IC_CMD_ATTACH_COW;
-            cmd.InPtr   = &req;
+            cmd.InPtr   = (PVOID)req;
             cmd.PtrArg1 = backingFileObj;
             cmd.PtrArg2 = ownerCtrlFileObj;
             status = IcSubmitWorkerCommandSync(v, &cmd);
             if (cmd.OutPtr != NULL) {
                 ObDereferenceObject(cmd.OutPtr);
             }
-            if (!NT_SUCCESS(status) && backingFileObj != NULL) {
+            if (!NT_SUCCESS(status)) {
                 ObDereferenceObject(backingFileObj);
             }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
@@ -421,6 +443,7 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 status = STATUS_NOT_FOUND;
                 break;
             }
+            BOOLEAN isSysBoot = v->IsSystemBoot;
             IC_WORKER_CMD cmd;
             RtlZeroMemory(&cmd, sizeof(cmd));
             cmd.Type = IC_CMD_DETACH_COW;
@@ -430,6 +453,10 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 ObDereferenceObject(cmd.OutPtr);
             }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            /* P0-B.2: Clear BootCowArmed=0 on caller thread AFTER worker detach completes (zero C: deadlock!) */
+            if (isSysBoot && NT_SUCCESS(status) && cmd.BoolArg2) {
+                IcClearBootCowArmedRegistry();
+            }
             break;
         }
 
@@ -439,13 +466,12 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
-            IC_HOTPACK_REQUEST req;
-            RtlCopyMemory(&req, buf, sizeof(req));
-            if (req.extent_count == 0 || req.extent_count > IC_MAX_COW_EXTENTS) {
+            const IC_HOTPACK_REQUEST *req = (const IC_HOTPACK_REQUEST *)buf;
+            if (req->extent_count == 0 || req->extent_count > IC_MAX_COW_EXTENTS) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            IC_VOLUME_EXT *v = AcquireVolumeById(req->volume_id, Irp);
             if (v == NULL) {
                 status = STATUS_NOT_FOUND;
                 break;
@@ -455,12 +481,22 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             IC_WORKER_CMD cmd;
             RtlZeroMemory(&cmd, sizeof(cmd));
             cmd.Type = (code == IOCTL_ANERTIA_HOTPACK_SAVE) ? IC_CMD_HOTPACK_SAVE : IC_CMD_HOTPACK_LOAD;
-            cmd.InPtr = &req;
+            cmd.InPtr = (PVOID)req;
             cmd.OutPtr = &resp;
             status = IcSubmitWorkerCommandSync(v, &cmd);
             RtlCopyMemory(buf, &resp, sizeof(resp));
             info = sizeof(resp);
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_REFRESH_POWER: {
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                IcEvaluateAndApplyPowerPolicy(TRUE);
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_INVALID_DEVICE_STATE;
+            }
             break;
         }
 

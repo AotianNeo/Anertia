@@ -82,10 +82,6 @@ void IcEvaluateAndApplyPowerPolicy(BOOLEAN ForceBroadcast) {
             (void)IcSubmitWorkerCommandSync(snapshot[i], &cmd);
             IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
         }
-
-        if (newTier == IC_POWER_TIER_LOW_BATTERY_WT) {
-            IcFlushAllVolumesSync(TRUE);
-        }
     }
 
     KeReleaseMutex(&g_Ic.PowerMutex, FALSE);
@@ -136,7 +132,7 @@ static void IcMemoryWatcherThread(PVOID Context) {
     ULONG calmTicks = 0;
     BOOLEAN currentlyShrunk = FALSE;
     LARGE_INTEGER interval;
-    interval.QuadPart = -20000000LL; /* 2 seconds power-tier & memory health poll */
+    interval.QuadPart = -10000000LL; /* 1 second power-tier & memory health poll */
     LARGE_INTEGER bootPollInterval;
     bootPollInterval.QuadPart = -2500000LL; /* 250 ms early-boot poll until \SystemRoot resolves */
 
@@ -179,7 +175,7 @@ static void IcMemoryWatcherThread(PVOID Context) {
             /* STATUS_TIMEOUT: memory is calm */
             if (currentlyShrunk) {
                 calmTicks++;
-                if (calmTicks >= 15u) { /* 30 seconds (15 x 2s) of calm RAM -> gently re-expand toward target */
+                if (calmTicks >= 30u) { /* 30 seconds (30 x 1s) of calm RAM -> gently re-expand toward target */
                     calmTicks = 0;
                     currentlyShrunk = FALSE;
                     IcBroadcastMemoryCommand(IC_CMD_MEM_RECOVERED);

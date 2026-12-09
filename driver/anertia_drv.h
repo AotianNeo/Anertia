@@ -28,6 +28,12 @@ ObQueryNameString(
     _Out_ PULONG ReturnLength
 );
 
+NTKERNELAPI
+PDEVICE_OBJECT
+IoGetDeviceAttachmentBaseRef(
+    _In_ PDEVICE_OBJECT DeviceObject
+);
+
 #include "../shared/anertia_ioctl.h"
 #include "../core/cache_core.h"
 #include "../core/cow_log.h"
@@ -95,7 +101,8 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_FLUSH_AND_INVALIDATE,
     IC_CMD_RESIZE_VOLUME,
     IC_CMD_REBALANCE_BUDGET,
-    IC_CMD_APPLY_POWER_TIER
+    IC_CMD_APPLY_POWER_TIER,
+    IC_CMD_PAUSE_VOLUME
 } IC_CMD_TYPE;
 
 typedef struct _IC_WORKER_CMD {
@@ -151,11 +158,15 @@ typedef struct _IC_VOLUME_EXT {
     BOOLEAN         UserCustomDefer;
     BOOLEAN         UserCustomHonorFlush;
     BOOLEAN         Phase0BootChecked;
+    BOOLEAN         Phase0CowArmed;
     BOOLEAN         EarlyHotPackArmed;
+    BOOLEAN         LowerFlushUnsupported;
     volatile LONG   EarlyCowReplayed;
     volatile LONG   EarlyHotPackLoaded;
+    IC_COW_EXTENT   Phase0CowExtent;
     IC_COW_EXTENT   EarlyHotPackExtent;
     volatile LONG   CachingActive;      /* 1 = intercepted by worker thread, 0 = direct pass-through */
+    volatile LONG   StoppingCache;      /* 1 = stop/cleanup serialization guard */
     volatile LONG   Paused;             /* 1 = user paused */
     volatile LONG   LowMemShrunk;       /* 1 = shrunk under memory pressure */
     volatile LONG   Removing;           /* 1 = remove/surprise-remove in progress */
@@ -246,6 +257,7 @@ extern IC_GLOBALS g_Ic;
 ULONGLONG IcQueryTotalPhysicalRamBytes(void);
 void      IcLoadRegistryParameters(PUNICODE_STRING RegistryPath);
 void      IcReloadDynamicPowerRegistryParams(void);
+void      IcClearBootCowArmedRegistry(void);
 NTSTATUS  IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext);
 void      IcTryResolveAndActivateSystemVolumes(void);
 void      IcRebalanceActiveVolumeBudgets(void);
@@ -265,6 +277,7 @@ NTSTATUS  IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS  IcSubmitWorkerCommandSync(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd);
 NTSTATUS  IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow);
 NTSTATUS  IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext);
+NTSTATUS  IcPauseVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes);
 void      IcFlushAllVolumesSync(BOOLEAN DestageCow);
 void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
@@ -285,6 +298,8 @@ void      IcRegisterVolume(IC_VOLUME_EXT *Ext);
 void      IcUnregisterVolume(IC_VOLUME_EXT *Ext);
 IC_VOLUME_EXT *IcFindVolumeByIdLocked(ULONG VolumeId);
 NTSTATUS  IcPassThroughIrp(PDEVICE_OBJECT LowerDevice, PIRP Irp);
+NTSTATUS  IcPassThroughIrpReleaseRemoveLock(IC_VOLUME_EXT *Ext, PIRP Irp);
+NTSTATUS  IcPowerPassThroughReleaseRemoveLock(IC_VOLUME_EXT *Ext, PIRP Irp);
 NTSTATUS  IcForwardIrpSync(PDEVICE_OBJECT LowerDevice, PIRP Irp);
 
 #endif /* ANERTIA_DRV_H */

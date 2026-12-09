@@ -177,6 +177,11 @@ if (Test-Path $winKits) {
             Sort-Object FullName -Descending | Select-Object -First 1
         if ($i2c) { $inf2catExe = $i2c.FullName }
     }
+    if (-not $infverifExe -and (Test-Path (Join-Path $winKits "Tools"))) {
+        $iv = Get-ChildItem -Path (Join-Path $winKits "Tools") -Recurse -File -Filter "infverif.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\$hostToolArch\\|\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($iv) { $infverifExe = $iv.FullName }
+    }
     if (-not $signtoolExe) {
         $st = Get-ChildItem -Path (Join-Path $winKits "bin") -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match "\\$hostToolArch\\|\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
@@ -297,13 +302,15 @@ $dateStamp = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy", [System.Globali
 $infText = (Get-Content -Raw -Path $infSrc) -replace 'DriverVer\s*=\s*[^\r\n]+', "DriverVer   = $dateStamp,$DriverVersion"
 Set-Content -Path $infOut -Value $infText -Encoding ASCII
 
-# 6. Validate INF with Microsoft InfVerif (when host-compatible binary is present)
+# 6. Validate INF with Microsoft InfVerif (hard gate)
 if ($infverifExe) {
     Write-Host "Validating INF with InfVerif ..."
     & $infverifExe /v $infOut
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "InfVerif returned exit code $LASTEXITCODE (inspecting output above)"
+        throw "InfVerif failed on $infOut (exit $LASTEXITCODE)"
     }
+} else {
+    throw "infverif.exe not found in WDK NuGet package or Windows Kits!"
 }
 
 # 7. Generate Catalog File (anertia.cat) via Inf2Cat for target architecture

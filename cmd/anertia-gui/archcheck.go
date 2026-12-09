@@ -24,19 +24,17 @@ const (
 	PowerModeSafeDesktop = uint32(2)
 )
 
-// FormatPEMachine returns a human-readable label for a PE COFF Machine constant.
+// FormatPEMachine returns a clean user-facing architecture label (no raw hex codes).
 func FormatPEMachine(m uint16) string {
 	switch m {
 	case PEMachineAMD64:
-		return "x64 (0x8664)"
+		return "x64"
 	case PEMachineARM64:
-		return "ARM64 (0xAA64)"
+		return "ARM64"
 	case PEMachineI386:
-		return "x86-32 (0x014C)"
-	case 0:
-		return "未知 (Unknown)"
+		return "x86"
 	default:
-		return fmt.Sprintf("0x%04X", m)
+		return "Unknown"
 	}
 }
 
@@ -93,12 +91,15 @@ func DetectFilePEMachine(path string) (uint16, error) {
 	return DetectPEMachine(buf[:n])
 }
 
-// ExtractTargetPath strips UI display annotations like "C:  [Windows ARM64 (0xAA64)]"
+// ExtractTargetPath strips UI display annotations like "C:  ·  Windows ARM64"
 // and trailing slashes on bare drive roots ("C:\" -> "C:") while preserving directory roots
 // such as "C:\FakeWinPEImage".
 func ExtractTargetPath(comboText string) string {
 	s := strings.TrimSpace(comboText)
 	if idx := strings.Index(s, "  ["); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if idx := strings.Index(s, "  ·"); idx > 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
 	s = strings.TrimRight(s, `\/`)
@@ -180,39 +181,24 @@ func InspectOfflineTarget(rawTarget string, installerMachine uint16) OfflineTarg
 	return info
 }
 
-// ValidateForInject returns an actionable error if the target is missing a Windows SYSTEM hive
-// or has a cross-architecture ntoskrnl.exe mismatch.
-func (t OfflineTargetInfo) ValidateForInject() error {
+// ValidateForInjectLocalized returns a localized actionable error if the target is missing a
+// Windows SYSTEM hive or has a cross-architecture ntoskrnl.exe mismatch.
+func (t OfflineTargetInfo) ValidateForInjectLocalized(str uiStrings) error {
 	if t.CleanRoot == "" {
-		return fmt.Errorf("请先选择或输入离线 Windows 目标盘符/目录 (例如 C: 或 D:)")
+		return fmt.Errorf("%s", str.errMissingTarget)
 	}
 	if !t.HasSystemHive {
-		return fmt.Errorf("目标路径 %s 未找到 Windows\\System32\\config\\SYSTEM 离线注册表配置单元", t.CleanRoot)
+		return fmt.Errorf(str.errMissingHive, t.CleanRoot)
 	}
 	if t.ArchMismatch {
-		return fmt.Errorf(
-			"架构不匹配拦截：目标系统 ntoskrnl.exe 为 %s，当前安装程序为 %s，禁止跨架构注入内核驱动！请使用对应架构安装包",
-			FormatPEMachine(t.TargetMachine), FormatPEMachine(t.InstallerMachine),
-		)
+		return fmt.Errorf(str.errArchMismatchFmt, FormatPEMachine(t.TargetMachine), FormatPEMachine(t.InstallerMachine))
 	}
 	return nil
 }
 
-// StatusBadge returns a concise one-line UI indicator for the offline target selector.
-func (t OfflineTargetInfo) StatusBadge() string {
-	if t.CleanRoot == "" {
-		return "请选择离线目标系统盘符 (如 C:) 或浏览挂载目录"
-	}
-	if !t.HasSystemHive {
-		return fmt.Sprintf("未检测到离线 Windows 注册表 (%s\\Windows\\System32\\config\\SYSTEM 不存在)", t.CleanRoot)
-	}
-	if t.ArchMismatch {
-		return fmt.Sprintf("架构冲突: 目标为 %s ≠ 当前安装包 %s (已拦截)", FormatPEMachine(t.TargetMachine), FormatPEMachine(t.InstallerMachine))
-	}
-	if t.HasNtoskrnl {
-		return fmt.Sprintf("校验通过: %s | 内核架构匹配 %s | SYSTEM 注册表就绪", t.CleanRoot, FormatPEMachine(t.TargetMachine))
-	}
-	return fmt.Sprintf("离线注册表镜像目录就绪: %s (未含 ntoskrnl.exe，自动跳过 DISM/宿主机 BCD)", t.CleanRoot)
+// ValidateForInject validates using the default English strings.
+func (t OfflineTargetInfo) ValidateForInject() error {
+	return t.ValidateForInjectLocalized(getStrings(LangEN))
 }
 
 // CLIOptions allows optional pre-selection or automated GUI test execution while still
@@ -220,6 +206,8 @@ func (t OfflineTargetInfo) StatusBadge() string {
 type CLIOptions struct {
 	Mode               string // "", "live", "offline"
 	Target             string // Offline target root, e.g. "C:" or "C:\FakeWinPEImage"
+	Lang               string // "", "en", "zh-CN", "zh-TW", "ja", "ko"
+	Theme              string // "", "light", "dark"
 	PowerMode          uint32 // 0=auto, 1=aggressive, 2=safe-desktop
 	HasPowerMode       bool
 	ForceAllDisks      bool
@@ -238,7 +226,7 @@ func ParsePowerModeFlag(val string) (uint32, error) {
 	switch strings.ToLower(strings.TrimSpace(val)) {
 	case "0", "auto":
 		return PowerModeAuto, nil
-	case "1", "aggressive":
+	case "1", "aggressive", "perf", "performance":
 		return PowerModeAggressive, nil
 	case "2", "safe", "safe-desktop", "safedesktop":
 		return PowerModeSafeDesktop, nil
@@ -284,6 +272,26 @@ func ParseCLIOptions(args []string) (CLIOptions, error) {
 				return opts, err
 			}
 			opts.Target = v
+		case "--lang", "-lang":
+			v, err := nextVal()
+			if err != nil {
+				return opts, err
+			}
+			norm, ok := NormalizeLangCode(v)
+			if !ok {
+				return opts, fmt.Errorf("invalid --lang %q (expected en|zh-CN|zh-TW|ja|ko)", v)
+			}
+			opts.Lang = norm
+		case "--theme", "-theme":
+			v, err := nextVal()
+			if err != nil {
+				return opts, err
+			}
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != "light" && v != "dark" {
+				return opts, fmt.Errorf("invalid --theme %q (expected light or dark)", v)
+			}
+			opts.Theme = v
 		case "--power-mode", "-power-mode":
 			v, err := nextVal()
 			if err != nil {

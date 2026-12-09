@@ -95,7 +95,7 @@ Usage:
                                                     Adjust elastic RAM cap, defer-write latency, or power policy
   anertia-ctl power-sim --tier real|battery-ok|safe-desktop|low-battery
                                                     Simulate battery/UPS/low-battery power tiers live
-  anertia-ctl cow-enable [--drive C:] [--size-mb 0] [--force-outer] [--attach-direct]
+  anertia-ctl cow-enable [--drive C:] [--size-mb 0] [--force-outer]
                                                     Preallocate contiguous extent, lock clusters & attach CoW Log
   anertia-ctl cow-disable [--drive C:]              Destage & detach L2 Sequential CoW Write-Log
   anertia-ctl hotpack-save [--drive C:] [--size-mb 0] [--force-outer]
@@ -467,7 +467,6 @@ func main() {
 		sizeMB := fs.Uint("size-mb", 0, "sequential CoW journal size in MiB (0 = adaptive 256..512 MiB)")
 		fresh := fs.Bool("format", false, "force fresh CoW superblock")
 		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
-		direct := fs.Bool("attach-direct", false, "attach directly without AnertiaSvc cluster lock / auto-detach")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
 		if err != nil {
@@ -475,12 +474,12 @@ func main() {
 			os.Exit(1)
 		}
 		defer c.Close()
-		metrics, pinned, err := tuner.EnableCowForDrive(c, *drive, uint32(*sizeMB), *fresh, *direct, *forceOuter)
+		metrics, pinned, err := tuner.EnableCowForDrive(c, *drive, uint32(*sizeMB), *fresh, *forceOuter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cow-enable failed: %v\n", err)
 			os.Exit(1)
 		}
-		mode := "direct standalone"
+		mode := "service-managed"
 		if pinned {
 			mode = "service-pinned (MARK_HANDLE_PROTECT_CLUSTERS + AUTO_DETACH_ON_CLOSE)"
 		}

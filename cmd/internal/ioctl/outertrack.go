@@ -288,3 +288,99 @@ func FormatOuterTrackSummary(m OuterTrackMetrics) string {
 	return fmt.Sprintf("Outer Platter Zone: %.2f%% from LBA 0 (LBA %d, LCN %d, offset 0x%x), %s%s",
 		m.OuterZonePct, m.StartLBA, m.StartLCN, m.StartByteOffset, extDesc, pinTag)
 }
+
+// MoveChunkFunc issues a single contiguous cluster move (FSCTL_MOVE_FILE on Windows).
+type MoveChunkFunc func(startingVcn int64, startingLcn int64, clusterCount uint32) error
+
+// RefreshBitmapFunc reloads a fresh NTFS volume bitmap when retrying past a cluster conflict.
+type RefreshBitmapFunc func() ([]byte, error)
+
+// ExecuteMoveRunsWithRetry moves neededClusters across initialRuns and, upon any mid-move conflict
+// in segment >= 2, preserves curVcn intact and queries only the remaining (neededClusters - curVcn)
+// clusters past the contested LCN chunk instead of resetting curVcn to 0.
+func ExecuteMoveRunsWithRetry(
+	initialRuns []ClusterRun,
+	totalClusters uint64,
+	neededClusters uint64,
+	maxSplits int,
+	maxAttempts int,
+	moveFn MoveChunkFunc,
+	refreshBitmap RefreshBitmapFunc,
+) (movedOK bool, finalVcn int64, lastErr error) {
+	if neededClusters == 0 {
+		return true, 0, nil
+	}
+	if maxSplits <= 0 {
+		maxSplits = DefaultMaxOuterSplits
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+
+	runs := initialRuns
+	var curVcn int64 = 0
+	movedSegments := 0
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if uint64(curVcn) >= neededClusters {
+			return true, curVcn, nil
+		}
+		if len(runs) == 0 {
+			break
+		}
+
+		var failedRun ClusterRun
+		attemptOK := true
+
+		for _, run := range runs {
+			rem := run.ClusterCount
+			lcn := int64(run.StartLCN)
+			for rem > 0 {
+				if uint64(curVcn) >= neededClusters {
+					break
+				}
+				chunk := rem
+				if maxRem := neededClusters - uint64(curVcn); chunk > maxRem {
+					chunk = maxRem
+				}
+				if chunk > 0x40000000 {
+					chunk = 0x40000000
+				}
+				if merr := moveFn(curVcn, lcn, uint32(chunk)); merr != nil {
+					lastErr = merr
+					failedRun = ClusterRun{StartLCN: uint64(lcn), ClusterCount: chunk}
+					attemptOK = false
+					break
+				}
+				curVcn += int64(chunk)
+				lcn += int64(chunk)
+				rem -= chunk
+			}
+			if !attemptOK {
+				break
+			}
+			movedSegments++
+		}
+
+		if attemptOK || uint64(curVcn) >= neededClusters {
+			return true, curVcn, nil
+		}
+
+		// Preserve curVcn intact and only search for remaining clusters past the contested LCN range!
+		remNeeded := neededClusters - uint64(curVcn)
+		remSplits := maxSplits - movedSegments
+		if remSplits < 1 {
+			remSplits = 1
+		}
+		nextMinLCN := failedRun.StartLCN + failedRun.ClusterCount
+		if refreshBitmap == nil {
+			break
+		}
+		freshBM, rerr := refreshBitmap()
+		if rerr != nil {
+			break
+		}
+		runs = FindOutermostFreeRunsFrom(freshBM, nextMinLCN, totalClusters, remNeeded, remSplits)
+	}
+	return false, curVcn, lastErr
+}

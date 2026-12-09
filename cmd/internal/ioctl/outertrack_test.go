@@ -1,6 +1,9 @@
 package ioctl
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func setClusterRangeAllocated(bitmap []byte, startLCN, count uint64) {
 	for c := startLCN; c < startLCN+count; c++ {
@@ -178,5 +181,103 @@ func TestComputeOuterTrackMetricsAndTrimExtents(t *testing.T) {
 	}, 64*1024*1024)
 	if len(trimmed) != 2 || trimmed[0].LengthBytes != 40*1024*1024 || trimmed[1].LengthBytes != 24*1024*1024 {
 		t.Fatalf("TrimExtentsToBytes got %+v", trimmed)
+	}
+	if SystemAdminOnlySDDL != "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" {
+		t.Fatalf("SystemAdminOnlySDDL = %q, want protected SY+BA SDDL", SystemAdminOnlySDDL)
+	}
+}
+
+func TestTG02_MultiSegmentRetryPreservesCurVcn(t *testing.T) {
+	// Fragmented 256-cluster file split across 3 initial runs:
+	//   Run 0: LCN 100..199 (100 clusters) -> SUCCEEDS (VCN 0..99 moved!)
+	//   Run 1: LCN 300..399 (100 clusters) -> CONFLICTS mid-scan (ERROR_ACCESS_DENIED)!
+	//   Run 2: LCN 450..505 (56 clusters)  -> never reached on attempt 0
+	// On retry, ExecuteMoveRunsWithRetry MUST:
+	//   - keep curVcn == 100 (NEVER reset to 0 or re-move VCN 0..99!),
+	//   - search ONLY for remaining 256 - 100 = 156 clusters starting past LCN 400,
+	//   - land VCN 100..255 onto the fresh free run at LCN 600..755!
+	const totalClusters = uint64(1200)
+	const neededClusters = uint64(256)
+
+	initialRuns := []ClusterRun{
+		{StartLCN: 100, ClusterCount: 100},
+		{StartLCN: 300, ClusterCount: 100},
+		{StartLCN: 450, ClusterCount: 56},
+	}
+
+	type moveCall struct {
+		vcn   int64
+		lcn   int64
+		count uint32
+	}
+	var calls []moveCall
+	errConflict := errors.New("STATUS_ALREADY_COMMITTED")
+
+	movedOK, finalVcn, lastErr := ExecuteMoveRunsWithRetry(
+		initialRuns,
+		totalClusters,
+		neededClusters,
+		8,
+		3,
+		func(startingVcn int64, startingLcn int64, clusterCount uint32) error {
+			calls = append(calls, moveCall{vcn: startingVcn, lcn: startingLcn, count: clusterCount})
+			if startingLcn == 300 {
+				return errConflict
+			}
+			return nil
+		},
+		func() ([]byte, error) {
+			bm := make([]byte, (totalClusters+7)/8)
+			for i := range bm {
+				bm[i] = 0xFF
+			}
+			// Leave an outer free run at LCN 20..250 (below nextMinLCN=400 — must be skipped!)
+			setClusterRangeFree(bm, 20, 230)
+			// Leave the post-conflict free run at LCN 600..800 (>= 156 clusters!)
+			setClusterRangeFree(bm, 600, 200)
+			return bm, nil
+		},
+	)
+
+	if !movedOK || finalVcn != 256 || lastErr != nil {
+		t.Fatalf("got (movedOK=%v, finalVcn=%d, lastErr=%v), want (true, 256, nil)", movedOK, finalVcn, lastErr)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected exactly 3 move calls (seg0 ok, seg1 fail, retry rem ok), got %d: %+v", len(calls), calls)
+	}
+	// Verify seg0 = VCN 0..99 @ LCN 100, seg1 attempt = VCN 100 @ LCN 300, retry = VCN 100..255 @ LCN 600 (NEVER VCN 0!)
+	if calls[0] != (moveCall{vcn: 0, lcn: 100, count: 100}) {
+		t.Fatalf("call[0] = %+v, want {vcn:0 lcn:100 count:100}", calls[0])
+	}
+	if calls[1] != (moveCall{vcn: 100, lcn: 300, count: 100}) {
+		t.Fatalf("call[1] = %+v, want {vcn:100 lcn:300 count:100}", calls[1])
+	}
+	if calls[2] != (moveCall{vcn: 100, lcn: 600, count: 156}) {
+		t.Fatalf("call[2] = %+v, want {vcn:100 lcn:600 count:156} (curVcn preserved!)", calls[2])
+	}
+
+	// Exhaustion path: no free space past LCN 400 -> returns movedOK=false, finalVcn=100, lastErr=errConflict
+	ok2, vcn2, err2 := ExecuteMoveRunsWithRetry(
+		initialRuns,
+		totalClusters,
+		neededClusters,
+		8,
+		3,
+		func(startingVcn int64, startingLcn int64, clusterCount uint32) error {
+			if startingLcn == 300 {
+				return errConflict
+			}
+			return nil
+		},
+		func() ([]byte, error) {
+			bm := make([]byte, (totalClusters+7)/8)
+			for i := range bm {
+				bm[i] = 0xFF
+			}
+			return bm, nil
+		},
+	)
+	if ok2 || vcn2 != 100 || err2 != errConflict {
+		t.Fatalf("exhaustion got (%v, %d, %v), want (false, 100, errConflict)", ok2, vcn2, err2)
 	}
 }

@@ -76,6 +76,9 @@ typedef int64_t  ic_i64;
 #define IOCTL_ANERTIA_HOTPACK_LOAD \
     CTL_CODE(ANERTIA_DEVICE_TYPE, 0x809, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+#define IOCTL_ANERTIA_REFRESH_POWER \
+    CTL_CODE(ANERTIA_DEVICE_TYPE, 0x80A, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
 /* Volume flags */
 #define IC_VOL_FLAG_ROTATIONAL           (1u << 0)  /* Seek penalty detected (mechanical HDD) */
 #define IC_VOL_FLAG_CACHING_ACTIVE       (1u << 1)  /* L1 RAM cache currently active */

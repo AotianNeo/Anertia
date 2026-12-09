@@ -39,6 +39,7 @@ static IC_RESULT IcLowerDoTransfer(IC_VOLUME_EXT *Ext, UCHAR MajorFunction, ic_u
     irp->MdlAddress = mdl;
     irp->UserIosb = &iosb;
     irp->Flags = IRP_NOCACHE;
+    irp->Tail.Overlay.Thread = PsGetCurrentThread();
 
     PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
     sp->MajorFunction = MajorFunction;
@@ -72,7 +73,7 @@ IC_RESULT IcLowerDiskWrite(void *ctx, ic_u64 byte_offset, const void *buf, ic_u3
 
 IC_RESULT IcLowerDiskFlush(void *ctx) {
     IC_VOLUME_EXT *Ext = (IC_VOLUME_EXT *)ctx;
-    if (!Ext || !Ext->LowerDeviceObject) return IC_OK;
+    if (!Ext || !Ext->LowerDeviceObject) return IC_ERR_IO;
 
     PIRP irp = IoAllocateIrp(Ext->LowerDeviceObject->StackSize, FALSE);
     if (irp == NULL) return IC_ERR_NO_MEMORY;
@@ -82,6 +83,7 @@ IC_RESULT IcLowerDiskFlush(void *ctx) {
     IO_STATUS_BLOCK iosb;
     RtlZeroMemory(&iosb, sizeof(iosb));
     irp->UserIosb = &iosb;
+    irp->Tail.Overlay.Thread = PsGetCurrentThread();
 
     PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
     sp->MajorFunction = IRP_MJ_FLUSH_BUFFERS;
@@ -94,9 +96,17 @@ IC_RESULT IcLowerDiskFlush(void *ctx) {
     }
     IoFreeIrp(irp);
 
-    /* Some virtual/storage stacks return STATUS_INVALID_DEVICE_REQUEST for flush; treat gracefully */
-    if (NT_SUCCESS(st) || st == STATUS_INVALID_DEVICE_REQUEST || st == STATUS_NOT_SUPPORTED) {
+    /* Strict hardware flush semantics: ONLY NT_SUCCESS(st) counts as durable! */
+    if (NT_SUCCESS(st)) {
         return IC_OK;
+    }
+    if (st == STATUS_INVALID_DEVICE_REQUEST || st == STATUS_NOT_SUPPORTED) {
+        if (!Ext->LowerFlushUnsupported) {
+            Ext->LowerFlushUnsupported = TRUE;
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "Anertia: lower flush unsupported on vol %lu (0x%08X) -> forcing 0ms Write-Through\n",
+                       Ext->VolumeId, st);
+        }
     }
     return IC_ERR_IO;
 }
@@ -157,9 +167,7 @@ NTSTATUS IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) == 0 ||
         InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0 ||
         InterlockedCompareExchange(&Ext->Removing, 0, 0) != 0) {
-        NTSTATUS st = IcPassThroughIrp(Ext->LowerDeviceObject, Irp);
-        IoReleaseRemoveLock(&Ext->RemoveLock, Irp);
-        return st;
+        return IcPassThroughIrpReleaseRemoveLock(Ext, Irp);
     }
 
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
@@ -170,9 +178,7 @@ NTSTATUS IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0 ||
         InterlockedCompareExchange(&Ext->Removing, 0, 0) != 0) {
         KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
-        NTSTATUS st = IcPassThroughIrp(Ext->LowerDeviceObject, Irp);
-        IoReleaseRemoveLock(&Ext->RemoveLock, Irp);
-        return st;
+        return IcPassThroughIrpReleaseRemoveLock(Ext, Irp);
     }
 
     IoMarkIrpPending(Irp);
@@ -182,6 +188,10 @@ NTSTATUS IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         if (Ext->SpindleSlot >= 0) {
             InterlockedIncrement(&g_Ic.DiskPendingReads[Ext->SpindleSlot]);
         }
+    } else if (sp->MajorFunction == IRP_MJ_WRITE &&
+               (Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) != 0) {
+        /* Prioritize paging writes at head of ReadQueue to prevent Memory Manager starvation/deadlocks! */
+        InsertHeadList(&Ext->ReadQueue, &Irp->Tail.Overlay.ListEntry);
     } else {
         InsertTailList(&Ext->WriteQueue, &Irp->Tail.Overlay.ListEntry);
     }
@@ -232,7 +242,8 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             if (buf == NULL) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
-                if (off + (ULONGLONG)len > ic_cache_volume_bytes(Ext->Cache)) {
+                ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
+                if (off > volBytes || (ULONGLONG)len > volBytes - off) {
                     /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
                     IcMaybeRefreshVolumeLengthInWorker(Ext);
                 }
@@ -254,7 +265,8 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             if (buf == NULL) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
-                if (off + (ULONGLONG)len > ic_cache_volume_bytes(Ext->Cache)) {
+                ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
+                if (off > volBytes || (ULONGLONG)len > volBytes - off) {
                     /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
                     IcMaybeRefreshVolumeLengthInWorker(Ext);
                 }
@@ -272,6 +284,13 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
         }
     }
 
+    /* If lower device rejected FLUSH_BUFFERS, downgrade immediately to 0ms Write-Through outside ic_cache_* */
+    if (Ext->LowerFlushUnsupported && Ext->Cache != NULL && Ext->DeferWriteMs != 0u) {
+        Ext->DeferWriteMs  = 0u;
+        Ext->HonorAppFlush = TRUE;
+        ic_cache_update_defer_ms(Ext->Cache, 0u, 1u);
+    }
+
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = info;
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);
@@ -285,9 +304,11 @@ static BOOLEAN IcPopOneQueuedIoIrp(IC_VOLUME_EXT *Ext, PIRP *OutIrp) {
     if (!IsListEmpty(&Ext->ReadQueue)) {
         PLIST_ENTRY e = RemoveHeadList(&Ext->ReadQueue);
         *OutIrp = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
-        InterlockedDecrement(&Ext->PendingReads);
-        if (Ext->SpindleSlot >= 0) {
-            InterlockedDecrement(&g_Ic.DiskPendingReads[Ext->SpindleSlot]);
+        if (IoGetCurrentIrpStackLocation(*OutIrp)->MajorFunction == IRP_MJ_READ) {
+            InterlockedDecrement(&Ext->PendingReads);
+            if (Ext->SpindleSlot >= 0) {
+                InterlockedDecrement(&g_Ic.DiskPendingReads[Ext->SpindleSlot]);
+            }
         }
     } else if (!IsListEmpty(&Ext->WriteQueue)) {
         PLIST_ENTRY e = RemoveHeadList(&Ext->WriteQueue);
@@ -348,9 +369,8 @@ static void IcResumeVolumeCleanly(IC_VOLUME_EXT *Ext) {
 static void IcApplyPowerTierInWorker(IC_VOLUME_EXT *Ext, ULONG Tier) {
     if (!Ext || !Ext->Cache) return;
 
-    if (Tier == (ULONG)IC_POWER_TIER_LOW_BATTERY_WT) {
-        /* Tier 3 emergency: switch to 0 ms Write-Through FIRST (blocking new dirty absorption),
-         * then flush all dirty L1 blocks & destage CoW so dirty_bytes drops to 0 B immediately! */
+    /* Hardware-flush-unsupported device or Tier 3 emergency low battery -> ALWAYS 0 ms Write-Through! */
+    if (Ext->LowerFlushUnsupported || Tier == (ULONG)IC_POWER_TIER_LOW_BATTERY_WT) {
         Ext->DeferWriteMs  = 0u;
         Ext->HonorAppFlush = TRUE;
         ic_cache_update_defer_ms(Ext->Cache, 0u, 1u);
@@ -358,31 +378,40 @@ static void IcApplyPowerTierInWorker(IC_VOLUME_EXT *Ext, ULONG Tier) {
         return;
     }
 
+    LONG mode = InterlockedCompareExchange(&g_Ic.RegPowerPolicyMode, 0, 0);
+
+    /* Without an attached Outer-Track CoW log, default to 0 ms Write-Through unless PowerPolicyMode == 1 */
+    if (Ext->CowLog == NULL && mode != 1) {
+        Ext->DeferWriteMs  = 0u;
+        Ext->HonorAppFlush = TRUE;
+        ic_cache_update_defer_ms(Ext->Cache, 0u, 1u);
+        return;
+    }
+
     if (Tier == (ULONG)IC_POWER_TIER_SAFE_DESKTOP) {
         ULONG baseDefer = Ext->UserCustomDefer ? Ext->UserDeferWriteMs : g_Ic.RegDeferWriteMs;
-        LONG mode = InterlockedCompareExchange(&g_Ic.RegPowerPolicyMode, 0, 0);
         if (!Ext->UserCustomDefer || mode == 2) {
             if (baseDefer == IC_DEFAULT_DEFER_MS || baseDefer > IC_SAFE_DESKTOP_DEFER_MS) {
                 baseDefer = IC_SAFE_DESKTOP_DEFER_MS;
             }
         }
         /* With CoW attached, HonorAppFlush=FALSE lets ic_cache_flush(c,0,0) commit sequentially to CoW+flush_disk;
-         * without CoW attached, HonorAppFlush=TRUE ensures every FlushFileBuffers hits platter! */
-        BOOLEAN honor = Ext->UserCustomHonorFlush
-                        ? Ext->UserHonorAppFlush
-                        : ((Ext->CowLog != NULL) ? FALSE : TRUE);
+         * without CoW attached, HonorAppFlush=TRUE guarantees every FlushFileBuffers hits platter! */
+        BOOLEAN honor = (Ext->CowLog == NULL)
+                        ? TRUE
+                        : (Ext->UserCustomHonorFlush ? Ext->UserHonorAppFlush : FALSE);
         Ext->DeferWriteMs  = baseDefer;
         Ext->HonorAppFlush = honor;
         ic_cache_update_defer_ms(Ext->Cache, baseDefer, honor ? 1u : 0u);
         return;
     }
 
-    /* Tier 1 (IC_POWER_TIER_BATTERY_OK): 15000 ms aggressive defer-write unless customized */
+    /* Tier 1 (IC_POWER_TIER_BATTERY_OK): 15000 ms defer-write with CoW (or explicit PowerPolicyMode=1) */
     {
         ULONG deferMs = Ext->UserCustomDefer ? Ext->UserDeferWriteMs : g_Ic.RegDeferWriteMs;
-        BOOLEAN honor = Ext->UserCustomHonorFlush
-                        ? Ext->UserHonorAppFlush
-                        : ((g_Ic.RegHonorAppFlush != 0) ? TRUE : FALSE);
+        BOOLEAN honor = (Ext->CowLog == NULL)
+                        ? TRUE
+                        : (Ext->UserCustomHonorFlush ? Ext->UserHonorAppFlush : FALSE);
         Ext->DeferWriteMs  = deferMs;
         Ext->HonorAppFlush = honor;
         ic_cache_update_defer_ms(Ext->Cache, deferMs, honor ? 1u : 0u);
@@ -484,8 +513,9 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             Cmd->OutPtr = InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL);
 
             IC_RESULT cerr = IC_OK;
-            IC_COW_LOG *cow = ic_cow_open(&Ext->DiskOps, req->extents, req->extent_count,
-                                          req->format_fresh ? 1 : 0, &cerr);
+            IC_COW_OPEN_MODE openMode = req->format_fresh ? IC_COW_OPEN_FORMAT_FRESH : IC_COW_OPEN_RECOVER_OR_FORMAT;
+            IC_COW_LOG *cow = ic_cow_open(&Ext->DiskOps, Ext->VolumeBytes, req->extents, req->extent_count,
+                                          openMode, &cerr);
             if (cow == NULL) {
                 st = IcResultToNtStatus(cerr);
             } else {
@@ -509,6 +539,7 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                 ic_cache_set_cow_log(Ext->Cache, NULL);
                 ic_cow_close(Ext->CowLog, Cmd->BoolArg1 ? 1 : 0);
                 Ext->CowLog = NULL;
+                Cmd->BoolArg2 = TRUE; /* Notify caller that CoW was actually detached */
             }
             InterlockedExchangePointer((PVOID volatile *)&Ext->CowOwnerCtrlFileObj, NULL);
             Cmd->OutPtr = InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL);
@@ -576,6 +607,10 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             IcApplyPowerTierInWorker(Ext, Cmd->UlongArg1);
             break;
 
+        case IC_CMD_PAUSE_VOLUME:
+            IcPauseVolumeCleanly(Ext);
+            break;
+
         default:
             st = STATUS_INVALID_PARAMETER;
             break;
@@ -587,12 +622,40 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
 
 static void IcVolumeWorkerThread(PVOID Context) {
     IC_VOLUME_EXT *Ext = (IC_VOLUME_EXT *)Context;
-    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    /* Priority 12 (above normal 8, safely below audio/video/DWM realtime threads >= 16) */
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 4);
+
+    /*
+     * Boot-Start Phase-0 Pre-NTFS CoW Crash Replay (strictly FIRST before dequeuing ANY IRP!):
+     * Uses IC_COW_OPEN_RECOVER_ONLY so unformatted/stale regions perform ZERO disk writes!
+     */
+    if (Ext->Phase0CowArmed && Ext->Cache != NULL &&
+        InterlockedCompareExchange(&Ext->StopWorker, 0, 0) == 0) {
+        Ext->Phase0CowArmed = FALSE;
+        IC_RESULT cerr = IC_OK;
+        IC_COW_LOG *bootCow = ic_cow_open(
+            &Ext->DiskOps,
+            Ext->VolumeBytes,
+            &Ext->Phase0CowExtent,
+            1u,
+            IC_COW_OPEN_RECOVER_ONLY,
+            &cerr
+        );
+        if (bootCow != NULL) {
+            BOOLEAN hadPending = (ic_cow_pending_blocks(bootCow) > 0u) ? TRUE : FALSE;
+            ic_cow_close(bootCow, 1);
+            (void)IcLowerDiskFlush(Ext);
+            if (hadPending) {
+                InterlockedExchange(&Ext->EarlyCowReplayed, 1);
+            }
+        }
+    }
 
     /* Boot-Start Phase-0 Early HotPack Preload: streams sealed outer-track HotPack sequentially
      * into L1 RAM T2 ~10 seconds before services.exe / AnertiaSvc starts! */
     if (Ext->EarlyHotPackArmed && Ext->Cache != NULL &&
         InterlockedCompareExchange(&Ext->StopWorker, 0, 0) == 0) {
+        Ext->EarlyHotPackArmed = FALSE;
         IC_HOTPACK_RESULT hpRes;
         RtlZeroMemory(&hpRes, sizeof(hpRes));
         IC_RESULT hpr = ic_hotpack_load(Ext->Cache, &Ext->DiskOps, &Ext->EarlyHotPackExtent, 1u, &hpRes);
@@ -621,12 +684,14 @@ static void IcVolumeWorkerThread(PVOID Context) {
             KIRQL oldIrql;
             KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
             if (!IsListEmpty(&Ext->ReadQueue)) {
-                /* Interactive reads ALWAYS go first! */
+                /* Interactive reads & prioritized paging writes ALWAYS go first! */
                 PLIST_ENTRY e = RemoveHeadList(&Ext->ReadQueue);
                 nextIrp = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
-                InterlockedDecrement(&Ext->PendingReads);
-                if (Ext->SpindleSlot >= 0) {
-                    InterlockedDecrement(&g_Ic.DiskPendingReads[Ext->SpindleSlot]);
+                if (IoGetCurrentIrpStackLocation(nextIrp)->MajorFunction == IRP_MJ_READ) {
+                    InterlockedDecrement(&Ext->PendingReads);
+                    if (Ext->SpindleSlot >= 0) {
+                        InterlockedDecrement(&g_Ic.DiskPendingReads[Ext->SpindleSlot]);
+                    }
                 }
             } else if (!IsListEmpty(&Ext->CmdQueue)) {
                 PLIST_ENTRY e = RemoveHeadList(&Ext->CmdQueue);
@@ -784,6 +849,14 @@ NTSTATUS IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext) {
     return IcSubmitWorkerCommandSync(Ext, &cmd);
 }
 
+NTSTATUS IcPauseVolumeSync(IC_VOLUME_EXT *Ext) {
+    if (!Ext || Ext->WorkerThreadObj == NULL) return STATUS_SUCCESS;
+    IC_WORKER_CMD cmd;
+    RtlZeroMemory(&cmd, sizeof(cmd));
+    cmd.Type = IC_CMD_PAUSE_VOLUME;
+    return IcSubmitWorkerCommandSync(Ext, &cmd);
+}
+
 NTSTATUS IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes) {
     if (!Ext || Ext->WorkerThreadObj == NULL || NewVolumeBytes < IC_SECTOR_SIZE) return STATUS_SUCCESS;
     IC_WORKER_CMD cmd;
@@ -833,6 +906,7 @@ void IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj) {
     }
     ExReleaseFastMutex(&g_Ic.VolumeListLock);
 
+    BOOLEAN clearBootCow = FALSE;
     for (ULONG i = 0; i < n; ++i) {
         IC_WORKER_CMD cmd;
         RtlZeroMemory(&cmd, sizeof(cmd));
@@ -843,6 +917,13 @@ void IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj) {
         if (cmd.OutPtr != NULL) {
             ObDereferenceObject(cmd.OutPtr);
         }
+        if (snapshot[i]->IsSystemBoot && cmd.BoolArg2) {
+            clearBootCow = TRUE;
+        }
         IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
+    }
+    /* Clear BootCowArmed=0 on caller PASSIVE_LEVEL thread AFTER worker detach completes (zero C: deadlock!) */
+    if (clearBootCow) {
+        IcClearBootCowArmedRegistry();
     }
 }

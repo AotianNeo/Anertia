@@ -3,17 +3,26 @@
 #define IC_COW_HASH_BUCKETS  4096u
 #define IC_COW_HASH_MASK     (IC_COW_HASH_BUCKETS - 1u)
 #define IC_COW_STAGE_BUF_MAX (4u * 1024u * 1024u) /* 4 MiB max single sequential segment */
+#define IC_COW_SEG_RING_CAP  1024u                /* Sliding tail tracker ring capacity */
+
+typedef struct _IC_COW_SEG_TRACK {
+    ic_u64 seq;
+    ic_u64 end_offset; /* head_offset immediately after this segment */
+} IC_COW_SEG_TRACK;
 
 typedef struct _IC_COW_BLOCK_NODE {
     ic_u64 block_idx;
     ic_u32 present_mask;
-    ic_u32 latest_seq;
-    ic_u32 sector_log_lba[IC_SECTORS_PER_BLOCK]; /* Logical 512B sector offset inside CoW region */
+    ic_u32 reserved;
+    ic_u64 latest_seq;
+    ic_u64 sector_log_lba[IC_SECTORS_PER_BLOCK]; /* 64-bit logical 512B sector offset inside CoW region */
+    ic_u64 sector_seq[IC_SECTORS_PER_BLOCK];     /* Commit sequence number of each live sector */
     struct _IC_COW_BLOCK_NODE *hash_next;
 } IC_COW_BLOCK_NODE;
 
 struct _IC_COW_LOG {
     IC_DISK_OPS ops;
+    ic_u64 volume_bytes;
     IC_COW_EXTENT extents[IC_MAX_COW_EXTENTS];
     ic_u32 extent_count;
     ic_u64 total_bytes;
@@ -30,8 +39,18 @@ struct _IC_COW_LOG {
     IC_COW_BLOCK_NODE *buckets[IC_COW_HASH_BUCKETS];
     ic_u32 active_blocks;
 
+    /* Heap-allocated scratch buffers (zero large stack frames -> kernel-stack safe!) */
     ic_u8 *seg_buf;
     ic_u32 seg_buf_cap;
+    ic_u8 *io_scratch_buf; /* IC_BLOCK_SIZE (16 KiB) */
+    ic_u8 *meta_page_buf;  /* IC_COW_PAGE_SIZE (4 KiB): superblock / wrap / recovery header */
+    ic_u8 *meta_page_buf2; /* IC_COW_PAGE_SIZE (4 KiB): Slot B / tombstone header staging */
+
+    /* Sliding-tail segment ring (reclaims oldest destaged segments even while active_blocks > 0) */
+    IC_COW_SEG_TRACK *seg_ring;
+    ic_u32 seg_ring_head;
+    ic_u32 seg_ring_count;
+    ic_u32 seg_ring_cap;
 
     IC_COW_STATS stats;
 };
@@ -61,9 +80,37 @@ static ic_u64 cow_ring_free(const IC_COW_LOG *log) {
     return log->ring_size - used - IC_COW_PAGE_SIZE;
 }
 
-/* Map logical CoW byte range onto physical volume extents and read/write */
+static void cow_seg_ring_push(IC_COW_LOG *log, ic_u64 seq, ic_u64 end_offset) {
+    if (!log->seg_ring || log->seg_ring_cap == 0) return;
+    if (log->seg_ring_count < log->seg_ring_cap) {
+        ic_u32 slot = (log->seg_ring_head + log->seg_ring_count) % log->seg_ring_cap;
+        log->seg_ring[slot].seq = seq;
+        log->seg_ring[slot].end_offset = end_offset;
+        log->seg_ring_count++;
+    }
+}
+
+static void cow_seg_ring_reset(IC_COW_LOG *log) {
+    log->seg_ring_head = 0;
+    log->seg_ring_count = 0;
+}
+
+/* Compute CRC32C of a 4 KiB segment/wrap header page with header_crc32c treated as 0 (zero stack buffer!) */
+static ic_u32 cow_seg_header_crc32c(const void *page_4k) {
+    const ic_u8 *p = (const ic_u8 *)page_4k;
+    const IC_COW_SEG_HEADER *h = (const IC_COW_SEG_HEADER *)page_4k;
+    ic_u64 crc_off = (ic_u64)((const ic_u8 *)&h->header_crc32c - p);
+    ic_u32 zero = 0u;
+    ic_u32 crc = ic_crc32c_update(0u, p, crc_off);
+    crc = ic_crc32c_update(crc, &zero, sizeof(zero));
+    crc = ic_crc32c_update(crc, p + crc_off + sizeof(zero),
+                           (ic_u64)IC_COW_PAGE_SIZE - (crc_off + sizeof(zero)));
+    return crc;
+}
+
+/* Map logical CoW byte range onto physical volume extents and read/write (overflow-safe) */
 static IC_RESULT cow_logical_io(const IC_COW_LOG *log, int is_write, ic_u64 log_off, void *buf, ic_u32 len) {
-    if (log_off + (ic_u64)len > log->total_bytes) {
+    if (log_off > log->total_bytes || (ic_u64)len > log->total_bytes - log_off) {
         return IC_ERR_OUT_OF_RANGE;
     }
     ic_u8 *ptr = (ic_u8 *)buf;
@@ -99,15 +146,16 @@ static int cow_validate_superblock(const IC_COW_SUPERBLOCK *sb, ic_u64 expected_
     if (sb->ring_start_offset != IC_COW_RING_START) return 0;
     if (sb->total_bytes > expected_total || sb->total_bytes < IC_COW_MIN_BYTES) return 0;
     if (sb->ring_size_bytes == 0 || (sb->ring_size_bytes & (IC_COW_PAGE_SIZE - 1u)) != 0) return 0;
-    if (sb->ring_start_offset + sb->ring_size_bytes > sb->total_bytes) return 0;
+    if (sb->ring_start_offset > sb->total_bytes ||
+        sb->ring_size_bytes > sb->total_bytes - sb->ring_start_offset) return 0;
     if (sb->tail_offset >= sb->ring_size_bytes || (sb->tail_offset & (IC_COW_PAGE_SIZE - 1u)) != 0) return 0;
     ic_u32 expect_crc = ic_crc32c(sb, (ic_u64)((const ic_u8 *)&sb->crc32c - (const ic_u8 *)sb));
     return expect_crc == sb->crc32c;
 }
 
 static IC_RESULT cow_write_superblock(IC_COW_LOG *log) {
-    ic_u8 page[IC_COW_PAGE_SIZE];
-    memset(page, 0, sizeof(page));
+    ic_u8 *page = log->meta_page_buf;
+    memset(page, 0, IC_COW_PAGE_SIZE);
     IC_COW_SUPERBLOCK *sb = (IC_COW_SUPERBLOCK *)page;
     memcpy(sb->magic, IC_COW_SUPER_MAGIC, 8);
     sb->version = 1u;
@@ -183,7 +231,7 @@ static void cow_clear_all_nodes(IC_COW_LOG *log) {
     log->active_blocks = 0;
 }
 
-static void cow_index_entry(IC_COW_LOG *log, ic_u64 target_off, ic_u32 len, ic_u64 payload_log_off, ic_u64 seq) {
+static IC_RESULT cow_index_entry(IC_COW_LOG *log, ic_u64 target_off, ic_u32 len, ic_u64 payload_log_off, ic_u64 seq) {
     ic_u64 cur_target = target_off;
     ic_u64 cur_log = payload_log_off;
     ic_u32 rem = len;
@@ -195,38 +243,83 @@ static void cow_index_entry(IC_COW_LOG *log, ic_u64 target_off, ic_u32 len, ic_u
         if (secs_here > secs_rem) secs_here = secs_rem;
 
         IC_COW_BLOCK_NODE *node = cow_get_or_create_node(log, bidx);
-        if (node != NULL) {
-            for (ic_u32 s = 0; s < secs_here; ++s) {
-                node->present_mask |= (1u << (sec + s));
-                node->sector_log_lba[sec + s] = (ic_u32)((cur_log + ((ic_u64)s << IC_SECTOR_SHIFT)) >> IC_SECTOR_SHIFT);
-            }
-            node->latest_seq = (ic_u32)seq;
+        if (!node) return IC_ERR_NO_MEMORY;
+        for (ic_u32 s = 0; s < secs_here; ++s) {
+            node->present_mask |= (1u << (sec + s));
+            node->sector_log_lba[sec + s] = (cur_log + ((ic_u64)s << IC_SECTOR_SHIFT)) >> IC_SECTOR_SHIFT;
+            node->sector_seq[sec + s] = seq;
         }
+        node->latest_seq = seq;
+
         ic_u32 step = secs_here << IC_SECTOR_SHIFT;
         cur_target += step;
         cur_log += step;
         rem -= step;
     }
+    return IC_OK;
 }
 
-static int cow_validate_seg_header(const IC_COW_SEG_HEADER *hdr, ic_u64 expected_gen, ic_u64 max_bytes) {
+/* Clear redirected sectors from RAM map only (used during crash recovery tombstone replay) */
+static void cow_clear_ram_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
+    if (!log || log->active_blocks == 0 || len == 0) return;
+
+    ic_u64 cur = byte_offset & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    ic_u64 raw_end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
+    ic_u64 end = (raw_end > (~0ULL) - (ic_u64)(IC_SECTOR_SIZE - 1u))
+                 ? (~0ULL & ~((ic_u64)IC_SECTOR_SIZE - 1u))
+                 : ((raw_end + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u));
+    if (end > log->volume_bytes) {
+        end = log->volume_bytes & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    }
+
+    while (cur < end) {
+        ic_u64 bidx = cur >> IC_BLOCK_SHIFT;
+        ic_u32 sec = (ic_u32)((cur & (IC_BLOCK_SIZE - 1u)) >> IC_SECTOR_SHIFT);
+        ic_u32 secs_left_in_blk = IC_SECTORS_PER_BLOCK - sec;
+        ic_u64 rem_secs = (end - cur) >> IC_SECTOR_SHIFT;
+        ic_u32 n = (rem_secs < secs_left_in_blk) ? (ic_u32)rem_secs : secs_left_in_blk;
+
+        IC_COW_BLOCK_NODE *node = cow_find_node(log, bidx);
+        if (node) {
+            ic_u32 clear_mask = (n == 32u) ? IC_FULL_BLOCK_MASK : (((1u << n) - 1u) << sec);
+            node->present_mask &= ~clear_mask;
+            if (node->present_mask == 0) {
+                cow_remove_node(log, bidx);
+            }
+        }
+        cur += (ic_u64)n << IC_SECTOR_SHIFT;
+    }
+}
+
+static int cow_validate_seg_header(const IC_COW_LOG *log, const IC_COW_SEG_HEADER *hdr, ic_u64 expected_gen, ic_u64 max_bytes) {
     if (memcmp(hdr->magic, IC_COW_SEG_MAGIC, 8) != 0) return 0;
     if (hdr->generation != expected_gen) return 0;
     if (hdr->entry_count == 0 || hdr->entry_count > IC_COW_MAX_SEG_ENTRIES) return 0;
-    if (hdr->total_segment_bytes < IC_COW_PAGE_SIZE || hdr->total_segment_bytes > max_bytes) return 0;
+    if (hdr->total_segment_bytes < IC_COW_PAGE_SIZE || (ic_u64)hdr->total_segment_bytes > max_bytes) return 0;
     if ((hdr->total_segment_bytes & (IC_COW_PAGE_SIZE - 1u)) != 0) return 0;
-    if (IC_COW_PAGE_SIZE + hdr->payload_bytes > hdr->total_segment_bytes) return 0;
+    if (hdr->payload_bytes > hdr->total_segment_bytes - IC_COW_PAGE_SIZE) return 0;
+    if (cow_seg_header_crc32c(hdr) != hdr->header_crc32c) return 0;
 
-    ic_u8 hdr_copy[IC_COW_PAGE_SIZE];
-    memcpy(hdr_copy, hdr, IC_COW_PAGE_SIZE);
-    ((IC_COW_SEG_HEADER *)hdr_copy)->header_crc32c = 0;
-    if (ic_crc32c(hdr_copy, IC_COW_PAGE_SIZE) != hdr->header_crc32c) return 0;
-
+    ic_u64 prev_payload_end = 0;
     for (ic_u32 i = 0; i < hdr->entry_count; ++i) {
         const IC_COW_SEG_ENTRY *e = &hdr->entries[i];
         if (e->length_bytes == 0 || (e->length_bytes & (IC_SECTOR_SIZE - 1u)) != 0) return 0;
         if ((e->target_byte_offset & (IC_SECTOR_SIZE - 1u)) != 0) return 0;
-        if ((ic_u64)e->payload_offset + (ic_u64)e->length_bytes > (ic_u64)hdr->payload_bytes) return 0;
+        /* Overflow-safe volume boundary & CoW self-overwrite rejection */
+        if (e->target_byte_offset > log->volume_bytes ||
+            (ic_u64)e->length_bytes > log->volume_bytes - e->target_byte_offset) return 0;
+        if (ic_cow_overlaps_region(log, e->target_byte_offset, e->length_bytes)) return 0;
+
+        if ((e->payload_offset & IC_COW_ENTRY_FLAG_INVALIDATE) != 0u) {
+            /* 0-payload Tombstone invalidation entry */
+            if (e->payload_offset != IC_COW_ENTRY_FLAG_INVALIDATE) return 0;
+        } else {
+            /* Data entry: monotonic non-overlapping payload slices */
+            if ((ic_u64)e->payload_offset < prev_payload_end) return 0;
+            if ((ic_u64)e->payload_offset > (ic_u64)hdr->payload_bytes ||
+                (ic_u64)e->length_bytes > (ic_u64)hdr->payload_bytes - (ic_u64)e->payload_offset) return 0;
+            prev_payload_end = (ic_u64)e->payload_offset + (ic_u64)e->length_bytes;
+        }
     }
     return 1;
 }
@@ -234,23 +327,27 @@ static int cow_validate_seg_header(const IC_COW_SEG_HEADER *hdr, ic_u64 expected
 static int cow_validate_wrap_header(const IC_COW_SEG_HEADER *hdr, ic_u64 expected_gen) {
     if (memcmp(hdr->magic, IC_COW_WRAP_MAGIC, 8) != 0) return 0;
     if (hdr->generation != expected_gen) return 0;
-    ic_u8 hdr_copy[IC_COW_PAGE_SIZE];
-    memcpy(hdr_copy, hdr, IC_COW_PAGE_SIZE);
-    ((IC_COW_SEG_HEADER *)hdr_copy)->header_crc32c = 0;
-    return ic_crc32c(hdr_copy, IC_COW_PAGE_SIZE) == hdr->header_crc32c;
+    return cow_seg_header_crc32c(hdr) == hdr->header_crc32c;
 }
 
+/*
+ * Two-Pass Crash Recovery with WAW Tombstone Final-Winner Semantics:
+ *   Pass 1: Scan committed segments from tail_offset in exact sequence order, validating both
+ *           header CRC32C and payload CRC32C. Apply data writes & tombstones into RAM index.
+ *           Any later tombstone erases earlier data so superseded CoW writes NEVER time-travel!
+ *   Pass 2: Replay ONLY the surviving final-winner blocks in LBA-sorted elevator order via
+ *           ic_cow_destage(log, 1, 0), flush disk, and advance the superblock checkpoint.
+ */
 static IC_RESULT cow_recover_ring(IC_COW_LOG *log) {
     ic_u64 scan_off = log->tail_offset;
     ic_u64 expected_seq = log->checkpoint_seq + 1ULL;
     ic_u64 scanned_bytes = 0;
-    ic_u8 hdr_page[IC_COW_PAGE_SIZE];
 
     while (scanned_bytes < log->ring_size) {
-        IC_RESULT r = cow_logical_io(log, 0, log->ring_start + scan_off, hdr_page, IC_COW_PAGE_SIZE);
+        IC_RESULT r = cow_logical_io(log, 0, log->ring_start + scan_off, log->meta_page_buf, IC_COW_PAGE_SIZE);
         if (r != IC_OK) return r;
 
-        const IC_COW_SEG_HEADER *hdr = (const IC_COW_SEG_HEADER *)hdr_page;
+        const IC_COW_SEG_HEADER *hdr = (const IC_COW_SEG_HEADER *)log->meta_page_buf;
         if (cow_validate_wrap_header(hdr, log->generation)) {
             ic_u64 skip = log->ring_size - scan_off;
             scanned_bytes += skip;
@@ -259,7 +356,7 @@ static IC_RESULT cow_recover_ring(IC_COW_LOG *log) {
         }
         ic_u64 rem_to_end = log->ring_size - scan_off;
         ic_u64 max_seg = (rem_to_end < IC_COW_STAGE_BUF_MAX) ? rem_to_end : IC_COW_STAGE_BUF_MAX;
-        if (!cow_validate_seg_header(hdr, log->generation, max_seg)) {
+        if (!cow_validate_seg_header(log, hdr, log->generation, max_seg)) {
             break; /* Reached uninitialized or torn segment tail -> stop cleanly */
         }
         if (hdr->seq != expected_seq) {
@@ -279,15 +376,21 @@ static IC_RESULT cow_recover_ring(IC_COW_LOG *log) {
             if (ic_crc32c(log->seg_buf, hdr->payload_bytes) != hdr->payload_crc32c) {
                 break; /* Torn payload write -> stop before this segment */
             }
+        } else if (hdr->payload_crc32c != 0u) {
+            break; /* Corrupt metadata-only tombstone header */
         }
 
-        /* Valid committed segment! Replay every entry directly to home LBAs in exact commit order */
+        /* Valid committed segment: apply entries in commit order to build final-winner map */
+        ic_u64 payload_base_log_off = log->ring_start + scan_off + IC_COW_PAGE_SIZE;
         for (ic_u32 i = 0; i < hdr->entry_count; ++i) {
             const IC_COW_SEG_ENTRY *e = &hdr->entries[i];
-            r = log->ops.write_bytes(log->ops.ctx, e->target_byte_offset,
-                                     log->seg_buf + e->payload_offset, e->length_bytes);
-            if (r != IC_OK) return r;
-            log->stats.recovered_entries++;
+            if (e->payload_offset == IC_COW_ENTRY_FLAG_INVALIDATE) {
+                cow_clear_ram_range(log, e->target_byte_offset, e->length_bytes);
+            } else {
+                r = cow_index_entry(log, e->target_byte_offset, e->length_bytes,
+                                    payload_base_log_off + (ic_u64)e->payload_offset, hdr->seq);
+                if (r != IC_OK) return r;
+            }
         }
         log->stats.recovered_segments++;
         expected_seq++;
@@ -296,42 +399,69 @@ static IC_RESULT cow_recover_ring(IC_COW_LOG *log) {
         if (scan_off >= log->ring_size) scan_off = 0;
     }
 
-    log->checkpoint_seq = expected_seq - 1ULL;
     log->next_seq = expected_seq;
     log->head_offset = scan_off;
-    log->tail_offset = scan_off;
 
     if (log->stats.recovered_segments > 0) {
-        if (log->ops.flush_disk) {
-            IC_RESULT fr = log->ops.flush_disk(log->ops.ctx);
-            if (fr != IC_OK) return fr;
-        }
-        return cow_write_superblock(log);
+        ic_u32 surviving_blocks = log->active_blocks;
+        IC_RESULT dr = ic_cow_destage(log, 1, 0);
+        if (dr != IC_OK) return dr;
+        log->stats.recovered_entries += surviving_blocks;
+        return IC_OK;
     }
+
+    log->checkpoint_seq = expected_seq - 1ULL;
+    log->tail_offset = scan_off;
+    cow_seg_ring_reset(log);
     return IC_OK;
+}
+
+static int cow_validate_extents(ic_u64 volume_bytes, const IC_COW_EXTENT *extents, ic_u32 extent_count, ic_u64 *out_total) {
+    if (volume_bytes < IC_COW_MIN_BYTES) return 0;
+    if (!extents || extent_count == 0 || extent_count > IC_MAX_COW_EXTENTS) return 0;
+
+    ic_u64 total = 0;
+    for (ic_u32 i = 0; i < extent_count; ++i) {
+        ic_u64 s = extents[i].start_byte_offset;
+        ic_u64 l = extents[i].length_bytes;
+        if (l == 0) return 0;
+        if ((s & (IC_COW_PAGE_SIZE - 1u)) != 0 || (l & (IC_COW_PAGE_SIZE - 1u)) != 0) return 0;
+        if (s > volume_bytes || l > volume_bytes - s) return 0;
+        if (total > (~0ULL) - l) return 0;
+        total += l;
+    }
+    if (total < IC_COW_MIN_BYTES) return 0;
+
+    /* Reject overlapping extents */
+    for (ic_u32 i = 0; i < extent_count; ++i) {
+        ic_u64 s1 = extents[i].start_byte_offset;
+        ic_u64 e1 = s1 + extents[i].length_bytes;
+        for (ic_u32 j = i + 1u; j < extent_count; ++j) {
+            ic_u64 s2 = extents[j].start_byte_offset;
+            ic_u64 e2 = s2 + extents[j].length_bytes;
+            if (s1 < e2 && e1 > s2) return 0;
+        }
+    }
+
+    if (out_total) *out_total = total;
+    return 1;
 }
 
 IC_COW_LOG *ic_cow_open(
     const IC_DISK_OPS *ops,
+    ic_u64 volume_bytes,
     const IC_COW_EXTENT *extents,
     ic_u32 extent_count,
-    int format_fresh,
+    IC_COW_OPEN_MODE open_mode,
     IC_RESULT *out_err
 ) {
     if (out_err) *out_err = IC_ERR_INVALID_ARG;
-    if (!ops || !ops->read_bytes || !ops->write_bytes || !extents || extent_count == 0 || extent_count > IC_MAX_COW_EXTENTS) {
+    if (!ops || !ops->read_bytes || !ops->write_bytes) {
         return NULL;
     }
 
     ic_u64 total = 0;
-    for (ic_u32 i = 0; i < extent_count; ++i) {
-        if (extents[i].length_bytes == 0 || (extents[i].length_bytes & (IC_COW_PAGE_SIZE - 1u)) != 0 ||
-            (extents[i].start_byte_offset & (IC_SECTOR_SIZE - 1u)) != 0) {
-            return NULL;
-        }
-        total += extents[i].length_bytes;
-    }
-    if (total < IC_COW_MIN_BYTES) {
+    if (!cow_validate_extents(volume_bytes, extents, extent_count, &total)) {
         return NULL;
     }
 
@@ -341,6 +471,7 @@ IC_COW_LOG *ic_cow_open(
         return NULL;
     }
     log->ops = *ops;
+    log->volume_bytes = volume_bytes;
     log->extent_count = extent_count;
     memcpy(log->extents, extents, sizeof(IC_COW_EXTENT) * extent_count);
     log->total_bytes = total;
@@ -348,23 +479,26 @@ IC_COW_LOG *ic_cow_open(
     log->ring_size = (total - IC_COW_RING_START) & ~((ic_u64)IC_COW_PAGE_SIZE - 1u);
     log->seg_buf_cap = 512u * 1024u;
     log->seg_buf = (ic_u8 *)ic_alloc_uninit(log->seg_buf_cap, IC_POOL_TAG_COW);
-    if (!log->seg_buf) {
-        ic_free(log, IC_POOL_TAG_COW);
+    log->io_scratch_buf = (ic_u8 *)ic_alloc_uninit(IC_BLOCK_SIZE, IC_POOL_TAG_COW);
+    log->meta_page_buf = (ic_u8 *)ic_alloc_zero(IC_COW_PAGE_SIZE, IC_POOL_TAG_COW);
+    log->meta_page_buf2 = (ic_u8 *)ic_alloc_zero(IC_COW_PAGE_SIZE, IC_POOL_TAG_COW);
+    log->seg_ring_cap = IC_COW_SEG_RING_CAP;
+    log->seg_ring = (IC_COW_SEG_TRACK *)ic_alloc_zero(sizeof(IC_COW_SEG_TRACK) * log->seg_ring_cap, IC_POOL_TAG_COW);
+    if (!log->seg_buf || !log->io_scratch_buf || !log->meta_page_buf || !log->meta_page_buf2 || !log->seg_ring) {
+        ic_cow_close(log, 0);
         if (out_err) *out_err = IC_ERR_NO_MEMORY;
         return NULL;
     }
 
     int recovered = 0;
-    if (!format_fresh) {
-        ic_u8 pageA[IC_COW_PAGE_SIZE];
-        ic_u8 pageB[IC_COW_PAGE_SIZE];
-        int okA = (cow_logical_io(log, 0, 0, pageA, IC_COW_PAGE_SIZE) == IC_OK) &&
-                  cow_validate_superblock((const IC_COW_SUPERBLOCK *)pageA, total);
-        int okB = (cow_logical_io(log, 0, IC_COW_PAGE_SIZE, pageB, IC_COW_PAGE_SIZE) == IC_OK) &&
-                  cow_validate_superblock((const IC_COW_SUPERBLOCK *)pageB, total);
+    if (open_mode != IC_COW_OPEN_FORMAT_FRESH) {
+        int okA = (cow_logical_io(log, 0, 0, log->meta_page_buf, IC_COW_PAGE_SIZE) == IC_OK) &&
+                  cow_validate_superblock((const IC_COW_SUPERBLOCK *)log->meta_page_buf, total);
+        int okB = (cow_logical_io(log, 0, IC_COW_PAGE_SIZE, log->meta_page_buf2, IC_COW_PAGE_SIZE) == IC_OK) &&
+                  cow_validate_superblock((const IC_COW_SUPERBLOCK *)log->meta_page_buf2, total);
         if (okA || okB) {
-            const IC_COW_SUPERBLOCK *sbA = (const IC_COW_SUPERBLOCK *)pageA;
-            const IC_COW_SUPERBLOCK *sbB = (const IC_COW_SUPERBLOCK *)pageB;
+            const IC_COW_SUPERBLOCK *sbA = (const IC_COW_SUPERBLOCK *)log->meta_page_buf;
+            const IC_COW_SUPERBLOCK *sbB = (const IC_COW_SUPERBLOCK *)log->meta_page_buf2;
             const IC_COW_SUPERBLOCK *best = sbA;
             log->active_super_slot = 0;
             if (okB && (!okA || sbB->generation > sbA->generation ||
@@ -387,30 +521,41 @@ IC_COW_LOG *ic_cow_open(
                 return NULL;
             }
             recovered = 1;
+        } else if (open_mode == IC_COW_OPEN_RECOVER_ONLY) {
+            /* Phase-0 safety guarantee: NEVER format or write a single byte if unformatted/corrupt! */
+            ic_cow_close(log, 0);
+            if (out_err) *out_err = IC_ERR_CORRUPT;
+            return NULL;
         }
     }
 
     if (!recovered) {
-        /* Format fresh superblock with bumped generation so stale ring data is ignored */
-        ic_u8 oldA[IC_COW_PAGE_SIZE];
+        /* Format fresh superblock with strictly bumped generation across BOTH slots */
         ic_u64 next_gen = 1ULL;
-        if (cow_logical_io(log, 0, 0, oldA, IC_COW_PAGE_SIZE) == IC_OK &&
-            cow_validate_superblock((const IC_COW_SUPERBLOCK *)oldA, total)) {
-            next_gen = ((const IC_COW_SUPERBLOCK *)oldA)->generation + 1ULL;
+        if (cow_logical_io(log, 0, 0, log->meta_page_buf, IC_COW_PAGE_SIZE) == IC_OK &&
+            cow_validate_superblock((const IC_COW_SUPERBLOCK *)log->meta_page_buf, total)) {
+            ic_u64 ga = ((const IC_COW_SUPERBLOCK *)log->meta_page_buf)->generation + 1ULL;
+            if (ga > next_gen) next_gen = ga;
+        }
+        if (cow_logical_io(log, 0, IC_COW_PAGE_SIZE, log->meta_page_buf2, IC_COW_PAGE_SIZE) == IC_OK &&
+            cow_validate_superblock((const IC_COW_SUPERBLOCK *)log->meta_page_buf2, total)) {
+            ic_u64 gb = ((const IC_COW_SUPERBLOCK *)log->meta_page_buf2)->generation + 1ULL;
+            if (gb > next_gen) next_gen = gb;
         }
         log->generation = next_gen;
         log->checkpoint_seq = 0;
         log->next_seq = 1;
         log->head_offset = 0;
         log->tail_offset = 0;
-        log->active_super_slot = 1; /* So first write lands on Slot A */
+        cow_seg_ring_reset(log);
+        log->active_super_slot = 1; /* First write lands on Slot A */
         IC_RESULT wr = cow_write_superblock(log);
         if (wr != IC_OK) {
             ic_cow_close(log, 0);
             if (out_err) *out_err = wr;
             return NULL;
         }
-        /* Write both slots on format */
+        /* Write Slot B on format as well */
         wr = cow_write_superblock(log);
         if (wr != IC_OK) {
             ic_cow_close(log, 0);
@@ -430,12 +575,16 @@ void ic_cow_close(IC_COW_LOG *log, int destage_before_close) {
     }
     cow_clear_all_nodes(log);
     ic_free(log->seg_buf, IC_POOL_TAG_COW);
+    ic_free(log->io_scratch_buf, IC_POOL_TAG_COW);
+    ic_free(log->meta_page_buf, IC_POOL_TAG_COW);
+    ic_free(log->meta_page_buf2, IC_POOL_TAG_COW);
+    ic_free(log->seg_ring, IC_POOL_TAG_COW);
     ic_free(log, IC_POOL_TAG_COW);
 }
 
 int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     if (!log || len == 0) return 0;
-    ic_u64 end = byte_offset + (ic_u64)len;
+    ic_u64 end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
     for (ic_u32 i = 0; i < log->extent_count; ++i) {
         ic_u64 es = log->extents[i].start_byte_offset;
         ic_u64 ee = es + log->extents[i].length_bytes;
@@ -446,16 +595,77 @@ int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len
     return 0;
 }
 
+int ic_cow_has_active_range(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
+    if (!log || log->active_blocks == 0 || len == 0) return 0;
+
+    ic_u64 cur = byte_offset & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    ic_u64 raw_end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
+    ic_u64 end = (raw_end > (~0ULL) - (ic_u64)(IC_SECTOR_SIZE - 1u))
+                 ? (~0ULL & ~((ic_u64)IC_SECTOR_SIZE - 1u))
+                 : ((raw_end + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u));
+    if (end > log->volume_bytes) {
+        end = log->volume_bytes & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    }
+
+    while (cur < end) {
+        ic_u64 bidx = cur >> IC_BLOCK_SHIFT;
+        ic_u32 sec = (ic_u32)((cur & (IC_BLOCK_SIZE - 1u)) >> IC_SECTOR_SHIFT);
+        ic_u32 secs_left_in_blk = IC_SECTORS_PER_BLOCK - sec;
+        ic_u64 rem_secs = (end - cur) >> IC_SECTOR_SHIFT;
+        ic_u32 n = (rem_secs < secs_left_in_blk) ? (ic_u32)rem_secs : secs_left_in_blk;
+
+        const IC_COW_BLOCK_NODE *node = cow_find_node(log, bidx);
+        if (node) {
+            ic_u32 mask = (n == 32u) ? IC_FULL_BLOCK_MASK : (((1u << n) - 1u) << sec);
+            if ((node->present_mask & mask) != 0u) return 1;
+        }
+        cur += (ic_u64)n << IC_SECTOR_SHIFT;
+    }
+    return 0;
+}
+
 static IC_RESULT cow_write_wrap_marker(IC_COW_LOG *log) {
-    ic_u8 page[IC_COW_PAGE_SIZE];
-    memset(page, 0, sizeof(page));
+    ic_u8 *page = log->meta_page_buf;
+    memset(page, 0, IC_COW_PAGE_SIZE);
     IC_COW_SEG_HEADER *hdr = (IC_COW_SEG_HEADER *)page;
     memcpy(hdr->magic, IC_COW_WRAP_MAGIC, 8);
     hdr->generation = log->generation;
-    hdr->header_crc32c = ic_crc32c(page, IC_COW_PAGE_SIZE);
+    hdr->header_crc32c = cow_seg_header_crc32c(page);
     IC_RESULT r = cow_logical_io(log, 1, log->ring_start + log->head_offset, page, IC_COW_PAGE_SIZE);
     if (r != IC_OK) return r;
     log->head_offset = 0;
+    return IC_OK;
+}
+
+/* Ensure space for `total_seg_bytes` at `head_offset` (wrapping or destaging if needed).
+ * Sets `*out_checkpointed_all = 1` if an internal full destage + checkpoint cleared the entire active ring. */
+static IC_RESULT cow_ensure_ring_space(IC_COW_LOG *log, ic_u32 total_seg_bytes, int *out_checkpointed_all) {
+    if (out_checkpointed_all) *out_checkpointed_all = 0;
+    if ((ic_u64)total_seg_bytes + IC_COW_PAGE_SIZE >= log->ring_size) {
+        return IC_ERR_FULL;
+    }
+
+    if (log->head_offset + (ic_u64)total_seg_bytes > log->ring_size) {
+        ic_u64 skip_tail = log->ring_size - log->head_offset;
+        if (cow_ring_free(log) < skip_tail + (ic_u64)total_seg_bytes) {
+            IC_RESULT dr = ic_cow_destage(log, 1, 0);
+            if (dr != IC_OK) return dr;
+            if (out_checkpointed_all && log->active_blocks == 0 && log->head_offset == log->tail_offset) {
+                *out_checkpointed_all = 1;
+            }
+        }
+        if (log->head_offset != 0 && log->head_offset + (ic_u64)total_seg_bytes > log->ring_size) {
+            IC_RESULT wr = cow_write_wrap_marker(log);
+            if (wr != IC_OK) return wr;
+        }
+    }
+    if (cow_ring_free(log) < (ic_u64)total_seg_bytes) {
+        IC_RESULT dr = ic_cow_destage(log, 1, 0);
+        if (dr != IC_OK) return dr;
+        if (out_checkpointed_all && log->active_blocks == 0 && log->head_offset == log->tail_offset) {
+            *out_checkpointed_all = 1;
+        }
+    }
     return IC_OK;
 }
 
@@ -469,8 +679,11 @@ IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices,
         ic_u32 payload_bytes = 0;
         while (idx + count < slice_count && count < IC_COW_MAX_SEG_ENTRIES) {
             ic_u32 slen = slices[idx + count].length_bytes;
+            ic_u64 toff = slices[idx + count].target_byte_offset;
             if (slen == 0 || (slen & (IC_SECTOR_SIZE - 1u)) != 0 ||
-                (slices[idx + count].target_byte_offset & (IC_SECTOR_SIZE - 1u)) != 0) {
+                (toff & (IC_SECTOR_SIZE - 1u)) != 0 ||
+                toff > log->volume_bytes || (ic_u64)slen > log->volume_bytes - toff ||
+                ic_cow_overlaps_region(log, toff, slen)) {
                 return IC_ERR_INVALID_ARG;
             }
             if (count > 0 && payload_bytes + slen > (2u * 1024u * 1024u)) {
@@ -481,26 +694,8 @@ IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices,
         }
 
         ic_u32 total_seg_bytes = (ic_u32)cow_align_up_4k((ic_u64)IC_COW_PAGE_SIZE + (ic_u64)payload_bytes);
-        if (total_seg_bytes + IC_COW_PAGE_SIZE >= log->ring_size) {
-            return IC_ERR_FULL;
-        }
-
-        /* Ensure enough contiguous space before ring end; wrap or destage if needed */
-        if (log->head_offset + total_seg_bytes > log->ring_size) {
-            ic_u64 skip_tail = log->ring_size - log->head_offset;
-            if (cow_ring_free(log) < skip_tail + total_seg_bytes) {
-                IC_RESULT dr = ic_cow_destage(log, 1, 0);
-                if (dr != IC_OK) return dr;
-            }
-            if (log->head_offset != 0 && log->head_offset + total_seg_bytes > log->ring_size) {
-                IC_RESULT wr = cow_write_wrap_marker(log);
-                if (wr != IC_OK) return wr;
-            }
-        }
-        if (cow_ring_free(log) < total_seg_bytes) {
-            IC_RESULT dr = ic_cow_destage(log, 1, 0);
-            if (dr != IC_OK) return dr;
-        }
+        IC_RESULT sr = cow_ensure_ring_space(log, total_seg_bytes, NULL);
+        if (sr != IC_OK) return sr;
 
         if (total_seg_bytes > log->seg_buf_cap) {
             ic_u8 *nb = (ic_u8 *)ic_alloc_uninit(total_seg_bytes, IC_POOL_TAG_COW);
@@ -536,22 +731,28 @@ IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices,
         }
         hdr->payload_crc32c = ic_crc32c(log->seg_buf + IC_COW_PAGE_SIZE, payload_bytes);
         hdr->header_crc32c = 0;
-        hdr->header_crc32c = ic_crc32c(log->seg_buf, IC_COW_PAGE_SIZE);
+        hdr->header_crc32c = cow_seg_header_crc32c(log->seg_buf);
 
-        /* ONE single sequential write commits all scattered random slices! */
+        /* ONE single sequential write + hardware flush barrier commits all scattered random slices! */
         ic_u64 seg_log_off = log->ring_start + log->head_offset;
         IC_RESULT wr = cow_logical_io(log, 1, seg_log_off, log->seg_buf, total_seg_bytes);
         if (wr != IC_OK) return wr;
+        if (log->ops.flush_disk) {
+            IC_RESULT fr = log->ops.flush_disk(log->ops.ctx);
+            if (fr != IC_OK) return fr;
+        }
 
         /* Update in-RAM CoW redirection map */
         for (ic_u32 i = 0; i < count; ++i) {
             const IC_COW_SEG_ENTRY *e = &hdr->entries[i];
-            cow_index_entry(log, e->target_byte_offset, e->length_bytes,
-                            seg_log_off + IC_COW_PAGE_SIZE + e->payload_offset, hdr->seq);
+            IC_RESULT ir = cow_index_entry(log, e->target_byte_offset, e->length_bytes,
+                                           seg_log_off + IC_COW_PAGE_SIZE + (ic_u64)e->payload_offset, hdr->seq);
+            if (ir != IC_OK) return ir;
         }
 
         log->head_offset += total_seg_bytes;
         if (log->head_offset >= log->ring_size) log->head_offset = 0;
+        cow_seg_ring_push(log, hdr->seq, log->head_offset);
         log->next_seq++;
         log->stats.segments_written++;
         log->stats.blocks_logged += count;
@@ -572,7 +773,7 @@ IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask,
     ic_u32 hit_mask = node->present_mask & want_mask;
     if (hit_mask == 0) return IC_OK;
 
-    /* Coalesce contiguous log sectors into minimal reads */
+    /* Coalesce contiguous log sectors into minimal reads (64-bit LBA safe > 2 TiB!) */
     ic_u32 s = 0;
     while (s < IC_SECTORS_PER_BLOCK) {
         if ((hit_mask & (1u << s)) == 0) {
@@ -580,14 +781,14 @@ IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask,
             continue;
         }
         ic_u32 run_start = s;
-        ic_u32 base_lba = node->sector_log_lba[s];
+        ic_u64 base_lba = node->sector_log_lba[s];
         ic_u32 run_len = 1;
         while (s + run_len < IC_SECTORS_PER_BLOCK &&
                (hit_mask & (1u << (s + run_len))) != 0 &&
-               node->sector_log_lba[s + run_len] == base_lba + run_len) {
+               node->sector_log_lba[s + run_len] == base_lba + (ic_u64)run_len) {
             run_len++;
         }
-        IC_RESULT r = cow_logical_io(log, 0, (ic_u64)base_lba << IC_SECTOR_SHIFT,
+        IC_RESULT r = cow_logical_io(log, 0, base_lba << IC_SECTOR_SHIFT,
                                      block_buf + ((ic_u64)run_start << IC_SECTOR_SHIFT),
                                      run_len << IC_SECTOR_SHIFT);
         if (r != IC_OK) return r;
@@ -599,11 +800,70 @@ IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask,
     return IC_OK;
 }
 
+/* Flush staged 4 KiB tombstone header (stored in log->meta_page_buf2) sequentially to the CoW ring */
+static IC_RESULT cow_commit_staged_tombstone(IC_COW_LOG *log, ic_u32 entry_count) {
+    if (entry_count == 0) return IC_OK;
+
+    int checkpointed_all = 0;
+    IC_RESULT sr = cow_ensure_ring_space(log, IC_COW_PAGE_SIZE, &checkpointed_all);
+    if (sr != IC_OK) return sr;
+    if (checkpointed_all) {
+        /* Full destage + superblock checkpoint already retired all older segments from the ring! */
+        return IC_OK;
+    }
+
+    IC_COW_SEG_HEADER *hdr = (IC_COW_SEG_HEADER *)log->meta_page_buf2;
+    memcpy(hdr->magic, IC_COW_SEG_MAGIC, 8);
+    hdr->entry_count = entry_count;
+    hdr->total_segment_bytes = IC_COW_PAGE_SIZE;
+    hdr->generation = log->generation;
+    hdr->seq = log->next_seq;
+    hdr->payload_bytes = 0u;
+    hdr->payload_crc32c = 0u;
+    hdr->reserved = 0u;
+    hdr->header_crc32c = 0u;
+    hdr->header_crc32c = cow_seg_header_crc32c(log->meta_page_buf2);
+
+    ic_u64 seg_log_off = log->ring_start + log->head_offset;
+    IC_RESULT wr = cow_logical_io(log, 1, seg_log_off, log->meta_page_buf2, IC_COW_PAGE_SIZE);
+    if (wr != IC_OK) return wr;
+    if (log->ops.flush_disk) {
+        IC_RESULT fr = log->ops.flush_disk(log->ops.ctx);
+        if (fr != IC_OK) return fr;
+    }
+
+    log->head_offset += IC_COW_PAGE_SIZE;
+    if (log->head_offset >= log->ring_size) log->head_offset = 0;
+    cow_seg_ring_push(log, hdr->seq, log->head_offset);
+    log->next_seq++;
+    log->stats.segments_written++;
+    return IC_OK;
+}
+
+/*
+ * P0-B.1 WAW Tombstone Invalidation:
+ *   1. Clears intersecting CoW sectors from RAM FIRST so any fallback destage never resurrects old data.
+ *   2. Collects coalesced byte ranges of actually-invalidated sectors into log->meta_page_buf2 and
+ *      commits 4 KiB 0-payload Tombstone segment(s) + flush_disk() so crash recovery NEVER overwrites
+ *      a newer direct home-LBA write with a stale CoW segment!
+ */
 void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     if (!log || log->active_blocks == 0 || len == 0) return;
 
     ic_u64 cur = byte_offset & ~((ic_u64)IC_SECTOR_SIZE - 1u);
-    ic_u64 end = (byte_offset + (ic_u64)len + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    ic_u64 raw_end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
+    ic_u64 end = (raw_end > (~0ULL) - (ic_u64)(IC_SECTOR_SIZE - 1u))
+                 ? (~0ULL & ~((ic_u64)IC_SECTOR_SIZE - 1u))
+                 : ((raw_end + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u));
+    if (end > log->volume_bytes) {
+        end = log->volume_bytes & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    }
+    if (cur >= end) return;
+
+    IC_COW_SEG_HEADER *tomb = (IC_COW_SEG_HEADER *)log->meta_page_buf2;
+    ic_u32 tomb_count = 0;
+    ic_u64 run_start = 0;
+    ic_u32 run_len = 0;
 
     while (cur < end) {
         ic_u64 bidx = cur >> IC_BLOCK_SHIFT;
@@ -615,12 +875,97 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
         IC_COW_BLOCK_NODE *node = cow_find_node(log, bidx);
         if (node) {
             ic_u32 clear_mask = (n == 32u) ? IC_FULL_BLOCK_MASK : (((1u << n) - 1u) << sec);
-            node->present_mask &= ~clear_mask;
-            if (node->present_mask == 0) {
-                cow_remove_node(log, bidx);
+            ic_u32 hit = node->present_mask & clear_mask;
+            if (hit != 0u) {
+                /* Clear RAM index FIRST before any possible ring flush/destage! */
+                node->present_mask &= ~clear_mask;
+                if (node->present_mask == 0u) {
+                    cow_remove_node(log, bidx);
+                }
+
+                /* Emit coalesced tombstone sub-runs for the actually-cleared CoW sectors */
+                ic_u32 s = sec;
+                ic_u32 s_end = sec + n;
+                while (s < s_end) {
+                    if ((hit & (1u << s)) == 0u) { s++; continue; }
+                    ic_u32 rs = s;
+                    ic_u32 rn = 1u;
+                    while (s + rn < s_end && (hit & (1u << (s + rn))) != 0u) rn++;
+                    ic_u64 off = (bidx << IC_BLOCK_SHIFT) + ((ic_u64)rs << IC_SECTOR_SHIFT);
+                    ic_u32 bytes = rn << IC_SECTOR_SHIFT;
+
+                    if (run_len > 0 && run_start + (ic_u64)run_len == off &&
+                        run_len <= (0x40000000u - bytes)) {
+                        run_len += bytes;
+                    } else {
+                        if (run_len > 0) {
+                            if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
+                            tomb->entries[tomb_count].target_byte_offset = run_start;
+                            tomb->entries[tomb_count].length_bytes = run_len;
+                            tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
+                            tomb_count++;
+                            if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
+                                (void)cow_commit_staged_tombstone(log, tomb_count);
+                                tomb_count = 0;
+                            }
+                        }
+                        run_start = off;
+                        run_len = bytes;
+                    }
+                    s += rn;
+                }
             }
         }
         cur += (ic_u64)n << IC_SECTOR_SHIFT;
+    }
+
+    if (run_len > 0) {
+        if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
+        tomb->entries[tomb_count].target_byte_offset = run_start;
+        tomb->entries[tomb_count].length_bytes = run_len;
+        tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
+        tomb_count++;
+    }
+    if (tomb_count > 0) {
+        (void)cow_commit_staged_tombstone(log, tomb_count);
+    }
+}
+
+void ic_cow_set_volume_bytes(IC_COW_LOG *log, ic_u64 new_volume_bytes) {
+    if (!log || new_volume_bytes < IC_COW_MIN_BYTES) return;
+    log->volume_bytes = new_volume_bytes;
+}
+
+void ic_cow_discard_above(IC_COW_LOG *log, ic_u64 new_volume_bytes) {
+    if (!log) return;
+    for (ic_u32 b = 0; b < IC_COW_HASH_BUCKETS; ++b) {
+        IC_COW_BLOCK_NODE **pp = &log->buckets[b];
+        while (*pp != NULL) {
+            IC_COW_BLOCK_NODE *node = *pp;
+            ic_u64 blk_start = node->block_idx << IC_BLOCK_SHIFT;
+            if (blk_start >= new_volume_bytes) {
+                *pp = node->hash_next;
+                ic_free(node, IC_POOL_TAG_COW);
+                log->active_blocks--;
+                continue;
+            }
+            if (blk_start + IC_BLOCK_SIZE > new_volume_bytes) {
+                ic_u32 keep_secs = (ic_u32)((new_volume_bytes - blk_start) >> IC_SECTOR_SHIFT);
+                ic_u32 keep_mask = (keep_secs >= 32u) ? IC_FULL_BLOCK_MASK
+                                 : ((keep_secs == 0u) ? 0u : ((1u << keep_secs) - 1u));
+                node->present_mask &= keep_mask;
+                if (node->present_mask == 0u) {
+                    *pp = node->hash_next;
+                    ic_free(node, IC_POOL_TAG_COW);
+                    log->active_blocks--;
+                    continue;
+                }
+            }
+            pp = &(*pp)->hash_next;
+        }
+    }
+    if (new_volume_bytes >= IC_COW_MIN_BYTES) {
+        log->volume_bytes = new_volume_bytes;
     }
 }
 
@@ -658,12 +1003,31 @@ static void cow_sort_nodes(IC_COW_BLOCK_NODE **arr, ic_u32 n) {
     }
 }
 
+/* Compute minimum live sector sequence number across remaining redirected blocks */
+static ic_u64 cow_find_min_live_seq(const IC_COW_LOG *log) {
+    ic_u64 min_seq = ~0ULL;
+    for (ic_u32 b = 0; b < IC_COW_HASH_BUCKETS; ++b) {
+        const IC_COW_BLOCK_NODE *n = log->buckets[b];
+        while (n != NULL) {
+            ic_u32 pm = n->present_mask;
+            for (ic_u32 s = 0; s < IC_SECTORS_PER_BLOCK; ++s) {
+                if ((pm & (1u << s)) != 0u && n->sector_seq[s] < min_seq) {
+                    min_seq = n->sector_seq[s];
+                }
+            }
+            n = n->hash_next;
+        }
+    }
+    return min_seq;
+}
+
 IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
     if (!log) return IC_OK;
     if (log->active_blocks == 0 && log->head_offset == log->tail_offset) {
         return IC_OK;
     }
 
+    ic_u32 done = 0;
     ic_u32 total = log->active_blocks;
     if (total > 0) {
         IC_COW_BLOCK_NODE **list = (IC_COW_BLOCK_NODE **)ic_alloc_uninit(sizeof(IC_COW_BLOCK_NODE *) * total, IC_POOL_TAG_COW);
@@ -680,9 +1044,8 @@ IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
         /* Sort ascending by home LBA for true HDD elevator sweep! */
         cow_sort_nodes(list, k);
 
-        ic_u8 blk_buf[IC_BLOCK_SIZE];
+        ic_u8 *blk_buf = log->io_scratch_buf;
         ic_u32 limit = (destage_all || max_blocks == 0 || max_blocks > k) ? k : max_blocks;
-        ic_u32 done = 0;
 
         for (ic_u32 i = 0; i < limit; ++i) {
             if (!destage_all && log->ops.has_foreground_waiters &&
@@ -696,7 +1059,7 @@ IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
                 ic_free(list, IC_POOL_TAG_COW);
                 return rr;
             }
-            /* Note: read_block incremented read_hits; revert that internal destage count */
+            /* Revert internal destage read_hits increment */
             if (log->stats.read_hits > 0) log->stats.read_hits--;
 
             /* Write contiguous valid sub-runs to home LBAs */
@@ -712,32 +1075,67 @@ IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
                     run_n++;
                 }
                 ic_u64 home_off = (node->block_idx << IC_BLOCK_SHIFT) + ((ic_u64)run_s << IC_SECTOR_SHIFT);
-                IC_RESULT wr = log->ops.write_bytes(log->ops.ctx, home_off,
-                                                    blk_buf + ((ic_u64)run_s << IC_SECTOR_SHIFT),
-                                                    run_n << IC_SECTOR_SHIFT);
-                if (wr != IC_OK) {
-                    ic_free(list, IC_POOL_TAG_COW);
-                    return wr;
+                ic_u32 run_bytes = run_n << IC_SECTOR_SHIFT;
+                if (home_off < log->volume_bytes) {
+                    if ((ic_u64)run_bytes > log->volume_bytes - home_off) {
+                        run_bytes = (ic_u32)(log->volume_bytes - home_off);
+                    }
+                    IC_RESULT wr = log->ops.write_bytes(log->ops.ctx, home_off,
+                                                        blk_buf + ((ic_u64)run_s << IC_SECTOR_SHIFT),
+                                                        run_bytes);
+                    if (wr != IC_OK) {
+                        ic_free(list, IC_POOL_TAG_COW);
+                        return wr;
+                    }
                 }
                 s += run_n;
             }
-            log->stats.blocks_destaged++;
-            cow_remove_node(log, node->block_idx);
             done++;
         }
-        ic_free(list, IC_POOL_TAG_COW);
 
         if (done > 0 && log->ops.flush_disk) {
             IC_RESULT fr = log->ops.flush_disk(log->ops.ctx);
-            if (fr != IC_OK) return fr;
+            if (fr != IC_OK) {
+                /* Preserve all CoW redirect nodes when disk flush barrier fails! */
+                ic_free(list, IC_POOL_TAG_COW);
+                return fr;
+            }
         }
+
+        /* ONLY remove destaged nodes from CoW index AFTER home writes AND flush_disk() succeeded! */
+        for (ic_u32 i = 0; i < done; ++i) {
+            log->stats.blocks_destaged++;
+            cow_remove_node(log, list[i]->block_idx);
+        }
+        ic_free(list, IC_POOL_TAG_COW);
     }
 
-    /* Once every redirected block has been safely flushed to home LBAs, advance checkpoint & free ring! */
+    /* Once every redirected block has been safely flushed to home LBAs, advance full checkpoint! */
     if (log->active_blocks == 0) {
         log->checkpoint_seq = log->next_seq - 1ULL;
         log->tail_offset = log->head_offset;
+        cow_seg_ring_reset(log);
         return cow_write_superblock(log);
+    }
+
+    /* P1-3 Sliding tail_offset: reclaim oldest committed segments whose sectors are all destaged/superseded! */
+    if (done > 0 && log->seg_ring_count > 0) {
+        ic_u64 min_live_seq = cow_find_min_live_seq(log);
+        int advanced = 0;
+        ic_u64 new_ckpt = log->checkpoint_seq;
+        ic_u64 new_tail = log->tail_offset;
+        while (log->seg_ring_count > 0 && log->seg_ring[log->seg_ring_head].seq < min_live_seq) {
+            new_ckpt = log->seg_ring[log->seg_ring_head].seq;
+            new_tail = log->seg_ring[log->seg_ring_head].end_offset;
+            log->seg_ring_head = (log->seg_ring_head + 1u) % log->seg_ring_cap;
+            log->seg_ring_count--;
+            advanced = 1;
+        }
+        if (advanced) {
+            log->checkpoint_seq = new_ckpt;
+            log->tail_offset = new_tail;
+            return cow_write_superblock(log);
+        }
     }
 
     return IC_OK;

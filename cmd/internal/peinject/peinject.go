@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -247,4 +248,124 @@ func FormatSimulatePowerTier(tier uint32) string {
 	default:
 		return fmt.Sprintf("tier(%d)", tier)
 	}
+}
+
+// FilesNotToSnapshotEntries returns the REG_MULTI_SZ exclusion rules registered under
+// HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot to prevent volsnap.sys
+// shadow-copy double write amplification on Anertia backing containers.
+func FilesNotToSnapshotEntries() []string {
+	return []string{
+		`C:\ProgramData\Anertia\anertia_cow.bin`,
+		`C:\ProgramData\Anertia\anertia_hotpack.bin`,
+		`$AllVolumes$\.Anertia\*.bin`,
+	}
+}
+
+// PlanDeviceUpperFiltersScrub computes the post-uninstall UpperFilters list for a single
+// Enum\STORAGE\Volume\<instance> subkey while preserving all unrelated storage filters.
+// If removing filterName empties the list, deleteVal=true signals deleting the UpperFilters value.
+func PlanDeviceUpperFiltersScrub(existing []string, filterName string) (updated []string, changed bool, deleteVal bool) {
+	hasTarget := false
+	for _, item := range existing {
+		if strings.EqualFold(strings.TrimSpace(item), filterName) {
+			hasTarget = true
+			break
+		}
+	}
+	if !hasTarget {
+		return existing, false, false
+	}
+	updated = MergeUpperFilters(existing, filterName, false)
+	return updated, true, len(updated) == 0
+}
+
+// ShouldDisableTestSigningOnUninstall decides whether uninstall should turn testsigning off,
+// strictly honoring saved PriorTestSigning so pre-existing developer/VM testsigning=on is never broken.
+func ShouldDisableTestSigningOnUninstall(priorTS uint32, priorKnown bool, disableTestSignFlag bool) (disable bool, preserveNote string) {
+	if priorKnown && priorTS != 0 {
+		return false, "Preserved pre-existing testsigning=on (PriorTestSigning=1)"
+	}
+	if (priorKnown && priorTS == 0) || (!priorKnown && disableTestSignFlag) {
+		return true, ""
+	}
+	return false, ""
+}
+
+// IsValidSHA1Thumbprint validates a 40-character hexadecimal SHA-1 certificate thumbprint
+// so uninstall can NEVER construct a malformed or parent-deleting registry path.
+func IsValidSHA1Thumbprint(thumb string) bool {
+	if len(thumb) != 40 {
+		return false
+	}
+	for i := 0; i < len(thumb); i++ {
+		c := thumb[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// CertStoreSubkeysForThumbprint returns ONLY the exact ROOT and TrustedPublisher registry subkeys
+// for our validated 40-hex-char AnertiaTest SHA-1 thumbprint (returns nil for any invalid input).
+func CertStoreSubkeysForThumbprint(hivePrefix string, thumb string) []string {
+	t := strings.ToUpper(strings.TrimSpace(thumb))
+	if !IsValidSHA1Thumbprint(t) {
+		return nil
+	}
+	return []string{
+		hivePrefix + `\Microsoft\SystemCertificates\ROOT\Certificates\` + t,
+		hivePrefix + `\Microsoft\SystemCertificates\TrustedPublisher\Certificates\` + t,
+	}
+}
+
+// ParseBcdTestSigningEnabled inspects `bcdedit /enum` output (English or localized Windows)
+// and reports whether `testsigning` is currently enabled.
+func ParseBcdTestSigningEnabled(bcdOutput string) (enabled bool, found bool) {
+	for _, line := range strings.Split(bcdOutput, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		if !strings.EqualFold(fields[0], "testsigning") {
+			continue
+		}
+		val := strings.ToLower(fields[1])
+		switch val {
+		case "yes", "on", "true", "1", "是":
+			return true, true
+		case "no", "off", "false", "0", "否":
+			return false, true
+		default:
+			return false, true
+		}
+	}
+	return false, false
+}
+
+var oemInfPattern = regexp.MustCompile(`(?i)\boem[0-9]+\.inf\b`)
+
+// FindAnertiaOemInfs extracts all published `oemN.inf` names associated with `anertia.inf`
+// from `pnputil /enum-drivers` output (locale-independent across all Windows display languages).
+func FindAnertiaOemInfs(pnputilOutput string) []string {
+	var found []string
+	seen := make(map[string]bool)
+
+	normalized := strings.ReplaceAll(pnputilOutput, "\r\n", "\n")
+	blocks := strings.Split(normalized, "\n\n")
+	for _, blk := range blocks {
+		lower := strings.ToLower(blk)
+		if !strings.Contains(lower, "anertia.inf") {
+			continue
+		}
+		for _, m := range oemInfPattern.FindAllString(blk, -1) {
+			oem := strings.ToLower(m)
+			if !seen[oem] {
+				seen[oem] = true
+				found = append(found, oem)
+			}
+		}
+	}
+	return found
 }
