@@ -25,17 +25,18 @@ const appVersion = "1.1.0"
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
 	moduser32   = syscall.NewLazyDLL("user32.dll")
-	modgdi32    = syscall.NewLazyDLL("gdi32.dll")
 	modadvapi32 = syscall.NewLazyDLL("advapi32.dll")
 	modcomctl32 = syscall.NewLazyDLL("comctl32.dll")
 	moddwmapi   = syscall.NewLazyDLL("dwmapi.dll")
-	moduxtheme  = syscall.NewLazyDLL("uxtheme.dll")
 	modshell32  = syscall.NewLazyDLL("shell32.dll")
 	modole32    = syscall.NewLazyDLL("ole32.dll")
 
 	procGetModuleHandleW         = modkernel32.NewProc("GetModuleHandleW")
 	procGetCurrentProcess        = modkernel32.NewProc("GetCurrentProcess")
 	procGetUserDefaultUILanguage = modkernel32.NewProc("GetUserDefaultUILanguage")
+	procGlobalAlloc              = modkernel32.NewProc("GlobalAlloc")
+	procGlobalLock               = modkernel32.NewProc("GlobalLock")
+	procGlobalUnlock             = modkernel32.NewProc("GlobalUnlock")
 
 	procRegisterClassExW          = moduser32.NewProc("RegisterClassExW")
 	procCreateWindowExW           = moduser32.NewProc("CreateWindowExW")
@@ -62,9 +63,6 @@ var (
 	procSystemParametersInfoW     = moduser32.NewProc("SystemParametersInfoW")
 	procLoadCursorW               = moduser32.NewProc("LoadCursorW")
 	procLoadImageW                = moduser32.NewProc("LoadImageW")
-	procDrawIconEx                = moduser32.NewProc("DrawIconEx")
-	procFillRect                  = moduser32.NewProc("FillRect")
-	procDrawTextW                 = moduser32.NewProc("DrawTextW")
 	procGetDpiForWindow           = moduser32.NewProc("GetDpiForWindow")
 	procGetDpiForSystem           = moduser32.NewProc("GetDpiForSystem")
 	procSetProcessDpiAwarenessCtx = moduser32.NewProc("SetProcessDpiAwarenessContext")
@@ -77,25 +75,11 @@ var (
 	procAppendMenuW               = moduser32.NewProc("AppendMenuW")
 	procTrackPopupMenuEx          = moduser32.NewProc("TrackPopupMenuEx")
 	procDestroyMenu               = moduser32.NewProc("DestroyMenu")
-
-	procCreateFontIndirectW    = modgdi32.NewProc("CreateFontIndirectW")
-	procCreateSolidBrush       = modgdi32.NewProc("CreateSolidBrush")
-	procCreatePen              = modgdi32.NewProc("CreatePen")
-	procSelectObject           = modgdi32.NewProc("SelectObject")
-	procDeleteObject           = modgdi32.NewProc("DeleteObject")
-	procSetBkMode              = modgdi32.NewProc("SetBkMode")
-	procSetBkColor             = modgdi32.NewProc("SetBkColor")
-	procSetTextColor           = modgdi32.NewProc("SetTextColor")
-	procRoundRect              = modgdi32.NewProc("RoundRect")
-	procEllipse                = modgdi32.NewProc("Ellipse")
-	procMoveToEx               = modgdi32.NewProc("MoveToEx")
-	procLineTo                 = modgdi32.NewProc("LineTo")
-	procPolygon                = modgdi32.NewProc("Polygon")
-	procCreateCompatibleDC     = modgdi32.NewProc("CreateCompatibleDC")
-	procCreateCompatibleBitmap = modgdi32.NewProc("CreateCompatibleBitmap")
-	procBitBlt                 = modgdi32.NewProc("BitBlt")
-	procDeleteDC               = modgdi32.NewProc("DeleteDC")
-	procGetStockObject         = modgdi32.NewProc("GetStockObject")
+	procGetKeyState               = moduser32.NewProc("GetKeyState")
+	procOpenClipboard             = moduser32.NewProc("OpenClipboard")
+	procEmptyClipboard            = moduser32.NewProc("EmptyClipboard")
+	procSetClipboardData          = moduser32.NewProc("SetClipboardData")
+	procCloseClipboard            = moduser32.NewProc("CloseClipboard")
 
 	procOpenProcessToken    = modadvapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation = modadvapi32.NewProc("GetTokenInformation")
@@ -108,7 +92,6 @@ var (
 	procInitCommonControlsEx = modcomctl32.NewProc("InitCommonControlsEx")
 
 	procDwmSetWindowAttribute = moddwmapi.NewProc("DwmSetWindowAttribute")
-	procSetWindowTheme        = moduxtheme.NewProc("SetWindowTheme")
 
 	procShellExecuteW        = modshell32.NewProc("ShellExecuteW")
 	procSHBrowseForFolderW   = modshell32.NewProc("SHBrowseForFolderW")
@@ -118,22 +101,21 @@ var (
 )
 
 const (
-	wmCreate         = 0x0001
-	wmDestroy        = 0x0002
-	wmPaint          = 0x000F
-	wmClose          = 0x0010
-	wmEraseBkgnd     = 0x0014
-	wmDrawItem       = 0x002B
-	wmSetFont        = 0x0030
-	wmSetIcon        = 0x0080
-	wmCommand        = 0x0111
-	wmTimer          = 0x0113
-	wmCtlColorEdit   = 0x0133
-	wmCtlColorStatic = 0x0138
-	wmMouseMove      = 0x0200
-	wmMouseLeave     = 0x02A3
-	wmAppLog         = 0x8001
-	wmAppOpDone      = 0x8002
+	wmCreate     = 0x0001
+	wmDestroy    = 0x0002
+	wmPaint      = 0x000F
+	wmClose      = 0x0010
+	wmEraseBkgnd = 0x0014
+	wmDrawItem   = 0x002B
+	wmSetIcon    = 0x0080
+	wmKeyDown    = 0x0100
+	wmCommand    = 0x0111
+	wmTimer      = 0x0113
+	wmMouseMove  = 0x0200
+	wmMouseWheel = 0x020A
+	wmMouseLeave = 0x02A3
+	wmAppLog     = 0x8001
+	wmAppOpDone  = 0x8002
 
 	wsOverlapped   = 0x00000000
 	wsCaption      = 0x00C00000
@@ -142,32 +124,14 @@ const (
 	wsVisible      = 0x10000000
 	wsChild        = 0x40000000
 	wsTabStop      = 0x00010000
-	wsVScroll      = 0x00200000
 	wsClipChildren = 0x02000000
 
-	bsOwnerDraw   = 0x0000000B
-	esMultiline   = 0x0004
-	esAutoVScroll = 0x0040
-	esReadOnly    = 0x0800
-	emSetSel      = 0x00B1
-	emScrollCaret = 0x00B7
-
-	dtLeft        = 0x00000000
-	dtCenter      = 0x00000001
-	dtRight       = 0x00000002
-	dtVCenter     = 0x00000004
-	dtSingleLine  = 0x00000020
-	dtNoPrefix    = 0x00000800
-	dtEndEllipsis = 0x00008000
+	bsOwnerDraw = 0x0000000B
 
 	odsSelected = 0x0001
 	odsDisabled = 0x0004
 
-	tmeLeave    = 0x00000002
-	psSolid     = 0
-	nullPen     = 8
-	transparent = 1
-	srcCopy     = 0x00CC0020
+	tmeLeave = 0x00000002
 
 	swHide       = 0
 	swShowNormal = 1
@@ -176,7 +140,6 @@ const (
 	idcArrow       = 32512
 	imageIcon      = 1
 	lrDefaultColor = 0x0000
-	diNormal       = 0x0003
 
 	spiGetWorkArea = 0x0030
 
@@ -210,10 +173,26 @@ const (
 	bifReturnOnlyFSDirs = 0x00000001
 	bifNewDialogStyle   = 0x00000040
 
+	vkControl     = 0x11
+	cfUnicodeText = 13
+	gmemMoveable  = 0x0002
+
 	timerIDAutoTrigger = 1
 	timerIDAutoClose   = 2
 
-	// Control IDs
+	// DirectWrite font weights
+	fwNormal   = 400
+	fwSemiBold = 600
+	fwBold     = 700
+
+	// Alignment aliases matching d2d_bridge_windows.h
+	hAlignLeft   = 0
+	hAlignCenter = 1
+	hAlignRight  = 2
+	vAlignTop    = 0
+	vAlignCenter = 1
+
+	// Owner-drawn control IDs
 	idBtnLang      = 1001
 	idBtnRefresh   = 1002
 	idSegLive      = 1010
@@ -231,7 +210,6 @@ const (
 	idBtnUninstall = 1041
 	idBtnDiagnose  = 1042
 	idBtnClose     = 1043
-	idEditLog      = 1050
 	idBtnGitHub    = 1060
 )
 
@@ -296,23 +274,6 @@ type trackMouseEventStruct struct {
 	DwFlags     uint32
 	HwndTrack   uintptr
 	DwHoverTime uint32
-}
-
-type logFontW struct {
-	LfHeight         int32
-	LfWidth          int32
-	LfEscapement     int32
-	LfOrientation    int32
-	LfWeight         int32
-	LfItalic         byte
-	LfUnderline      byte
-	LfStrikeOut      byte
-	LfCharSet        byte
-	LfOutPrecision   byte
-	LfClipPrecision  byte
-	LfQuality        byte
-	LfPitchAndFamily byte
-	LfFaceName       [32]uint16
 }
 
 type browseInfoW struct {
@@ -380,6 +341,8 @@ type uiPalette struct {
 	grayDot       uint32
 	logBg         uint32
 	logText       uint32
+	scrollTrack   uint32
+	scrollThumb   uint32
 	chkBorder     uint32
 	chkHoverBg    uint32
 }
@@ -425,6 +388,8 @@ func getPalette(dark bool) uiPalette {
 			grayDot:       rgb(100, 116, 139),
 			logBg:         rgb(13, 17, 24),
 			logText:       rgb(212, 228, 246),
+			scrollTrack:   rgb(22, 28, 40),
+			scrollThumb:   rgb(71, 85, 105),
 			chkBorder:     rgb(96, 114, 144),
 			chkHoverBg:    rgb(38, 48, 66),
 		}
@@ -468,6 +433,8 @@ func getPalette(dark bool) uiPalette {
 		grayDot:       rgb(148, 163, 184),
 		logBg:         rgb(248, 250, 252),
 		logText:       rgb(30, 41, 59),
+		scrollTrack:   rgb(236, 241, 247),
+		scrollThumb:   rgb(186, 198, 214),
 		chkBorder:     rgb(148, 163, 184),
 		chkHoverBg:    rgb(241, 245, 249),
 	}
@@ -494,6 +461,7 @@ type guiApp struct {
 	lang             string
 	pal              uiPalette
 	str              uiStrings
+	d2d              *d2dRenderer
 	inWinPE          bool
 	isAdmin          bool
 	osDisplayName    string
@@ -508,7 +476,7 @@ type guiApp struct {
 	// Live & Offline state
 	liveStat        liveTelemetry
 	isOfflineMode   bool
-	powerMode       uint32 // 0=Auto, 1=Performance(15s), 2=SafeDesktop(3s)
+	powerMode       uint32
 	optSecondaryHDD bool
 	optTestSigning  bool
 	optForceAll     bool
@@ -520,7 +488,7 @@ type guiApp struct {
 	// Hover tracking map[ctlID]bool
 	hovered map[int32]bool
 
-	// Child handles (100% owner-drawn except multiline EDIT log)
+	// 100% owner-drawn child buttons (zero GDI controls, zero EDIT control)
 	hBtnLang      uintptr
 	hBtnRefresh   uintptr
 	hSegLive      uintptr
@@ -538,34 +506,45 @@ type guiApp struct {
 	hBtnUninstall uintptr
 	hBtnDiagnose  uintptr
 	hBtnClose     uintptr
-	hEditLog      uintptr
 	hBtnGitHub    uintptr
 
-	// GDI resources
-	fontHeroTitle uintptr
-	fontHeroSub   uintptr
-	fontSection   uintptr
-	fontBody      uintptr
-	fontBodyBold  uintptr
-	fontSmall     uintptr
-	fontSmallBold uintptr
-	fontMono      uintptr
-	brushBg       uintptr
-	brushLogBg    uintptr
-	hIconBig      uintptr
-	hIconSmall    uintptr
-	hIconHero     uintptr
+	hIconBig   uintptr
+	hIconSmall uintptr
 
-	logMu    sync.Mutex
-	logQueue []string
-	logText  strings.Builder
-	logFile  *os.File
+	// DirectWrite-rendered scrollable console log
+	logMu       sync.Mutex
+	logQueue    []string
+	logLines    []string
+	logScrollY  float32
+	logMaxScrY  float32
+	logAutoTail bool
+	logFile     *os.File
 }
 
 var activeGUI *guiApp
 
 func (a *guiApp) s(px int32) int32 {
 	return int32(math.Round(float64(px) * float64(a.dpi) / 96.0))
+}
+
+func (a *guiApp) sf(px float32) float32 {
+	return px * float32(a.dpi) / 96.0
+}
+
+func (a *guiApp) ptPx(pt float32) float32 {
+	return pt * float32(a.dpi) / 72.0
+}
+
+func (a *guiApp) hairline() float32 {
+	v := float32(a.dpi) / 96.0
+	if v < 1.0 {
+		return 1.0
+	}
+	return v
+}
+
+func (a *guiApp) uiFont() string {
+	return UIFontForLang(a.lang)
 }
 
 func regReadString(root syscall.Handle, subkey, name string) (string, bool) {
@@ -721,6 +700,31 @@ func openURL(u string) {
 	}
 }
 
+func copyTextToClipboard(hwnd uintptr, text string) {
+	if text == "" {
+		return
+	}
+	u16 := syscall.StringToUTF16(text)
+	nbytes := uintptr(len(u16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, nbytes)
+	if hMem == 0 {
+		return
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return
+	}
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
+	copy(dst, u16)
+	procGlobalUnlock.Call(hMem)
+
+	if ok, _, _ := procOpenClipboard.Call(hwnd); ok != 0 {
+		procEmptyClipboard.Call()
+		procSetClipboardData.Call(cfUnicodeText, hMem)
+		procCloseClipboard.Call()
+	}
+}
+
 func runQuietCmd(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -729,18 +733,6 @@ func runQuietCmd(name string, args ...string) (string, error) {
 	}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
-}
-
-func createFont(face string, ptHeight int32, weight int32, dpi int32) uintptr {
-	var lf logFontW
-	lf.LfHeight = -int32(math.Round(float64(ptHeight) * float64(dpi) / 72.0))
-	lf.LfWeight = weight
-	lf.LfCharSet = 1 // DEFAULT_CHARSET
-	lf.LfQuality = 5 // CLEARTYPE_QUALITY
-	u := syscall.StringToUTF16(face)
-	copy(lf.LfFaceName[:], u)
-	h, _, _ := procCreateFontIndirectW.Call(uintptr(unsafe.Pointer(&lf)))
-	return h
 }
 
 func (a *guiApp) queryLiveTelemetry() liveTelemetry {
@@ -801,50 +793,13 @@ func (a *guiApp) rescanOfflineDrives(preserve string) {
 	a.targetInfo = InspectOfflineTarget(a.offlineTarget, a.installerMachine)
 }
 
-func (a *guiApp) initResources(hwnd uintptr) {
+func (a *guiApp) createControls(hwnd uintptr) {
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
 			a.dpi = int32(d)
 		}
 	}
-	a.rebuildFonts()
-	a.brushBg, _, _ = procCreateSolidBrush.Call(uintptr(a.pal.bg))
-	a.brushLogBg, _, _ = procCreateSolidBrush.Call(uintptr(a.pal.logBg))
-}
 
-func (a *guiApp) rebuildFonts() {
-	for _, h := range []uintptr{
-		a.fontHeroTitle, a.fontHeroSub, a.fontSection, a.fontBody,
-		a.fontBodyBold, a.fontSmall, a.fontSmallBold, a.fontMono,
-	} {
-		if h != 0 {
-			procDeleteObject.Call(h)
-		}
-	}
-	uiFont := UIFontForLang(a.lang)
-	a.fontHeroTitle = createFont("Segoe UI", 16, 700, a.dpi)
-	a.fontHeroSub = createFont(uiFont, 9, 400, a.dpi)
-	a.fontSection = createFont(uiFont, 10, 600, a.dpi)
-	a.fontBody = createFont(uiFont, 9, 400, a.dpi)
-	a.fontBodyBold = createFont(uiFont, 9, 600, a.dpi)
-	a.fontSmall = createFont(uiFont, 8, 400, a.dpi)
-	a.fontSmallBold = createFont(uiFont, 8, 600, a.dpi)
-	a.fontMono = createFont("Consolas", 9, 400, a.dpi)
-}
-
-func (a *guiApp) cleanupGDI() {
-	for _, h := range []uintptr{
-		a.fontHeroTitle, a.fontHeroSub, a.fontSection, a.fontBody,
-		a.fontBodyBold, a.fontSmall, a.fontSmallBold, a.fontMono,
-		a.brushBg, a.brushLogBg,
-	} {
-		if h != 0 {
-			procDeleteObject.Call(h)
-		}
-	}
-}
-
-func (a *guiApp) createControls(hwnd uintptr) {
 	hasSubclass := procSetWindowSubclass.Find() == nil
 	var subProc uintptr
 	if hasSubclass {
@@ -891,25 +846,11 @@ func (a *guiApp) createControls(hwnd uintptr) {
 	a.hChkTestSign = makeOwnerBtn(idChkTestSign, 32, 392, 596, 24)
 	a.hChkForceAll = makeOwnerBtn(idChkForceAll, 32, 418, 596, 24)
 
-	// Action Bar (total 624px aligned to x=18..642)
+	// Action Bar (aligned x=18..642)
 	a.hBtnInstall = makeOwnerBtn(idBtnInstall, 18, 466, 194, 40)
 	a.hBtnUninstall = makeOwnerBtn(idBtnUninstall, 220, 466, 134, 40)
 	a.hBtnDiagnose = makeOwnerBtn(idBtnDiagnose, 362, 466, 136, 40)
 	a.hBtnClose = makeOwnerBtn(idBtnClose, 506, 466, 136, 40)
-
-	// Borderless Multiline Read-Only Log Console inside rounded card frame
-	a.hEditLog, _, _ = procCreateWindowExW.Call(
-		0,
-		uintptr(unsafe.Pointer(utf16Ptr("EDIT"))),
-		uintptr(unsafe.Pointer(utf16Ptr(""))),
-		uintptr(wsChild|wsVisible|wsVScroll|esMultiline|esReadOnly|esAutoVScroll),
-		uintptr(a.s(26)), uintptr(a.s(524)), uintptr(a.s(608)), uintptr(a.s(88)),
-		hwnd, uintptr(idEditLog), a.hInstance, 0,
-	)
-	procSendMessageW.Call(a.hEditLog, wmSetFont, a.fontMono, 1)
-	if a.pal.dark && procSetWindowTheme.Find() == nil {
-		procSetWindowTheme.Call(a.hEditLog, uintptr(unsafe.Pointer(utf16Ptr("DarkMode_Explorer"))), 0)
-	}
 
 	// Footer GitHub Link
 	a.hBtnGitHub = makeOwnerBtn(idBtnGitHub, 444, 624, 198, 22)
@@ -1022,35 +963,51 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmCreate:
 		a.hwnd = hwnd
-		a.initResources(hwnd)
 		a.createControls(hwnd)
 		return 0
 
 	case wmEraseBkgnd:
-		return 1 // Handled via double-buffered WM_PAINT
+		return 1 // Handled cleanly via Direct2D double-buffered WM_PAINT
 
 	case wmPaint:
 		a.onPaint(hwnd)
 		return 0
-
-	case wmCtlColorEdit, wmCtlColorStatic:
-		if lParam == a.hEditLog {
-			hdc := wParam
-			procSetTextColor.Call(hdc, uintptr(a.pal.logText))
-			procSetBkColor.Call(hdc, uintptr(a.pal.logBg))
-			return a.brushLogBg
-		}
-		return a.brushBg
 
 	case wmDrawItem:
 		dis := *(**drawItemStruct)(unsafe.Pointer(&lParam))
 		a.onDrawItem(dis)
 		return 1
 
+	case wmMouseWheel:
+		delta := int16((wParam >> 16) & 0xFFFF)
+		if delta != 0 && a.logMaxScrY > 0 {
+			step := float32(-delta) / 120.0 * a.sf(32)
+			a.logAutoTail = false
+			a.logScrollY += step
+			if a.logScrollY < 0 {
+				a.logScrollY = 0
+			}
+			if a.logScrollY >= a.logMaxScrY {
+				a.logScrollY = a.logMaxScrY
+				a.logAutoTail = true
+			}
+			a.invalidateConsole()
+		}
+		return 0
+
+	case wmKeyDown:
+		if wParam == 'C' {
+			ks, _, _ := procGetKeyState.Call(vkControl)
+			if (uint16(ks) & 0x8000) != 0 {
+				copyTextToClipboard(hwnd, strings.Join(a.logLines, "\r\n"))
+				return 0
+			}
+		}
+
 	case wmCommand:
 		id := int32(wParam & 0xFFFF)
 		code := uint16((wParam >> 16) & 0xFFFF)
-		if code == 0 { // BN_CLICKED
+		if code == 0 {
 			a.onCommand(id)
 		}
 		return 0
@@ -1084,7 +1041,7 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			a.showPopup(a.str.popupErrTitle, a.str.popupErrBody, mbOK|mbIconError)
 		} else {
 			doneMsg := a.str.popupDoneLive
-			if wParam == 0 && lParam == 1 {
+			if lParam == 1 {
 				doneMsg = a.str.popupDoneOffline
 			} else if lParam == 2 {
 				doneMsg = a.str.popupDoneUninstall
@@ -1114,6 +1071,14 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+func (a *guiApp) invalidateConsole() {
+	if a.hwnd == 0 {
+		return
+	}
+	r := rect{a.s(18), a.s(516), a.s(644), a.s(620)}
+	procInvalidateRect.Call(a.hwnd, uintptr(unsafe.Pointer(&r)), 0)
+}
+
 func (a *guiApp) pushLog(line string) {
 	ts := time.Now().Format("15:04:05")
 	formatted := fmt.Sprintf("[%s] %s", ts, line)
@@ -1139,17 +1104,12 @@ func (a *guiApp) flushLogs() {
 	a.logQueue = a.logQueue[:0]
 	a.logMu.Unlock()
 
-	for _, line := range batch {
-		if a.logText.Len() > 0 {
-			a.logText.WriteString("\r\n")
-		}
-		a.logText.WriteString(line)
+	a.logLines = append(a.logLines, batch...)
+	if len(a.logLines) > 300 {
+		a.logLines = a.logLines[len(a.logLines)-300:]
 	}
-	full := a.logText.String()
-	procSetWindowTextW.Call(a.hEditLog, uintptr(unsafe.Pointer(utf16Ptr(full))))
-	endPos := uintptr(len(full) + 16)
-	procSendMessageW.Call(a.hEditLog, emSetSel, endPos, endPos)
-	procSendMessageW.Call(a.hEditLog, emScrollCaret, 0, 0)
+	a.logAutoTail = true
+	a.invalidateConsole()
 }
 
 func (a *guiApp) setBusy(busy bool) {
@@ -1188,9 +1148,7 @@ func (a *guiApp) switchLanguage(langCode string) {
 	a.lang = langCode
 	a.str = getStrings(langCode)
 	a.osDisplayName = queryOSDisplayName(a.inWinPE, a.str)
-	a.rebuildFonts()
 	procSetWindowTextW.Call(a.hwnd, uintptr(unsafe.Pointer(utf16Ptr(a.str.winTitle))))
-	procSendMessageW.Call(a.hEditLog, wmSetFont, a.fontMono, 1)
 	a.invalidateAll()
 }
 
@@ -1579,7 +1537,7 @@ func (a *guiApp) runDiagnostics() {
 	}
 }
 
-// ---------- Double-Buffered Main Window Painting (ChronoTrident Fluent Craftsmanship) ----------
+// ---------- Pure Direct2D + DirectWrite Window Rendering (Zero GDI Fallback) ----------
 
 func (a *guiApp) onPaint(hwnd uintptr) {
 	var ps paintStruct
@@ -1593,135 +1551,120 @@ func (a *guiApp) onPaint(hwnd uintptr) {
 		return
 	}
 
-	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
-	memBmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(w), uintptr(h))
-	oldBmp, _, _ := procSelectObject.Call(memDC, memBmp)
+	if !a.d2d.BeginDC(hdc, 0, 0, w, h) {
+		return
+	}
 
-	// Window canvas
-	fillSolidRect(memDC, rc, a.pal.bg)
+	fw, fh := float32(w), float32(h)
+	// Window background
+	a.d2d.FillRect(0, 0, fw, fh, a.pal.bg, 1.0)
 
 	// 1. Hero Header Banner (y = 0..86)
-	a.drawHeroBanner(memDC, w)
+	a.drawHeroBanner(fw)
 
 	// 2. Environment & Accelerator Status Card (x = 18..642, y = 98..244)
-	a.drawStatusCard(memDC)
+	a.drawStatusCard()
 
 	// 3. Deployment Mode & Options Card (x = 18..642, y = 256..454)
-	a.drawDeploymentCard(memDC)
+	a.drawDeploymentCard()
 
-	// 4. Console Card Frame (x = 18..642, y = 518..618)
-	a.drawCard(memDC, a.s(18), a.s(518), a.s(642), a.s(618), a.pal.logBg, a.pal.cardBorder, a.s(8))
+	// 4. DirectWrite Scrollable Console Log Card (x = 18..642, y = 518..618)
+	a.drawConsoleCard()
 
-	// 5. Footer Text (x = 20..440, y = 624..646)
-	drawLabel(memDC, a.fontSmall, a.pal.textMuted, a.str.footerHint,
-		rect{a.s(20), a.s(624), a.s(442), a.s(646)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	// 5. Footer Tagline (x = 20..442, y = 624..646)
+	a.d2d.DrawText(
+		a.str.footerHint, a.uiFont(), a.ptPx(8), fwNormal, a.pal.textMuted,
+		a.sf(20), a.sf(624), a.sf(442), a.sf(646),
+		hAlignLeft, vAlignCenter, false, true,
+	)
 
-	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, srcCopy)
-	procSelectObject.Call(memDC, oldBmp)
-	procDeleteObject.Call(memBmp)
-	procDeleteDC.Call(memDC)
+	a.d2d.EndDC()
 }
 
-func (a *guiApp) drawHeroBanner(hdc uintptr, clientW int32) {
-	heroH := a.s(86)
-	// Smooth horizontal obsidian-to-deep-cobalt gradient (#0B1120 -> #132F56)
-	steps := int32(48)
-	bandW := (clientW + steps - 1) / steps
-	for i := int32(0); i < steps; i++ {
-		t := float64(i) / float64(steps-1)
-		r := uint8(11 + t*8)
-		g := uint8(17 + t*30)
-		b := uint8(32 + t*54)
-		x0 := i * bandW
-		x1 := x0 + bandW + 1
-		if x1 > clientW {
-			x1 = clientW
-		}
-		fillSolidRect(hdc, rect{x0, 0, x1, heroH}, rgb(r, g, b))
-	}
-	// Signature Anertia 2px phase-transition accent hairline (International Orange -> Cobalt)
-	splitX := a.s(220)
-	fillSolidRect(hdc, rect{0, heroH - a.s(2), splitX, heroH}, a.pal.orangeAccent)
-	fillSolidRect(hdc, rect{splitX, heroH - a.s(2), clientW, heroH}, rgb(32, 168, 245))
+func (a *guiApp) drawHeroBanner(clientW float32) {
+	heroH := a.sf(86)
+	// True continuous Direct2D hardware linear gradient (#0B1120 -> #132F56)
+	a.d2d.FillHGradient(0, 0, clientW, heroH, rgb(11, 17, 32), rgb(19, 47, 86))
 
-	// Bespoke anti-aliased Anertia Emblem on left (46x46)
-	if a.hIconHero != 0 {
-		procDrawIconEx.Call(hdc, uintptr(a.s(20)), uintptr(a.s(20)), a.hIconHero, uintptr(a.s(46)), uintptr(a.s(46)), 0, 0, diNormal)
-	} else {
-		a.drawVectorEmblemFallback(hdc, a.s(20), a.s(20), a.s(46))
-	}
+	// Signature Anertia 2 DIP phase-transition hairline (International Orange -> Cobalt)
+	splitX := a.sf(220)
+	barH := a.sf(2)
+	a.d2d.FillRect(0, heroH-barH, splitX, heroH, a.pal.orangeAccent, 1.0)
+	a.d2d.FillRect(splitX, heroH-barH, clientW, heroH, rgb(32, 168, 245), 1.0)
 
-	// Brand Title
-	drawLabel(hdc, a.fontHeroTitle, rgb(255, 255, 255), "Anertia",
-		rect{a.s(78), a.s(15), a.s(186), a.s(46)}, dtLeft|dtVCenter|dtSingleLine)
+	// 4x supersampled Direct2D Anertia Emblem bitmap (46x46 DIPs)
+	a.d2d.DrawEmblem(a.sf(20), a.sf(20), a.sf(46), a.sf(46))
+
+	// Brand Title (DirectWrite Segoe UI Bold, silky grayscale AA)
+	a.d2d.DrawText(
+		"Anertia", "Segoe UI", a.ptPx(16), fwBold, rgb(255, 255, 255),
+		a.sf(78), a.sf(14), a.sf(182), a.sf(46),
+		hAlignLeft, vAlignCenter, false, false,
+	)
 
 	// Version & Architecture Glass Pill
 	badgeTxt := fmt.Sprintf("v%s  •  %s", appVersion, FormatPEMachine(a.installerMachine))
-	pillRect := rect{a.s(176), a.s(21), a.s(306), a.s(42)}
-	a.drawCard(hdc, pillRect.Left, pillRect.Top, pillRect.Right, pillRect.Bottom, rgb(22, 54, 98), rgb(64, 156, 232), a.s(10))
-	drawLabel(hdc, a.fontSmallBold, rgb(196, 232, 255), badgeTxt, pillRect, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.DrawCard(a.sf(176), a.sf(21), a.sf(306), a.sf(42), a.sf(10), rgb(22, 54, 98), rgb(64, 156, 232), a.hairline())
+	a.d2d.DrawText(
+		badgeTxt, a.uiFont(), a.ptPx(8), fwSemiBold, rgb(196, 232, 255),
+		a.sf(176), a.sf(21), a.sf(306), a.sf(42),
+		hAlignCenter, vAlignCenter, false, true,
+	)
 
-	// Localized Subtitle
-	drawLabel(hdc, a.fontHeroSub, rgb(186, 212, 240), a.str.heroSubtitle,
-		rect{a.s(78), a.s(48), a.s(530), a.s(72)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	// Localized Hero Subtitle
+	a.d2d.DrawText(
+		a.str.heroSubtitle, a.uiFont(), a.ptPx(9), fwNormal, rgb(186, 212, 240),
+		a.sf(78), a.sf(48), a.sf(530), a.sf(72),
+		hAlignLeft, vAlignCenter, false, true,
+	)
 }
 
-func (a *guiApp) drawVectorEmblemFallback(hdc uintptr, x, y, size int32) {
-	a.drawCard(hdc, x, y, x+size, y+size, rgb(14, 24, 46), rgb(64, 156, 232), size/4)
-	cx := x + size/2
-	penW := a.s(2)
-	if penW < 1 {
-		penW = 1
-	}
-	pen, _, _ := procCreatePen.Call(psSolid, uintptr(penW), uintptr(a.pal.orangeAccent))
-	oldP, _, _ := procSelectObject.Call(hdc, pen)
-	moveLine(hdc, cx, y+size*18/100, cx, y+size*82/100)
-	procSelectObject.Call(hdc, oldP)
-	procDeleteObject.Call(pen)
-}
-
-func (a *guiApp) drawStatusCard(hdc uintptr) {
-	a.drawCard(hdc, a.s(18), a.s(98), a.s(642), a.s(244), a.pal.cardBg, a.pal.cardBorder, a.s(10))
+func (a *guiApp) drawStatusCard() {
+	a.d2d.DrawCard(a.sf(18), a.sf(98), a.sf(642), a.sf(244), a.sf(10), a.pal.cardBg, a.pal.cardBorder, a.hairline())
 
 	secTitle := a.str.secStatus
 	if a.isOfflineMode {
 		secTitle = a.str.secOfflineInfo
 	}
-	drawLabel(hdc, a.fontSection, a.pal.textPrimary, secTitle,
-		rect{a.s(32), a.s(108), a.s(360), a.s(132)}, dtLeft|dtVCenter|dtSingleLine)
+	a.d2d.DrawText(
+		secTitle, a.uiFont(), a.ptPx(10), fwSemiBold, a.pal.textPrimary,
+		a.sf(32), a.sf(108), a.sf(368), a.sf(132),
+		hAlignLeft, vAlignCenter, false, true,
+	)
 
-	// Privilege / Mode Pill Badge (next to Refresh button)
+	// Privilege / Mode Pill Badge
 	badgeBg, badgeTxtCol, badgeDot, badgeText := a.pal.amberBg, a.pal.amberText, a.pal.amberDot, a.str.badgeStdUser
-	badgeLeft := a.s(384)
+	badgeLeft := a.sf(384)
 	if a.inWinPE {
 		badgeBg, badgeTxtCol, badgeDot, badgeText = a.pal.blueBg, a.pal.blueText, a.pal.blueDot, a.str.badgeWinPE
-		badgeLeft = a.s(438)
+		badgeLeft = a.sf(438)
 	} else if a.isAdmin {
 		badgeBg, badgeTxtCol, badgeDot, badgeText = a.pal.greenBg, a.pal.greenText, a.pal.greenDot, a.str.badgeAdmin
-		badgeLeft = a.s(452)
+		badgeLeft = a.sf(452)
 	}
-	badgeRect := rect{badgeLeft, a.s(109), a.s(566), a.s(131)}
-	a.drawCard(hdc, badgeRect.Left, badgeRect.Top, badgeRect.Right, badgeRect.Bottom, badgeBg, badgeBg, a.s(10))
-	drawDot(hdc, badgeRect.Left+a.s(11), (badgeRect.Top+badgeRect.Bottom)/2, a.s(3), badgeDot)
-	drawLabel(hdc, a.fontSmall, badgeTxtCol, badgeText,
-		rect{badgeRect.Left + a.s(19), badgeRect.Top, badgeRect.Right - a.s(6), badgeRect.Bottom}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.FillRoundRect(badgeLeft, a.sf(109), a.sf(566), a.sf(131), a.sf(11), badgeBg, 1.0)
+	a.d2d.FillEllipse(badgeLeft+a.sf(11), a.sf(120), a.sf(3.2), a.sf(3.2), badgeDot, 1.0)
+	a.d2d.DrawText(
+		badgeText, a.uiFont(), a.ptPx(8), fwSemiBold, badgeTxtCol,
+		badgeLeft+a.sf(19), a.sf(109), a.sf(560), a.sf(131),
+		hAlignLeft, vAlignCenter, false, true,
+	)
 
 	// OS + Architecture info row
-	drawLabel(hdc, a.fontSmall, a.pal.textMuted, a.str.lblOS+":",
-		rect{a.s(32), a.s(138), a.s(98), a.s(158)}, dtLeft|dtVCenter|dtSingleLine)
-	drawLabel(hdc, a.fontBodyBold, a.pal.textPrimary, a.osDisplayName,
-		rect{a.s(98), a.s(138), a.s(364), a.s(158)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.DrawText(a.str.lblOS+":", a.uiFont(), a.ptPx(8.5), fwNormal, a.pal.textMuted,
+		a.sf(32), a.sf(138), a.sf(98), a.sf(158), hAlignLeft, vAlignCenter, false, true)
+	a.d2d.DrawText(a.osDisplayName, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+		a.sf(98), a.sf(138), a.sf(364), a.sf(158), hAlignLeft, vAlignCenter, false, true)
 
-	drawLabel(hdc, a.fontSmall, a.pal.textMuted, a.str.lblArch+":",
-		rect{a.s(372), a.s(138), a.s(448), a.s(158)}, dtLeft|dtVCenter|dtSingleLine)
-	drawLabel(hdc, a.fontBodyBold, a.pal.textPrimary, a.archDisplayName,
-		rect{a.s(448), a.s(138), a.s(628), a.s(158)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.DrawText(a.str.lblArch+":", a.uiFont(), a.ptPx(8.5), fwNormal, a.pal.textMuted,
+		a.sf(372), a.sf(138), a.sf(448), a.sf(158), hAlignLeft, vAlignCenter, false, true)
+	a.d2d.DrawText(a.archDisplayName, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+		a.sf(448), a.sf(138), a.sf(628), a.sf(158), hAlignLeft, vAlignCenter, false, true)
 
-	// Hairline divider
-	fillSolidRect(hdc, rect{a.s(32), a.s(165), a.s(628), a.s(166)}, a.pal.divider)
+	// Divider
+	a.d2d.FillRect(a.sf(32), a.sf(165), a.sf(628), a.sf(165)+a.hairline(), a.pal.divider, 1.0)
 
 	if !a.isOfflineMode {
-		// 2x2 Live Telemetry Grid
 		engDot, engVal := a.pal.grayDot, a.str.stNotInstalled
 		if a.liveStat.driverRunning {
 			engDot = a.pal.greenDot
@@ -1764,12 +1707,11 @@ func (a *guiApp) drawStatusCard(hdc uintptr) {
 			}
 		}
 
-		a.drawStatusItem(hdc, a.s(32), a.s(174), a.s(286), a.str.itemEngine, engVal, engDot)
-		a.drawStatusItem(hdc, a.s(342), a.s(174), a.s(286), a.str.itemCachePool, cacheVal, cacheDot)
-		a.drawStatusItem(hdc, a.s(32), a.s(208), a.s(286), a.str.itemPowerSafety, pwrVal, pwrDot)
-		a.drawStatusItem(hdc, a.s(342), a.s(208), a.s(286), a.str.itemBootAccel, bootVal, bootDot)
+		a.drawStatusItem(32, 174, 286, a.str.itemEngine, engVal, engDot)
+		a.drawStatusItem(342, 174, 286, a.str.itemCachePool, cacheVal, cacheDot)
+		a.drawStatusItem(32, 208, 286, a.str.itemPowerSafety, pwrVal, pwrDot)
+		a.drawStatusItem(342, 208, 286, a.str.itemBootAccel, bootVal, bootDot)
 	} else {
-		// 2x2 Offline Target Verification Grid
 		info := a.targetInfo
 		tgtDot, tgtVal := a.pal.grayDot, a.str.stNoneSelected
 		if info.CleanRoot != "" {
@@ -1800,33 +1742,41 @@ func (a *guiApp) drawStatusCard(hdc uintptr) {
 			modeVal = a.str.stModeFolder
 		}
 
-		a.drawStatusItem(hdc, a.s(32), a.s(174), a.s(286), a.str.itemTargetVol, tgtVal, tgtDot)
-		a.drawStatusItem(hdc, a.s(342), a.s(174), a.s(286), a.str.itemArchGuard, archVal, archDot)
-		a.drawStatusItem(hdc, a.s(32), a.s(208), a.s(286), a.str.itemSysRegistry, regVal, regDot)
-		a.drawStatusItem(hdc, a.s(342), a.s(208), a.s(286), a.str.itemDeployType, modeVal, modeDot)
+		a.drawStatusItem(32, 174, 286, a.str.itemTargetVol, tgtVal, tgtDot)
+		a.drawStatusItem(342, 174, 286, a.str.itemArchGuard, archVal, archDot)
+		a.drawStatusItem(32, 208, 286, a.str.itemSysRegistry, regVal, regDot)
+		a.drawStatusItem(342, 208, 286, a.str.itemDeployType, modeVal, modeDot)
 	}
 }
 
-func (a *guiApp) drawDeploymentCard(hdc uintptr) {
-	a.drawCard(hdc, a.s(18), a.s(256), a.s(642), a.s(454), a.pal.cardBg, a.pal.cardBorder, a.s(10))
+func (a *guiApp) drawStatusItem(x, y, w float32, label, val string, dotColor uint32) {
+	cy := a.sf(y + 12)
+	a.d2d.FillEllipse(a.sf(x+5), cy, a.sf(3.8), a.sf(3.8), dotColor, 1.0)
+	split := w * 0.46
+	a.d2d.DrawText(label, a.uiFont(), a.ptPx(9), fwNormal, a.pal.textMuted,
+		a.sf(x+16), a.sf(y), a.sf(x+split), a.sf(y+24), hAlignLeft, vAlignCenter, false, true)
+	a.d2d.DrawText(val, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+		a.sf(x+split+4), a.sf(y), a.sf(x+w), a.sf(y+24), hAlignRight, vAlignCenter, false, true)
+}
 
-	// Mode Segmented Control Track (y = 268..300)
-	a.drawCard(hdc, a.s(32), a.s(268), a.s(628), a.s(300), a.pal.segTrack, a.pal.segTrackBdr, a.s(8))
+func (a *guiApp) drawDeploymentCard() {
+	a.d2d.DrawCard(a.sf(18), a.sf(256), a.sf(642), a.sf(454), a.sf(10), a.pal.cardBg, a.pal.cardBorder, a.hairline())
 
-	pwrTrackTop := int32(310)
+	// Mode Segmented Control Track
+	a.d2d.DrawCard(a.sf(32), a.sf(268), a.sf(628), a.sf(300), a.sf(8), a.pal.segTrack, a.pal.segTrackBdr, a.hairline())
+
+	pwrTrackTop := float32(310)
 	if a.isOfflineMode {
-		// Target Path Row label
-		drawLabel(hdc, a.fontBodyBold, a.pal.textPrimary, a.str.lblTargetDrive,
-			rect{a.s(32), a.s(310), a.s(118), a.s(338)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+		a.d2d.DrawText(a.str.lblTargetDrive, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+			a.sf(32), a.sf(310), a.sf(118), a.sf(338), hAlignLeft, vAlignCenter, false, true)
 		pwrTrackTop = 348
 	}
 
 	// Power Protection Segmented Track
-	drawLabel(hdc, a.fontBodyBold, a.pal.textPrimary, a.str.lblPowerProfile,
-		rect{a.s(32), a.s(pwrTrackTop), a.s(152), a.s(pwrTrackTop + 30)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-	a.drawCard(hdc, a.s(156), a.s(pwrTrackTop), a.s(628), a.s(pwrTrackTop+30), a.pal.segTrack, a.pal.segTrackBdr, a.s(7))
+	a.d2d.DrawText(a.str.lblPowerProfile, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+		a.sf(32), a.sf(pwrTrackTop), a.sf(152), a.sf(pwrTrackTop+30), hAlignLeft, vAlignCenter, false, true)
+	a.d2d.DrawCard(a.sf(156), a.sf(pwrTrackTop), a.sf(628), a.sf(pwrTrackTop+30), a.sf(7), a.pal.segTrack, a.pal.segTrackBdr, a.hairline())
 
-	// Concise Power Profile description in Live mode
 	if !a.isOfflineMode {
 		desc := a.str.pwrDescAuto
 		if a.powerMode == PowerModeAggressive {
@@ -1834,22 +1784,95 @@ func (a *guiApp) drawDeploymentCard(hdc uintptr) {
 		} else if a.powerMode == PowerModeSafeDesktop {
 			desc = a.str.pwrDescSafe
 		}
-		drawLabel(hdc, a.fontSmall, a.pal.textMuted, desc,
-			rect{a.s(158), a.s(343), a.s(628), a.s(361)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+		a.d2d.DrawText(desc, a.uiFont(), a.ptPx(8), fwNormal, a.pal.textMuted,
+			a.sf(158), a.sf(343), a.sf(628), a.sf(361), hAlignLeft, vAlignCenter, false, true)
 	}
 }
 
-func (a *guiApp) drawStatusItem(hdc uintptr, x, y, w int32, label, val string, dotColor uint32) {
-	cy := y + a.s(12)
-	drawDot(hdc, x+a.s(5), cy, a.s(4), dotColor)
-	split := w * 46 / 100
-	drawLabel(hdc, a.fontBody, a.pal.textMuted, label,
-		rect{x + a.s(16), y, x + split, y + a.s(24)}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-	drawLabel(hdc, a.fontBodyBold, a.pal.textPrimary, val,
-		rect{x + split + a.s(4), y, x + w, y + a.s(24)}, dtRight|dtVCenter|dtSingleLine|dtEndEllipsis)
+// drawConsoleCard renders the entire scrollable log console using DirectWrite + Direct2D
+// so even monospace console glyphs are 100% silky-smooth antialiased at 200%+ Retina HiDPI.
+func (a *guiApp) drawConsoleCard() {
+	cardL, cardT, cardR, cardB := a.sf(18), a.sf(518), a.sf(642), a.sf(618)
+	a.d2d.DrawCard(cardL, cardT, cardR, cardB, a.sf(8), a.pal.logBg, a.pal.cardBorder, a.hairline())
+
+	padX := a.sf(10)
+	padY := a.sf(7)
+	sbReserve := a.sf(10)
+	viewL := cardL + padX
+	viewT := cardT + padY
+	viewR := cardR - padX - sbReserve
+	viewB := cardB - padY
+	viewW := viewR - viewL
+	viewH := viewB - viewT
+
+	fontSz := a.ptPx(8.5)
+	lineGap := a.sf(3)
+	monoFam := "Consolas"
+
+	heights := make([]float32, len(a.logLines))
+	var totalH float32
+	for i, line := range a.logLines {
+		h := a.d2d.MeasureTextHeight(line, monoFam, fontSz, fwNormal, viewW)
+		heights[i] = h
+		totalH += h + lineGap
+	}
+	if totalH > lineGap {
+		totalH -= lineGap
+	}
+
+	maxScroll := totalH - viewH
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	a.logMaxScrY = maxScroll
+	if a.logAutoTail {
+		a.logScrollY = maxScroll
+	}
+	if a.logScrollY < 0 {
+		a.logScrollY = 0
+	}
+	if a.logScrollY > maxScroll {
+		a.logScrollY = maxScroll
+	}
+
+	a.d2d.PushClip(viewL, viewT, viewR, viewB)
+	curY := viewT - a.logScrollY
+	for i, line := range a.logLines {
+		lh := heights[i]
+		if curY+lh >= viewT-4 && curY <= viewB+4 {
+			a.d2d.DrawText(
+				line, monoFam, fontSz, fwNormal, a.pal.logText,
+				viewL, curY, viewR, curY+lh+a.sf(2),
+				hAlignLeft, vAlignTop, true, false,
+			)
+		}
+		curY += lh + lineGap
+	}
+	a.d2d.PopClip()
+
+	// Sleek Fluent rounded scrollbar thumb (Direct2D antialiased)
+	if maxScroll > 0.5 && totalH > 0 {
+		trackL := cardR - a.sf(9)
+		trackR := cardR - a.sf(4.5)
+		trackT := viewT
+		trackB := viewB
+		trackH := trackB - trackT
+		a.d2d.FillRoundRect(trackL, trackT, trackR, trackB, a.sf(2.2), a.pal.scrollTrack, 1.0)
+
+		thumbH := trackH * (viewH / totalH)
+		if thumbH < a.sf(18) {
+			thumbH = a.sf(18)
+		}
+		if thumbH > trackH {
+			thumbH = trackH
+		}
+		ratio := a.logScrollY / maxScroll
+		thumbT := trackT + (trackH-thumbH)*ratio
+		a.d2d.FillRoundRect(trackL, thumbT, trackR, thumbT+thumbH, a.sf(2.2), a.pal.scrollThumb, 1.0)
+	}
 }
 
-// ---------- 100% Owner-Drawn Fluent Controls (Zero Classic Win95 Widgets) ----------
+// ---------- Direct2D + DirectWrite Owner-Drawn Fluent Controls ----------
 
 func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 	rc := dis.RcItem
@@ -1857,12 +1880,11 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 	if w <= 0 || h <= 0 {
 		return
 	}
+	if !a.d2d.BeginDC(dis.HDC, rc.Left, rc.Top, w, h) {
+		return
+	}
 
-	memDC, _, _ := procCreateCompatibleDC.Call(dis.HDC)
-	memBmp, _, _ := procCreateCompatibleBitmap.Call(dis.HDC, uintptr(w), uintptr(h))
-	oldBmp, _, _ := procSelectObject.Call(memDC, memBmp)
-
-	local := rect{0, 0, w, h}
+	fw, fh := float32(w), float32(h)
 	id := int32(dis.CtlID)
 	pressed := (dis.ItemState & odsSelected) != 0
 	disabled := (dis.ItemState & odsDisabled) != 0
@@ -1870,21 +1892,22 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 
 	switch id {
 	case idBtnLang:
-		// Translucent glass language switcher on Hero banner
-		bg := rgb(20, 56, 104)
-		border := rgb(72, 158, 228)
+		// Translucent glass button matched seamlessly to right edge of Hero gradient
+		a.d2d.FillRect(0, 0, fw, fh, rgb(18, 43, 79), 1.0)
+		bg := rgb(22, 58, 108)
+		border := rgb(78, 162, 232)
 		if pressed {
 			bg = rgb(14, 42, 82)
 		} else if hover {
-			bg = rgb(28, 72, 132)
+			bg = rgb(30, 76, 138)
 		}
-		fillSolidRect(memDC, local, rgb(18, 44, 80))
-		a.drawCard(memDC, 0, 0, w, h, bg, border, a.s(7))
-		drawLabel(memDC, a.fontSmallBold, rgb(235, 246, 255), a.str.langButtonText, local, dtCenter|dtVCenter|dtSingleLine)
+		a.d2d.DrawCard(0, 0, fw, fh, a.sf(7), bg, border, a.hairline())
+		a.d2d.DrawText(a.str.langButtonText, a.uiFont(), a.ptPx(8.5), fwSemiBold, rgb(235, 246, 255),
+			0, 0, fw, fh, hAlignCenter, vAlignCenter, false, true)
 
 	case idBtnRefresh:
-		fillSolidRect(memDC, local, a.pal.cardBg)
-		a.drawSecondaryButton(memDC, local, a.str.btnRefresh, a.fontSmall, hover, pressed, disabled, a.s(6))
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.cardBg, 1.0)
+		a.drawSecondaryButton(fw, fh, a.str.btnRefresh, a.ptPx(8), fwNormal, hover, pressed, disabled, a.sf(6))
 
 	case idSegLive, idSegOffline:
 		active := (id == idSegLive && !a.isOfflineMode) || (id == idSegOffline && a.isOfflineMode)
@@ -1892,7 +1915,7 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 		if id == idSegOffline {
 			lbl = a.str.modeOfflineTab
 		}
-		a.drawSegmentPill(memDC, local, lbl, active, hover, disabled, a.s(6), a.fontBodyBold, a.fontBody)
+		a.drawSegmentPill(fw, fh, lbl, active, hover, disabled, a.sf(6), a.ptPx(9))
 
 	case idPwrAuto, idPwrPerf, idPwrSafe:
 		active := (id == idPwrAuto && a.powerMode == PowerModeAuto) ||
@@ -1904,10 +1927,10 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 		} else if id == idPwrSafe {
 			lbl = a.str.pwrSafe
 		}
-		a.drawSegmentPill(memDC, local, lbl, active, hover, disabled, a.s(5), a.fontSmallBold, a.fontSmall)
+		a.drawSegmentPill(fw, fh, lbl, active, hover, disabled, a.sf(5), a.ptPx(8.5))
 
 	case idBtnTarget:
-		fillSolidRect(memDC, local, a.pal.cardBg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.cardBg, 1.0)
 		bg := a.pal.secBtnBg
 		border := a.pal.secBtnBorder
 		if hover {
@@ -1916,7 +1939,7 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 		} else if pressed {
 			bg = a.pal.secBtnPressed
 		}
-		a.drawCard(memDC, 0, 0, w, h, bg, border, a.s(7))
+		a.d2d.DrawCard(0, 0, fw, fh, a.sf(7), bg, border, a.hairline())
 		txt := a.str.stNoneSelected
 		if a.offlineTarget != "" {
 			txt = a.offlineTarget
@@ -1924,23 +1947,25 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 				txt = fmt.Sprintf("%s  ·  Windows %s", a.offlineTarget, FormatPEMachine(a.targetInfo.TargetMachine))
 			}
 		}
-		drawLabel(memDC, a.fontBodyBold, a.pal.textPrimary, txt, rect{a.s(10), 0, w - a.s(26), h}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-		drawLabel(memDC, a.fontSmall, a.pal.textMuted, "▾", rect{w - a.s(24), 0, w - a.s(6), h}, dtCenter|dtVCenter|dtSingleLine)
+		a.d2d.DrawText(txt, a.uiFont(), a.ptPx(9), fwSemiBold, a.pal.textPrimary,
+			a.sf(10), 0, fw-a.sf(26), fh, hAlignLeft, vAlignCenter, false, true)
+		a.d2d.DrawText("▾", a.uiFont(), a.ptPx(8.5), fwNormal, a.pal.textMuted,
+			fw-a.sf(24), 0, fw-a.sf(6), fh, hAlignCenter, vAlignCenter, false, false)
 
 	case idBtnBrowse, idBtnRescan:
-		fillSolidRect(memDC, local, a.pal.cardBg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.cardBg, 1.0)
 		lbl := a.str.btnBrowse
 		if id == idBtnRescan {
 			lbl = a.str.btnRescan
 		}
-		a.drawSecondaryButton(memDC, local, lbl, a.fontSmallBold, hover, pressed, disabled, a.s(7))
+		a.drawSecondaryButton(fw, fh, lbl, a.ptPx(8.5), fwSemiBold, hover, pressed, disabled, a.sf(7))
 
 	case idChkSecondary, idChkTestSign, idChkForceAll:
 		checked, lbl := a.checkboxInfo(id)
-		a.drawFluentCheckbox(memDC, local, checked, hover, disabled, lbl)
+		a.drawFluentCheckbox(fw, fh, checked, hover, disabled, lbl)
 
 	case idBtnInstall:
-		fillSolidRect(memDC, local, a.pal.bg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.bg, 1.0)
 		bg := a.pal.accent
 		txtCol := rgb(255, 255, 255)
 		if disabled {
@@ -1951,17 +1976,18 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 		} else if hover {
 			bg = a.pal.accentHover
 		}
-		a.drawCard(memDC, 0, 0, w, h, bg, bg, a.s(8))
+		a.d2d.FillRoundRect(0, 0, fw, fh, a.sf(8), bg, 1.0)
 		lbl := a.str.btnInstall
 		if a.isOfflineMode {
 			lbl = a.str.btnInjectOffline
 		} else if a.liveStat.driverRunning || a.liveStat.driverRegFound {
 			lbl = a.str.btnReinstall
 		}
-		drawLabel(memDC, a.fontBodyBold, txtCol, lbl, local, dtCenter|dtVCenter|dtSingleLine)
+		a.d2d.DrawText(lbl, a.uiFont(), a.ptPx(9.5), fwSemiBold, txtCol,
+			0, 0, fw, fh, hAlignCenter, vAlignCenter, false, true)
 
 	case idBtnUninstall:
-		fillSolidRect(memDC, local, a.pal.bg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.bg, 1.0)
 		bg := a.pal.secBtnBg
 		border := a.pal.dangerBorder
 		txtCol := a.pal.dangerText
@@ -1972,37 +1998,36 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 		} else if pressed || hover {
 			bg = a.pal.dangerHoverBg
 		}
-		a.drawCard(memDC, 0, 0, w, h, bg, border, a.s(8))
+		a.d2d.DrawCard(0, 0, fw, fh, a.sf(8), bg, border, a.hairline())
 		lbl := a.str.btnUninstall
 		if a.isOfflineMode {
 			lbl = a.str.btnRemoveOffline
 		}
-		drawLabel(memDC, a.fontBodyBold, txtCol, lbl, local, dtCenter|dtVCenter|dtSingleLine)
+		a.d2d.DrawText(lbl, a.uiFont(), a.ptPx(9.5), fwSemiBold, txtCol,
+			0, 0, fw, fh, hAlignCenter, vAlignCenter, false, true)
 
 	case idBtnDiagnose, idBtnClose:
-		fillSolidRect(memDC, local, a.pal.bg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.bg, 1.0)
 		lbl := a.str.btnDiagnose
 		if id == idBtnClose {
 			lbl = a.str.btnClose
 		}
-		a.drawSecondaryButton(memDC, local, lbl, a.fontBodyBold, hover, pressed, disabled, a.s(8))
+		a.drawSecondaryButton(fw, fh, lbl, a.ptPx(9.5), fwSemiBold, hover, pressed, disabled, a.sf(8))
 
 	case idBtnGitHub:
-		fillSolidRect(memDC, local, a.pal.bg)
+		a.d2d.FillRect(0, 0, fw, fh, a.pal.bg, 1.0)
 		col := a.pal.accent
 		if hover {
 			col = a.pal.accentHover
 		}
-		drawLabel(memDC, a.fontSmall, col, "GitHub: AotianNeo/Anertia ↗", local, dtRight|dtVCenter|dtSingleLine)
+		a.d2d.DrawText("GitHub: AotianNeo/Anertia ↗", a.uiFont(), a.ptPx(8), fwNormal, col,
+			0, 0, fw, fh, hAlignRight, vAlignCenter, false, false)
 	}
 
-	procBitBlt.Call(dis.HDC, uintptr(rc.Left), uintptr(rc.Top), uintptr(w), uintptr(h), memDC, 0, 0, srcCopy)
-	procSelectObject.Call(memDC, oldBmp)
-	procDeleteObject.Call(memBmp)
-	procDeleteDC.Call(memDC)
+	a.d2d.EndDC()
 }
 
-func (a *guiApp) drawSecondaryButton(hdc uintptr, rc rect, text string, font uintptr, hover, pressed, disabled bool, radius int32) {
+func (a *guiApp) drawSecondaryButton(w, h float32, text string, fontSize float32, weight int, hover, pressed, disabled bool, radius float32) {
 	bg := a.pal.secBtnBg
 	txtCol := a.pal.textPrimary
 	if disabled {
@@ -2013,25 +2038,25 @@ func (a *guiApp) drawSecondaryButton(hdc uintptr, rc rect, text string, font uin
 	} else if hover {
 		bg = a.pal.secBtnHover
 	}
-	a.drawCard(hdc, 0, 0, rc.Right, rc.Bottom, bg, a.pal.secBtnBorder, radius)
-	drawLabel(hdc, font, txtCol, text, rc, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.DrawCard(0, 0, w, h, radius, bg, a.pal.secBtnBorder, a.hairline())
+	a.d2d.DrawText(text, a.uiFont(), fontSize, weight, txtCol, 0, 0, w, h, hAlignCenter, vAlignCenter, false, true)
 }
 
-func (a *guiApp) drawSegmentPill(hdc uintptr, rc rect, text string, active, hover, disabled bool, radius int32, activeFont, idleFont uintptr) {
-	fillSolidRect(hdc, rc, a.pal.segTrack)
+func (a *guiApp) drawSegmentPill(w, h float32, text string, active, hover, disabled bool, radius, fontSize float32) {
+	a.d2d.FillRect(0, 0, w, h, a.pal.segTrack, 1.0)
 	if active {
-		a.drawCard(hdc, 0, 0, rc.Right, rc.Bottom, a.pal.segActiveBg, a.pal.segActiveBdr, radius)
-		drawLabel(hdc, activeFont, a.pal.accent, text, rc, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+		a.d2d.DrawCard(0, 0, w, h, radius, a.pal.segActiveBg, a.pal.segActiveBdr, a.hairline())
+		a.d2d.DrawText(text, a.uiFont(), fontSize, fwSemiBold, a.pal.accent, 0, 0, w, h, hAlignCenter, vAlignCenter, false, true)
 		return
 	}
 	if hover && !disabled {
-		a.drawCard(hdc, 0, 0, rc.Right, rc.Bottom, a.pal.segHoverBg, a.pal.segHoverBg, radius)
+		a.d2d.FillRoundRect(0, 0, w, h, radius, a.pal.segHoverBg, 1.0)
 	}
 	col := a.pal.textMuted
 	if disabled {
 		col = a.pal.disabledText
 	}
-	drawLabel(hdc, idleFont, col, text, rc, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+	a.d2d.DrawText(text, a.uiFont(), fontSize, fwNormal, col, 0, 0, w, h, hAlignCenter, vAlignCenter, false, true)
 }
 
 func (a *guiApp) checkboxInfo(id int32) (bool, string) {
@@ -2046,15 +2071,15 @@ func (a *guiApp) checkboxInfo(id int32) (bool, string) {
 	return false, ""
 }
 
-func (a *guiApp) drawFluentCheckbox(hdc uintptr, rc rect, checked, hover, disabled bool, text string) {
-	fillSolidRect(hdc, rc, a.pal.cardBg)
+func (a *guiApp) drawFluentCheckbox(w, h float32, checked, hover, disabled bool, text string) {
+	a.d2d.FillRect(0, 0, w, h, a.pal.cardBg, 1.0)
 	if hover {
-		a.drawCard(hdc, 0, 0, rc.Right, rc.Bottom, a.pal.chkHoverBg, a.pal.chkHoverBg, a.s(5))
+		a.d2d.FillRoundRect(0, 0, w, h, a.sf(5), a.pal.chkHoverBg, 1.0)
 	}
 
-	boxSz := a.s(15)
-	bx := a.s(4)
-	by := (rc.Bottom - boxSz) / 2
+	boxSz := a.sf(15)
+	bx := a.sf(4)
+	by := (h - boxSz) * 0.5
 
 	boxFill := a.pal.cardBg
 	boxBorder := a.pal.chkBorder
@@ -2068,75 +2093,23 @@ func (a *guiApp) drawFluentCheckbox(hdc uintptr, rc rect, checked, hover, disabl
 	} else if hover {
 		boxBorder = a.pal.accent
 	}
-	a.drawCard(hdc, bx, by, bx+boxSz, by+boxSz, boxFill, boxBorder, a.s(4))
+	a.d2d.DrawCard(bx, by, bx+boxSz, by+boxSz, a.sf(4), boxFill, boxBorder, a.hairline())
 
 	if checked {
-		penW := a.s(2)
-		if penW < 1 {
-			penW = 1
-		}
-		pen, _, _ := procCreatePen.Call(psSolid, uintptr(penW), uintptr(rgb(255, 255, 255)))
-		oldPen, _, _ := procSelectObject.Call(hdc, pen)
-		p1x, p1y := bx+boxSz*22/100, by+boxSz*52/100
-		p2x, p2y := bx+boxSz*43/100, by+boxSz*74/100
-		p3x, p3y := bx+boxSz*80/100, by+boxSz*30/100
-		moveLine(hdc, p1x, p1y, p2x, p2y)
-		moveLine(hdc, p2x, p2y, p3x, p3y)
-		procSelectObject.Call(hdc, oldPen)
-		procDeleteObject.Call(pen)
+		sw := a.sf(1.85)
+		p1x, p1y := bx+boxSz*0.23, by+boxSz*0.52
+		p2x, p2y := bx+boxSz*0.43, by+boxSz*0.73
+		p3x, p3y := bx+boxSz*0.79, by+boxSz*0.30
+		a.d2d.DrawLine(p1x, p1y, p2x, p2y, rgb(255, 255, 255), 1.0, sw, true)
+		a.d2d.DrawLine(p2x, p2y, p3x, p3y, rgb(255, 255, 255), 1.0, sw, true)
 	}
 
 	txtCol := a.pal.textPrimary
 	if disabled {
 		txtCol = a.pal.disabledText
 	}
-	drawLabel(hdc, a.fontBody, txtCol, text,
-		rect{bx + boxSz + a.s(9), 0, rc.Right - a.s(4), rc.Bottom}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-}
-
-func (a *guiApp) drawCard(hdc uintptr, x1, y1, x2, y2 int32, fillCol, borderCol uint32, radius int32) {
-	brush, _, _ := procCreateSolidBrush.Call(uintptr(fillCol))
-	pen, _, _ := procCreatePen.Call(psSolid, 1, uintptr(borderCol))
-	oldB, _, _ := procSelectObject.Call(hdc, brush)
-	oldP, _, _ := procSelectObject.Call(hdc, pen)
-	procRoundRect.Call(hdc, uintptr(x1), uintptr(y1), uintptr(x2), uintptr(y2), uintptr(radius), uintptr(radius))
-	procSelectObject.Call(hdc, oldB)
-	procSelectObject.Call(hdc, oldP)
-	procDeleteObject.Call(brush)
-	procDeleteObject.Call(pen)
-}
-
-func fillSolidRect(hdc uintptr, r rect, col uint32) {
-	brush, _, _ := procCreateSolidBrush.Call(uintptr(col))
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&r)), brush)
-	procDeleteObject.Call(brush)
-}
-
-func drawDot(hdc uintptr, cx, cy, rad int32, col uint32) {
-	brush, _, _ := procCreateSolidBrush.Call(uintptr(col))
-	nPen, _, _ := procGetStockObject.Call(nullPen)
-	oldB, _, _ := procSelectObject.Call(hdc, brush)
-	oldP, _, _ := procSelectObject.Call(hdc, nPen)
-	procEllipse.Call(hdc, uintptr(cx-rad), uintptr(cy-rad), uintptr(cx+rad+1), uintptr(cy+rad+1))
-	procSelectObject.Call(hdc, oldB)
-	procSelectObject.Call(hdc, oldP)
-	procDeleteObject.Call(brush)
-}
-
-func moveLine(hdc uintptr, x1, y1, x2, y2 int32) {
-	procMoveToEx.Call(hdc, uintptr(x1), uintptr(y1), 0)
-	procLineTo.Call(hdc, uintptr(x2), uintptr(y2))
-}
-
-func drawLabel(hdc, font uintptr, col uint32, text string, r rect, flags uint32) {
-	oldF, _, _ := procSelectObject.Call(hdc, font)
-	procSetBkMode.Call(hdc, transparent)
-	procSetTextColor.Call(hdc, uintptr(col))
-	u := syscall.StringToUTF16(text)
-	if len(u) > 0 {
-		procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)-1), uintptr(unsafe.Pointer(&r)), uintptr(flags|dtNoPrefix))
-	}
-	procSelectObject.Call(hdc, oldF)
+	a.d2d.DrawText(text, a.uiFont(), a.ptPx(9), fwNormal, txtCol,
+		bx+boxSz+a.sf(9), 0, w-a.sf(4), h, hAlignLeft, vAlignCenter, false, true)
 }
 
 func main() {
@@ -2167,6 +2140,15 @@ func main() {
 		procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
 	}
 
+	// Mandatory Direct2D + DirectWrite renderer initialization (zero GDI fallback!)
+	d2d, d2dErr := newD2DRenderer()
+	if d2dErr != nil {
+		msg := fmt.Sprintf("Failed to initialize Direct2D / DirectWrite renderer:\n%v", d2dErr)
+		procMessageBoxW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(msg))), uintptr(unsafe.Pointer(utf16Ptr("Anertia Setup Error"))), mbOK|mbIconError)
+		os.Exit(1)
+	}
+	defer d2d.Close()
+
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	dpi := int32(96)
 	if procGetDpiForSystem.Find() == nil {
@@ -2196,6 +2178,7 @@ func main() {
 		lang:             lang,
 		pal:              getPalette(dark),
 		str:              str,
+		d2d:              d2d,
 		inWinPE:          inPE,
 		isAdmin:          admin,
 		osDisplayName:    queryOSDisplayName(inPE, str),
@@ -2209,6 +2192,7 @@ func main() {
 		optTestSigning:   !cliOpts.SkipBCD,
 		optForceAll:      cliOpts.ForceAllDisks,
 		hovered:          make(map[int32]bool),
+		logAutoTail:      true,
 	}
 	if inPE || cliOpts.Mode == "offline" {
 		app.isOfflineMode = true
@@ -2225,17 +2209,16 @@ func main() {
 	app.rescanOfflineDrives(cliOpts.Target)
 	activeGUI = app
 
-	// Load embedded multi-resolution PNG icon from .rsrc (RT_GROUP_ICON ID 1)
+	// Window taskbar/titlebar icons from embedded .rsrc (RT_GROUP_ICON ID 1)
 	app.hIconBig, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, uintptr(app.s(32)), uintptr(app.s(32)), lrDefaultColor)
 	app.hIconSmall, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, uintptr(app.s(16)), uintptr(app.s(16)), lrDefaultColor)
-	app.hIconHero, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, uintptr(app.s(46)), uintptr(app.s(46)), lrDefaultColor)
 
 	hCursor, _, _ := procLoadCursorW.Call(0, idcArrow)
-	clsName := utf16Ptr("AnertiaFluentSetupWindow")
+	clsName := utf16Ptr("AnertiaDirect2DSetupWindow")
 
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		Style:         0x0003, // CS_HREDRAW | CS_VREDRAW
+		Style:         0x0003,
 		LpfnWndProc:   syscall.NewCallback(mainWndProc),
 		HInstance:     hInst,
 		HIcon:         app.hIconBig,
@@ -2286,7 +2269,6 @@ func main() {
 	}
 	app.hwnd = hwnd
 
-	// Apply Windows 11 DWM Dark Titlebar & Rounded Window Corners (silently skipped on older Win10 / WinPE)
 	if procDwmSetWindowAttribute.Find() == nil {
 		if app.pal.dark {
 			val := int32(1)
@@ -2316,6 +2298,5 @@ func main() {
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 
-	app.cleanupGDI()
 	os.Exit(app.exitCode)
 }

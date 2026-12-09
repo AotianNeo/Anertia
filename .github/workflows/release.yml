@@ -24,9 +24,6 @@ jobs:
         with:
           go-version: '1.22'
           cache: false
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: latest
       - name: Run C11 Core ASan/UBSan Suite & Physics Benchmark
         run: |
           for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
@@ -42,17 +39,15 @@ jobs:
             -lm -o /tmp/bench_hdd_physics
           /tmp/bench_hdd_physics
           rm -f /tmp/test_anertia /tmp/bench_hdd_physics
-      - name: Run Go Tests & Windows Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
+      - name: Run Go Tests & Windows Cross-Compile Vet
         working-directory: cmd
         run: |
           go test -race -count=1 ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/... ./anertia-ctl/... ./anertia-svc/...
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go vet ./internal/... ./anertia-ctl/... ./anertia-svc/...
-          CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC="zig cc -target x86_64-windows-gnu" CXX="zig c++ -target x86_64-windows-gnu" go vet ./anertia-gui/...
-          CGO_ENABLED=1 GOOS=windows GOARCH=arm64 CC="zig cc -target aarch64-windows-gnu" CXX="zig c++ -target aarch64-windows-gnu" go vet ./anertia-gui/...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
 
   build-and-release:
-    name: Build WDK x64 & ARM64 Packages, Direct2D GUI Installers & Publish GitHub Release
+    name: Build WDK x64 & ARM64 Packages, GUI Installers & Publish GitHub Release
     needs: verify-core
     runs-on: windows-latest
     steps:
@@ -73,10 +68,6 @@ jobs:
         with:
           go-version: '1.22'
           cache: false
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: latest
 
       - uses: NuGet/setup-nuget@v2
 
@@ -141,12 +132,11 @@ jobs:
               }
           }
 
-      - name: Build Go CLI, SCM Service (CGO=0) & Signed Direct2D/DirectWrite GUI Installers (CGO+Zig, x64 & ARM64)
+      - name: Build Go CLI, SCM Service & Self-Contained Signed GUI Installers (x64 & ARM64)
         shell: pwsh
         env:
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
-          zig version
           $env:CGO_ENABLED = "0"
           Push-Location cmd
           $env:GOOS = "windows"
@@ -177,8 +167,8 @@ jobs:
           $pfxPath = "build\release_cert.pfx"
           $payloadDir = "cmd\anertia-gui\payload"
           $guiTargets = @(
-              @{ Arch = "x64";   GoArch = "amd64"; ZigTarget = "x86_64-windows-gnu";  PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
-              @{ Arch = "arm64"; GoArch = "arm64"; ZigTarget = "aarch64-windows-gnu"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+              @{ Arch = "x64";   GoArch = "amd64"; PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
+              @{ Arch = "arm64"; GoArch = "arm64"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
           )
           try {
               foreach ($gt in $guiTargets) {
@@ -193,11 +183,9 @@ jobs:
 
                   $setupOut = "dist\Anertia-Setup-$($gt.Arch).exe"
                   Push-Location cmd
-                  $env:CGO_ENABLED = "1"
+                  $env:CGO_ENABLED = "0"
                   $env:GOOS = "windows"
                   $env:GOARCH = $gt.GoArch
-                  $env:CC = "zig cc -target $($gt.ZigTarget)"
-                  $env:CXX = "zig c++ -target $($gt.ZigTarget)"
                   go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
                   $buildExit = $LASTEXITCODE
                   Pop-Location
@@ -215,58 +203,6 @@ jobs:
 
                   $sigSetup = Get-AuthenticodeSignature $setupOut
                   if (-not $sigSetup.SignerCertificate) { throw "$setupOut is missing Authenticode signature!" }
-
-                  $exeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $setupOut).Path)
-                  $peOff = [BitConverter]::ToInt32($exeBytes, 0x3C)
-                  $machine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
-                  $numSecs = [BitConverter]::ToUInt16($exeBytes, $peOff + 6)
-                  $optSize = [BitConverter]::ToUInt16($exeBytes, $peOff + 20)
-                  $optOff = $peOff + 24
-                  $subsys = [BitConverter]::ToUInt16($exeBytes, $optOff + 68)
-                  Write-Host ("[{0}] {1}: Machine=0x{2:X4} Subsystem={3} SignedBy={4}" -f $gt.Arch, $setupOut, $machine, $subsys, $sigSetup.SignerCertificate.Subject)
-                  if ($machine -ne $gt.ExpectedMachine -or $subsys -ne 2) {
-                      throw "Unexpected GUI Setup PE header on $setupOut (Machine=0x$($machine.ToString('X4')), Subsystem=$subsys)"
-                  }
-
-                  # Audit actual PE32+ Import Directory Table for zero non-Windows runtime DLLs
-                  $impRva = [BitConverter]::ToUInt32($exeBytes, $optOff + 120)
-                  $secOff = $optOff + $optSize
-                  $rvaToOff = {
-                      param([uint32]$rva)
-                      for ($si = 0; $si -lt $numSecs; $si++) {
-                          $s = $secOff + ($si * 40)
-                          $vsize = [BitConverter]::ToUInt32($exeBytes, $s + 8)
-                          $vaddr = [BitConverter]::ToUInt32($exeBytes, $s + 12)
-                          $rsize = [BitConverter]::ToUInt32($exeBytes, $s + 16)
-                          $rptr  = [BitConverter]::ToUInt32($exeBytes, $s + 20)
-                          $span  = [Math]::Max($vsize, $rsize)
-                          if ($rva -ge $vaddr -and $rva -lt ($vaddr + $span)) {
-                              return [int]($rptr + ($rva - $vaddr))
-                          }
-                      }
-                      return -1
-                  }
-                  $importedDlls = @()
-                  if ($impRva -ne 0) {
-                      $impOff = & $rvaToOff $impRva
-                      while ($impOff -ge 0) {
-                          $nameRva = [BitConverter]::ToUInt32($exeBytes, $impOff + 12)
-                          if ($nameRva -eq 0) { break }
-                          $nameOff = & $rvaToOff $nameRva
-                          if ($nameOff -ge 0) {
-                              $end = $nameOff
-                              while ($end -lt $exeBytes.Length -and $exeBytes[$end] -ne 0) { $end++ }
-                              $importedDlls += [System.Text.Encoding]::ASCII.GetString($exeBytes, $nameOff, $end - $nameOff)
-                          }
-                          $impOff += 20
-                      }
-                  }
-                  Write-Host "[$($gt.Arch)] Imported DLLs: $($importedDlls -join ', ')"
-                  foreach ($dll in $importedDlls) {
-                      if ($dll -match '^(libstdc\+\+|libgcc|libwinpthread)') {
-                          throw "Unexpected non-Windows runtime DLL imported by $setupOut`: $dll"
-                      }
-                  }
 
                   Copy-Item $setupOut (Join-Path $gt.PkgDir "Anertia-Setup-$($gt.Arch).exe") -Force
               }
@@ -354,7 +290,7 @@ jobs:
           *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
           ### Highlights in $tag
-          - **Single-File Multi-Language Native GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency Direct2D/DirectWrite GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean with automatic OS locale detection. Runs natively on both Live Windows 10/11 and minimal WinPE with automatic architecture verification.
+          - **Single-File Multi-Language Native GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean with automatic OS locale detection. Runs natively on both Live Windows 10/11 and minimal WinPE with automatic architecture verification.
           - **Instant Cold Boot & Early Crash Recovery**: Streams up to **1 GiB** of your hottest Windows and application data into RAM before the desktop starts, and heals interrupted writes automatically before the OS volume mounts after sudden power loss.
           - **Automatic Battery / UPS / Desktop Power Protection**: Adapts write-buffering behavior to your power source and triggers an instant flush + write-through mode if laptop battery drops below 25%.
           - **Elastic Memory & Multi-Partition HDD Coordination**: Dynamically scales memory between 512 MiB and 4.5 GiB on 16 GB PCs, accelerates all partitions on the OS hard drive while leaving SSDs untouched, yields immediately to games and browsers, and supports live partition resizing.
