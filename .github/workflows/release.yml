@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.1)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -24,12 +24,16 @@ jobs:
         with:
           go-version: '1.22'
           cache: false
-      - name: Run C11 Core ASan/UBSan Suite
+      - name: Run C11 Core ASan/UBSan Suite & Physics Benchmark Compile Check
         run: |
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
             -o /tmp/test_anertia
           /tmp/test_anertia
+          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
+            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
+            -lm -o /tmp/bench_hdd_physics
+          rm -f /tmp/test_anertia /tmp/bench_hdd_physics
       - name: Run Go Tests & Windows Cross-Compile Vet
         working-directory: cmd
         run: |
@@ -38,7 +42,7 @@ jobs:
           GOOS=windows GOARCH=arm64 go vet ./...
 
   build-and-release:
-    name: Build WDK x64 & ARM64 Packages & Publish GitHub Release
+    name: Build WDK x64 & ARM64 Packages, GUI Installers & Publish GitHub Release
     needs: verify-core
     runs-on: windows-latest
     steps:
@@ -113,72 +117,159 @@ jobs:
           .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion "${{ steps.meta.outputs.ver }}" -PfxPath $pfxPath -PfxPassword "$env:SIGN_PFX_PASSWORD"
           .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion "${{ steps.meta.outputs.ver }}" -PfxPath $pfxPath -PfxPassword "$env:SIGN_PFX_PASSWORD"
 
-      - name: Build Go CLI & SCM Service (windows/amd64 & windows/arm64)
+          if ($pfxPath -and (Test-Path $pfxPath)) {
+              $pfxCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, "$env:SIGN_PFX_PASSWORD")
+              $derBytes = $pfxCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+              foreach ($d in @("dist\package-x64", "dist\package-arm64")) {
+                  if (-not (Test-Path (Join-Path $d "AnertiaTest.cer"))) {
+                      [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $d).Path "AnertiaTest.cer"), $derBytes)
+                  }
+              }
+          }
+
+      - name: Build Go CLI, SCM Service & Self-Contained Signed GUI Installers (x64 & ARM64)
         shell: pwsh
+        env:
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
+          $env:CGO_ENABLED = "0"
           Push-Location cmd
           $env:GOOS = "windows"
 
           $env:GOARCH = "amd64"
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (x64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (x64) failed" }
 
           $env:GOARCH = "arm64"
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-ctl.exe .\anertia-ctl
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (arm64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
-
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (arm64) failed" }
           Pop-Location
+
+          $hostToolArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+          $signtoolExe = (Get-ChildItem -Path packages -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\$hostToolArch\\" } | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $signtoolExe) {
+              $winKits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+              $signtoolExe = (Get-ChildItem -Path $winKits -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "\\$hostToolArch\\|\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          }
+          if (-not $signtoolExe) { throw "signtool.exe not found!" }
+
+          $pfxPath = "build\release_cert.pfx"
+          $payloadDir = "cmd\anertia-gui\payload"
+          $guiTargets = @(
+              @{ Arch = "x64";   GoArch = "amd64"; PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
+              @{ Arch = "arm64"; GoArch = "arm64"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+          )
+          try {
+              foreach ($gt in $guiTargets) {
+                  New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+                  Get-ChildItem $payloadDir -File -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -notin @("stub.txt", ".keep") } |
+                      Remove-Item -Force
+
+                  foreach ($fn in @("anertia.sys", "anertia.inf", "anertia.cat", "AnertiaTest.cer", "anertia-ctl.exe", "anertia-svc.exe")) {
+                      Copy-Item (Join-Path $gt.PkgDir $fn) (Join-Path $payloadDir $fn) -Force
+                  }
+
+                  $setupOut = "dist\Anertia-Setup-$($gt.Arch).exe"
+                  Push-Location cmd
+                  $env:CGO_ENABLED = "0"
+                  $env:GOOS = "windows"
+                  $env:GOARCH = $gt.GoArch
+                  go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
+                  $buildExit = $LASTEXITCODE
+                  Pop-Location
+                  if ($buildExit -ne 0) { throw "go build Anertia-Setup-$($gt.Arch).exe failed (exit $buildExit)" }
+
+                  if (Test-Path $pfxPath) {
+                      $signArgs = @("sign", "/v", "/fd", "SHA256", "/f", $pfxPath)
+                      if ($env:SIGN_PFX_PASSWORD) { $signArgs += @("/p", $env:SIGN_PFX_PASSWORD) }
+                      & $signtoolExe @signArgs $setupOut
+                  } else {
+                      $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path (Join-Path $gt.PkgDir "AnertiaTest.cer")).Path)
+                      & $signtoolExe sign /v /s My /sha1 $certObj.Thumbprint /fd SHA256 $setupOut
+                  }
+                  if ($LASTEXITCODE -ne 0) { throw "SignTool failed on $setupOut" }
+
+                  $sigSetup = Get-AuthenticodeSignature $setupOut
+                  if (-not $sigSetup.SignerCertificate) { throw "$setupOut is missing Authenticode signature!" }
+
+                  Copy-Item $setupOut (Join-Path $gt.PkgDir "Anertia-Setup-$($gt.Arch).exe") -Force
+              }
+          } finally {
+              Get-ChildItem $payloadDir -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -notin @("stub.txt", ".keep") } |
+                  Remove-Item -Force
+          }
 
       - name: Package Release ZIPs & Checksums (x64 & ARM64)
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $scriptFiles = @(Get-ChildItem scripts -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.cmd', '.ps1') })
           foreach ($dir in @("dist\package-x64", "dist\package-arm64")) {
-              Copy-Item scripts\*.cmd $dir\
-              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\
+              foreach ($sf in $scriptFiles) {
+                  Copy-Item $sf.FullName $dir\ -Force
+              }
+              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\ -Force
           }
-          $zipX64   = "Anertia-$tag-win64-pe.zip"
-          $zipArm64 = "Anertia-$tag-win-arm64-pe.zip"
+          $zipX64   = "Anertia-$tag-win-x64.zip"
+          $zipArm64 = "Anertia-$tag-win-arm64.zip"
           Compress-Archive -Path dist\package-x64\* -DestinationPath "dist\$zipX64" -Force
           Compress-Archive -Path dist\package-arm64\* -DestinationPath "dist\$zipArm64" -Force
           Copy-Item "dist\$zipX64" "dist\Anertia-win64-pe.zip" -Force
           Copy-Item "dist\$zipArm64" "dist\Anertia-win-arm64-pe.zip" -Force
 
+          $releaseFiles = @(
+              "dist\Anertia-Setup-x64.exe",
+              "dist\Anertia-Setup-arm64.exe",
+              "dist\$zipX64",
+              "dist\$zipArm64",
+              "dist\Anertia-win64-pe.zip",
+              "dist\Anertia-win-arm64-pe.zip"
+          )
           $hashes = @()
-          foreach ($f in @("dist\$zipX64", "dist\$zipArm64", "dist\Anertia-win64-pe.zip", "dist\Anertia-win-arm64-pe.zip")) {
+          foreach ($f in $releaseFiles) {
               $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
               $hashes += "$h  $(Split-Path $f -Leaf)"
           }
           $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
           Get-Content "dist\SHA256SUMS.txt"
 
-      - name: Upload Signed x64 Driver & WinPE Bundle Artifact
+      - name: Upload Signed x64 Driver, GUI Setup & WinPE Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Anertia-win64-pe
           path: |
+            dist/Anertia-Setup-x64.exe
             dist/Anertia-win64-pe.zip
+            dist/package-x64/Anertia-Setup-x64.exe
             dist/package-x64/anertia.sys
             dist/package-x64/anertia.inf
             dist/package-x64/anertia.cat
             dist/package-x64/AnertiaTest.cer
             dist/package-x64/anertia-ctl.exe
             dist/package-x64/anertia-svc.exe
-            dist/package-x64/*.cmd
 
-      - name: Upload Signed ARM64 Driver & WinPE Bundle Artifact
+      - name: Upload Signed ARM64 Driver, GUI Setup & WinPE Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Anertia-win-arm64-pe
           path: |
+            dist/Anertia-Setup-arm64.exe
             dist/Anertia-win-arm64-pe.zip
+            dist/package-arm64/Anertia-Setup-arm64.exe
             dist/package-arm64/anertia.sys
             dist/package-arm64/anertia.inf
             dist/package-arm64/anertia.cat
             dist/package-arm64/AnertiaTest.cer
             dist/package-arm64/anertia-ctl.exe
             dist/package-arm64/anertia-svc.exe
-            dist/package-arm64/*.cmd
 
       - name: Publish GitHub Release
         env:
@@ -186,18 +277,34 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $zipX64   = "dist\Anertia-$tag-win64-pe.zip"
-          $zipArm64 = "dist\Anertia-$tag-win-arm64-pe.zip"
+          $zipX64   = "dist\Anertia-$tag-win-x64.zip"
+          $zipArm64 = "dist\Anertia-$tag-win-arm64.zip"
           $notes = @"
-          ## Anertia $tag — Open-Source Mechanical HDD Accelerator for Windows 10 & Windows 11 (x64 & ARM64)
+          ## Anertia $tag — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE (x64 & ARM64)
 
-          ### Highlights
-          - **Native x64 & ARM64 Boot-Start Volume Upper Filter (`anertia.sys`)**: Automatically detects mechanical rotational HDDs (`IncursSeekPenalty`) while leaving SSDs/NVMe on zero-overhead pass-through.
-          - **Elastic RAM ARC Cache (16 GB RAM Optimized)**: Dynamically scales between 512 MiB and 4.5 GiB and yields immediately under Windows `LowMemoryCondition`.
-          - **Zero-RMW Defer-Write + LBA Elevator Sweeper + Outermost-Track Pinned L2 CoW Write-Log**: Relocates & cluster-locks (`MARK_HANDLE_PROTECT_CLUSTERS`) sequential outer-track CoW segments with CRC32C crash recovery and automatic `IRP_MJ_CLEANUP` destage protection.
-          - **Persistent Outer-Track HotPack Cold-Boot Cache (`ANERHOT1`)**: Packs hottest `T2` OS/app blocks sequentially on shutdown and streams them back at ~200 MB/s on cold boot (guarded by NTFS `$Boot`/`$Mft` offline-modification fingerprint).
-          - **WinPE Offline Injection Ready**: Run `Anertia-PE.cmd` or `DISM /Image:C:\ /Add-Driver` immediately after applying `install.wim`!
+          *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
-          > **Note on Driver Signing**: Release builds are signed with the bundled `AnertiaTest.cer` test certificate unless an EV/WHQL certificate is supplied via repository secrets. `Anertia-PE.cmd` and `Anertia-Install.cmd` automatically install the certificate and enable `testsigning` (requires Secure Boot disabled).
+          ### Highlights in $tag
+          - **Single-File Native Win32 & WinPE GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Pure-Go (`CGO_ENABLED=0`) Swiss Minimalist GDI interface with zero `.NET`/WebView2 dependency. Runs natively in both Live Windows 10/11 and minimal `X:\Windows` WinPE with automatic WinPE mode selection and `ntoskrnl.exe` architecture (`x64` vs `ARM64`) mismatch protection.
+          - **Boot-Start Phase-0 Pre-NTFS CoW Crash Replay & Early HotPack Preload**: Replays uncommitted `ANERCOW1`/`ANERSEG1` write-log segments back to home LBAs **synchronously before `ntfs.sys` mounts `C:`** (`EARLY_COW_REPLAYED`) and streams up to **1 GiB** of `ANERHOT1` HotPack blocks into RAM `T2` **~10s before `services.exe` starts** (`EARLY_HOTPACK_LOADED`).
+          - **Battery / UPS Power-Aware Adaptive Defer-Write**: Kernel-mode `ZwPowerInformation(SystemBatteryState)` watcher dynamically switches across `15,000 ms` coalescing on AC/UPS (`POWER_BATTERY_OK`), `3,000 ms` + sequential CoW flush commit on unbacked desktops (`POWER_SAFE_DESKTOP`), and instant dirty flush + `0 ms` Write-Through under low battery (`< 25%` DC, `POWER_LOW_BATTERY_WT`).
+          - **System-Disk Multi-Partition Scope, Per-Spindle Actuator Coordinator & Online Resize**: Accelerates all `>= 4 GiB` single-disk partitions (`C:`, `D:`, ...) on the OS boot spindle with automatic ARC RAM budget rebalancing (`512 MiB – 4.5 GiB`), cross-partition foreground read preemption, serialized background LBA elevator sweeps, and seamless online `diskpart extend` / `shrink`.
+          - **Outermost-Track Pinned Containers & Adaptive 1 GiB HotPack**: Relocates fragmented containers (`anertia_cow.bin`, `anertia_hotpack.bin`) toward LCN 0 (`FSCTL_GET_VOLUME_BITMAP` + `FSCTL_MOVE_FILE`), pins clusters exclusively via `FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS)` (`COW-PINNED`), auto-detaches safely on `IRP_MJ_CLEANUP`, and scales HotPack up to `1024 MiB` on >= 16 GB RAM PCs.
+
+          ### Downloads
+          - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 10/11 & WinPE (**x64 / AMD64**)
+          - **`Anertia-Setup-arm64.exe`** — Standalone 1-click GUI Installer for Windows 11 & WinPE (**ARM64**)
+          - **`Anertia-$tag-win-x64.zip`** (`Anertia-win64-pe.zip`) — Full x64 Driver (`anertia.sys`) + GUI + CLI (`anertia-ctl.exe`) + Service (`anertia-svc.exe`) bundle
+          - **`Anertia-$tag-win-arm64.zip`** (`Anertia-win-arm64-pe.zip`) — Full ARM64 Driver (`anertia.sys`) + GUI + CLI (`anertia-ctl.exe`) + Service (`anertia-svc.exe`) bundle
+
+          > **Note on Driver Signing**: Community builds are Authenticode-signed with the bundled `AnertiaTest.cer` (`Anertia Test Root CA`) test certificate unless an EV/WHQL certificate is supplied via repository secrets. `Anertia-Setup-*.exe` automatically installs the certificate and enables `testsigning` (requires Secure Boot disabled).
           "@
-          gh release create $tag $zipX64 $zipArm64 "dist\Anertia-win64-pe.zip" "dist\Anertia-win-arm64-pe.zip" "dist\SHA256SUMS.txt" --title "Anertia $tag" --notes $notes --latest
+          gh release create $tag `
+              "dist\Anertia-Setup-x64.exe" `
+              "dist\Anertia-Setup-arm64.exe" `
+              $zipX64 `
+              $zipArm64 `
+              "dist\Anertia-win64-pe.zip" `
+              "dist\Anertia-win-arm64-pe.zip" `
+              "dist\SHA256SUMS.txt" `
+              --title "Anertia $tag" --notes $notes --latest

@@ -11,17 +11,79 @@ import (
 	"time"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
+	"github.com/AotianNeo/Anertia/internal/peinject"
 )
+
+func isSystemBootVolume(vol ioctl.VolumeInfo, driveLetter string) bool {
+	return (vol.Flags&ioctl.VolFlagSystemBoot) != 0 || strings.EqualFold(driveLetter, "C:")
+}
 
 const (
 	DefaultCowSizeMB     = 256
 	DefaultHotPackSizeMB = 256
+	MaxAutoHotPackSizeMB = 1024
+	MaxAutoCowSizeMB     = 512
 	MinBackingSizeMB     = 8
 	StateSubDir          = `ProgramData\Anertia`
 	CowFileName          = "anertia_cow.bin"
 	HotPackFileName      = "anertia_hotpack.bin"
 	ServiceName          = "AnertiaSvc"
 )
+
+// ComputeAdaptiveBackingSizes scales HotPack and CoW backing container sizes based on physical RAM
+// and available OS-volume disk space:
+//   - >= 14 GiB RAM and >= 25 GiB free: HotPack = 1024 MiB (1 GiB), CoW = 512 MiB
+//   - >= 7.5 GiB RAM and >= 15 GiB free: HotPack = 512 MiB, CoW = 256 MiB
+//   - Otherwise / constrained disk: HotPack = 256 MiB, CoW = 256 MiB
+func ComputeAdaptiveBackingSizes(ramBytes uint64, freeDiskBytes uint64) (hotPackMB uint32, cowMB uint32) {
+	const gib = uint64(1024 * 1024 * 1024)
+	const ram14GiB = 14 * gib
+	const ram7_5GiB = (15 * gib) / 2
+	const free25GiB = 25 * gib
+	const free15GiB = 15 * gib
+
+	if ramBytes >= ram14GiB && freeDiskBytes >= free25GiB {
+		return MaxAutoHotPackSizeMB, MaxAutoCowSizeMB
+	}
+	if ramBytes >= ram7_5GiB && freeDiskBytes >= free15GiB {
+		return 512, DefaultCowSizeMB
+	}
+	return DefaultHotPackSizeMB, DefaultCowSizeMB
+}
+
+func resolveHostAndDiskCapacity(c *ioctl.Client, drive string) (ramBytes uint64, effectiveFreeBytes uint64) {
+	if c != nil {
+		if gs, err := c.GetGlobalStatus(); err == nil && gs.TotalPhysicalRamBytes > 0 {
+			ramBytes = gs.TotalPhysicalRamBytes
+		}
+	}
+	if ramBytes == 0 {
+		ramBytes = queryHostPhysicalRAMBytes()
+	}
+	if freeB, ferr := queryDriveFreeBytes(drive); ferr == nil {
+		effectiveFreeBytes = freeB
+		// Credit already-allocated Anertia backing files so size checks are hysteresis-free
+		dir := DataDirForDrive(drive)
+		for _, name := range []string{CowFileName, HotPackFileName} {
+			if st, serr := os.Stat(filepath.Join(dir, name)); serr == nil && st.Size() > 0 {
+				effectiveFreeBytes += uint64(st.Size())
+			}
+		}
+	}
+	return ramBytes, effectiveFreeBytes
+}
+
+func AutoHotPackSizeMB(c *ioctl.Client, drive string) uint32 {
+	ramB, freeB := resolveHostAndDiskCapacity(c, drive)
+	hp, _ := ComputeAdaptiveBackingSizes(ramB, freeB)
+	return hp
+}
+
+func AutoCowSizeMB(c *ioctl.Client, drive string) uint32 {
+	ramB, freeB := resolveHostAndDiskCapacity(c, drive)
+	_, cow := ComputeAdaptiveBackingSizes(ramB, freeB)
+	return cow
+}
 
 // DriveOuterStatus reports physical outer-track LBA/LCN placement and lock state for both backing files.
 type DriveOuterStatus struct {
@@ -191,6 +253,32 @@ func AttachLockedCowForDrive(
 	}
 
 	cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
+	if sizeMB == 0 {
+		autoMB := AutoCowSizeMB(c, dinfo.DriveLetter)
+		if st, serr := os.Stat(cowPath); serr == nil &&
+			st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
+			(st.Size()%4096) == 0 {
+			if st.Size() >= int64(autoMB)*1024*1024 {
+				sizeMB = uint32(st.Size() / (1024 * 1024))
+			} else {
+				// Recover & destage any dirty crash journal from the smaller container before upgrading its size!
+				if !forceFormat {
+					if oldExt, qerr := ioctl.QueryFilePhysicalExtents(cowPath, dinfo.BytesPerCluster); qerr == nil {
+						var recReq ioctl.CowAttachRequest
+						recReq.VolumeID = vol.VolumeID
+						recReq.ExtentCount = uint32(len(oldExt))
+						copy(recReq.Extents[:], oldExt)
+						if c.AttachCowLog(recReq) == nil {
+							_ = c.DetachCowLog(vol.VolumeID, true)
+						}
+					}
+				}
+				sizeMB = autoMB
+			}
+		} else {
+			sizeMB = autoMB
+		}
+	}
 	created, err := EnsurePreallocatedFile(cowPath, sizeMB)
 	if err != nil {
 		return nil, err
@@ -222,29 +310,46 @@ func AttachLockedCowForDrive(
 		_ = locked.Close()
 		return nil, err
 	}
+	if isSystemBootVolume(vol, dinfo.DriveLetter) {
+		if len(locked.Metrics.Extents) == 1 {
+			_ = peinject.ArmBootPhase0Cow(
+				vol.VolumeBytes,
+				dinfo.NtfsSerialNumber,
+				locked.Metrics.Extents[0].StartByteOffset,
+				locked.Metrics.Extents[0].LengthBytes,
+			)
+		} else {
+			_ = peinject.DisarmBootPhase0Cow()
+		}
+	}
 	return locked, nil
 }
 
-// PrepareAndLockHotPackForDrive ensures anertia_hotpack.bin exists (preserving any previously sealed
-// cold-boot HotPack without overwriting!), relocates it to the outermost contiguous LCN, and pins its
-// clusters with dwShareMode=0 + FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS).
-func PrepareAndLockHotPackForDrive(drive string, defaultSizeMB uint32) (*ioctl.LockedClusterFile, bool, error) {
+// PrepareAndLockHotPackForDrive ensures anertia_hotpack.bin is sized to targetSizeMB (using
+// AutoHotPackSizeMB when targetSizeMB == 0, seamlessly upgrading an undersized 256 MiB container
+// when free space permits), ensures single-extent outer-zone contiguity, and pins its clusters
+// with dwShareMode=0 + FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS).
+func PrepareAndLockHotPackForDrive(c *ioctl.Client, drive string, targetSizeMB uint32) (*ioctl.LockedClusterFile, bool, error) {
 	dinfo, err := ioctl.QueryDriveDiskInfo(drive)
 	if err != nil {
 		return nil, false, err
 	}
-	if defaultSizeMB < MinBackingSizeMB {
-		defaultSizeMB = DefaultHotPackSizeMB
+	if targetSizeMB == 0 {
+		targetSizeMB = AutoHotPackSizeMB(c, dinfo.DriveLetter)
+	}
+	if targetSizeMB < MinBackingSizeMB {
+		targetSizeMB = DefaultHotPackSizeMB
 	}
 	hpPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), HotPackFileName)
 
 	existedValid := false
+	wantBytes := int64(targetSizeMB) * 1024 * 1024
 	if st, serr := os.Stat(hpPath); serr == nil &&
-		st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
+		st.Size() >= wantBytes &&
 		(st.Size()%4096) == 0 {
 		existedValid = true
 	} else {
-		if _, err := EnsurePreallocatedFile(hpPath, defaultSizeMB); err != nil {
+		if _, err := EnsurePreallocatedFile(hpPath, targetSizeMB); err != nil {
 			return nil, false, err
 		}
 	}
@@ -259,6 +364,19 @@ func PrepareAndLockHotPackForDrive(drive string, defaultSizeMB uint32) (*ioctl.L
 	}
 	locked.Metrics.Relocated = relocMetrics.Relocated
 	locked.Metrics.RelocateNote = relocMetrics.RelocateNote
+	if !existedValid {
+		// Newly created or resized zeroed container does not hold a sealed ANERHOT1 header yet
+		_ = peinject.DisarmBootPhase0HotPack()
+	} else if relocMetrics.Relocated && len(locked.Metrics.Extents) == 1 && c != nil {
+		if vol, _, merr := MatchVolumeForDrive(c, dinfo.DriveLetter); merr == nil && isSystemBootVolume(vol, dinfo.DriveLetter) {
+			_ = peinject.ArmBootPhase0HotPack(
+				vol.VolumeBytes,
+				dinfo.NtfsSerialNumber,
+				locked.Metrics.Extents[0].StartByteOffset,
+				locked.Metrics.Extents[0].LengthBytes,
+			)
+		}
+	}
 	return locked, existedValid, nil
 }
 
@@ -277,6 +395,32 @@ func AttachCowDirectForDrive(c *ioctl.Client, drive string, sizeMB uint32, force
 		_ = c.DetachCowLog(vol.VolumeID, true)
 	}
 	cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
+	if sizeMB == 0 {
+		autoMB := AutoCowSizeMB(c, dinfo.DriveLetter)
+		if st, serr := os.Stat(cowPath); serr == nil &&
+			st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
+			(st.Size()%4096) == 0 {
+			if st.Size() >= int64(autoMB)*1024*1024 {
+				sizeMB = uint32(st.Size() / (1024 * 1024))
+			} else {
+				// Recover & destage any dirty crash journal from the smaller container before upgrading its size!
+				if !forceFormat {
+					if oldExt, qerr := ioctl.QueryFilePhysicalExtents(cowPath, dinfo.BytesPerCluster); qerr == nil {
+						var recReq ioctl.CowAttachRequest
+						recReq.VolumeID = vol.VolumeID
+						recReq.ExtentCount = uint32(len(oldExt))
+						copy(recReq.Extents[:], oldExt)
+						if c.AttachCowLog(recReq) == nil {
+							_ = c.DetachCowLog(vol.VolumeID, true)
+						}
+					}
+				}
+				sizeMB = autoMB
+			}
+		} else {
+			sizeMB = autoMB
+		}
+	}
 	created, err := EnsurePreallocatedFile(cowPath, sizeMB)
 	if err != nil {
 		return ioctl.OuterTrackMetrics{}, err
@@ -294,6 +438,18 @@ func AttachCowDirectForDrive(c *ioctl.Client, drive string, sizeMB uint32, force
 	copy(req.Extents[:], metrics.Extents)
 	if err := c.AttachCowLog(req); err != nil {
 		return metrics, err
+	}
+	if isSystemBootVolume(vol, dinfo.DriveLetter) {
+		if len(metrics.Extents) == 1 {
+			_ = peinject.ArmBootPhase0Cow(
+				vol.VolumeBytes,
+				dinfo.NtfsSerialNumber,
+				metrics.Extents[0].StartByteOffset,
+				metrics.Extents[0].LengthBytes,
+			)
+		} else {
+			_ = peinject.DisarmBootPhase0Cow()
+		}
 	}
 	return metrics, nil
 }
@@ -317,6 +473,9 @@ func EnableCowForDrive(
 		return ioctl.OuterTrackMetrics{}, false, fmt.Errorf("drive %s is not an active cached HDD volume (SSD pass-through)", dinfo.DriveLetter)
 	}
 
+	if sizeMB == 0 {
+		sizeMB = AutoCowSizeMB(c, dinfo.DriveLetter)
+	}
 	if !attachDirect && IsServiceInstalled(ServiceName) {
 		_ = StopServiceAndWait(ServiceName, 15*time.Second)
 		if vNow, _, merr := MatchVolumeForDrive(c, dinfo.DriveLetter); merr == nil && (vNow.Flags&ioctl.VolFlagCowLogAttached) != 0 {
@@ -390,6 +549,9 @@ func SaveHotPackForDrive(c *ioctl.Client, drive string, sizeMB uint32, forceOute
 	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
 		return ioctl.HotPackResponse{}, ioctl.OuterTrackMetrics{}, fmt.Errorf("drive %s is not an active cached HDD volume", dinfo.DriveLetter)
 	}
+	if sizeMB == 0 {
+		sizeMB = AutoHotPackSizeMB(c, dinfo.DriveLetter)
+	}
 	if sizeMB < MinBackingSizeMB {
 		sizeMB = MinBackingSizeMB
 	}
@@ -413,13 +575,23 @@ func SaveHotPackForDrive(c *ioctl.Client, drive string, sizeMB uint32, forceOute
 	}
 	req := buildHotPackRequest(vol, dinfo, useExtents)
 	resp, err := c.HotPackSave(req)
+	if err == nil && isSystemBootVolume(vol, dinfo.DriveLetter) {
+		if resp.BlocksProcessed > 0 && len(useExtents) == 1 {
+			_ = peinject.ArmBootPhase0HotPack(
+				vol.VolumeBytes,
+				dinfo.NtfsSerialNumber,
+				useExtents[0].StartByteOffset,
+				useExtents[0].LengthBytes,
+			)
+		}
+	}
 	return resp, metrics, err
 }
 
 // SaveHotPackLocked seals the current L1 hot working set directly into an already-locked HotPack file.
 func SaveHotPackLocked(c *ioctl.Client, drive string, locked *ioctl.LockedClusterFile) (ioctl.HotPackResponse, error) {
 	if locked == nil || len(locked.Metrics.Extents) == 0 {
-		resp, _, err := SaveHotPackForDrive(c, drive, DefaultHotPackSizeMB, false)
+		resp, _, err := SaveHotPackForDrive(c, drive, 0, false)
 		return resp, err
 	}
 	vol, dinfo, err := MatchVolumeForDrive(c, drive)
@@ -430,7 +602,18 @@ func SaveHotPackLocked(c *ioctl.Client, drive string, locked *ioctl.LockedCluste
 		return ioctl.HotPackResponse{}, fmt.Errorf("drive %s is not an active cached HDD volume", dinfo.DriveLetter)
 	}
 	req := buildHotPackRequest(vol, dinfo, locked.Metrics.Extents)
-	return c.HotPackSave(req)
+	resp, err := c.HotPackSave(req)
+	if err == nil && isSystemBootVolume(vol, dinfo.DriveLetter) {
+		if resp.BlocksProcessed > 0 && len(locked.Metrics.Extents) == 1 {
+			_ = peinject.ArmBootPhase0HotPack(
+				vol.VolumeBytes,
+				dinfo.NtfsSerialNumber,
+				locked.Metrics.Extents[0].StartByteOffset,
+				locked.Metrics.Extents[0].LengthBytes,
+			)
+		}
+	}
+	return resp, err
 }
 
 func LoadHotPackForDrive(c *ioctl.Client, drive string) (ioctl.HotPackResponse, error) {
@@ -516,7 +699,7 @@ func SaveBootTraceFile(path string, blocks []uint64) error {
 		return err
 	}
 	buf := make([]byte, 8+len(blocks)*8)
-	copy(buf[0:4], "ICBT")
+	copy(buf[0:4], "ANBT")
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(blocks)))
 	for i, b := range blocks {
 		binary.LittleEndian.PutUint64(buf[8+i*8:16+i*8], b)
@@ -530,7 +713,7 @@ func LoadBootTraceFile(path string) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < 8 || string(raw[0:4]) != "ICBT" {
+	if len(raw) < 8 || string(raw[0:4]) != "ANBT" {
 		return nil, fmt.Errorf("invalid boot trace header")
 	}
 	n := binary.LittleEndian.Uint32(raw[4:8])

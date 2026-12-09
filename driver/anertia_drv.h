@@ -39,14 +39,44 @@ C_ASSERT(sizeof(IC_VOLUME_INFO) == 176);
 C_ASSERT(sizeof(IC_COW_ATTACH_REQUEST) == 1048);
 C_ASSERT(sizeof(IC_HOTPACK_REQUEST) == 1072);
 
-#define IC_DEV_MAGIC_CTRL   0x43544349u /* 'ICTC' */
-#define IC_DEV_MAGIC_VOL    0x564F4349u /* 'ICOV' */
-#define IC_DRV_POOL_TAG     'DCrI'
+#define IC_DEV_MAGIC_CTRL   0x43544E41u /* 'ANTC' */
+#define IC_DEV_MAGIC_VOL    0x564F4E41u /* 'ANOV' */
+#define IC_DRV_POOL_TAG     'tEnA'
+
+/* Per-spindle physical actuator coordination slots (indexed by DiskNumber & 15) */
+#define IC_SPINDLE_SLOTS    16u
+#define IC_SPINDLE_MASK     (IC_SPINDLE_SLOTS - 1u)
 
 /* Default registry parameter values */
 #define IC_DEFAULT_DEFER_MS       15000u
+#define IC_SAFE_DESKTOP_DEFER_MS  3000u
 #define IC_MIN_VOLUME_BYTES       (4ULL * 1024ULL * 1024ULL * 1024ULL) /* Skip tiny ESP/MSR/WinRE < 4 GiB */
+#define IC_MIN_BOOT_EXTENT_BYTES  (8ULL * 1024ULL * 1024ULL)            /* Minimum 8 MiB Phase-0 backing file */
 #define IC_DEFAULT_BOOT_WINDOW_MS 60000u
+
+/* Power-aware adaptive defer-write tiers */
+typedef enum _IC_POWER_TIER {
+    IC_POWER_TIER_BATTERY_OK     = 1, /* Battery/UPS backed (AC or >=25%) -> 15000 ms defer */
+    IC_POWER_TIER_SAFE_DESKTOP   = 2, /* Unbacked desktop -> 3000 ms defer + safe flush barrier */
+    IC_POWER_TIER_LOW_BATTERY_WT = 3  /* Discharging <25% -> emergency flushed + 0 ms write-through */
+} IC_POWER_TIER;
+
+/* Exact binary mirror of WDK <ntpoapi.h> SYSTEM_BATTERY_STATE for ZwPowerInformation(SystemBatteryState) */
+typedef struct _IC_SYSTEM_BATTERY_STATE {
+    BOOLEAN AcOnLine;
+    BOOLEAN BatteryPresent;
+    BOOLEAN Charging;
+    BOOLEAN Discharging;
+    BOOLEAN Spare1[3];
+    UCHAR   Tag;
+    ULONG   MaxCapacity;
+    ULONG   RemainingCapacity;
+    ULONG   Rate;
+    ULONG   EstimatedTime;
+    ULONG   DefaultAlert1;
+    ULONG   DefaultAlert2;
+} IC_SYSTEM_BATTERY_STATE;
+C_ASSERT(sizeof(IC_SYSTEM_BATTERY_STATE) == 32);
 
 /* Synchronous worker command types (submitted by PnP/Power/Shutdown/IOCTL to volume's PASSIVE_LEVEL thread) */
 typedef enum _IC_CMD_TYPE {
@@ -64,7 +94,8 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_HOTPACK_LOAD,
     IC_CMD_FLUSH_AND_INVALIDATE,
     IC_CMD_RESIZE_VOLUME,
-    IC_CMD_REBALANCE_BUDGET
+    IC_CMD_REBALANCE_BUDGET,
+    IC_CMD_APPLY_POWER_TIER
 } IC_CMD_TYPE;
 
 typedef struct _IC_WORKER_CMD {
@@ -106,6 +137,7 @@ typedef struct _IC_VOLUME_EXT {
     ULONG           VolumeId;
     ULONG           DiskNumber;
     ULONG           PartitionNumber;
+    LONG            SpindleSlot;        /* 0..15 physical disk actuator slot, or -1 if unknown */
     ULONG           SectorSize;
     ULONGLONG       VolumeBytes;
 
@@ -116,6 +148,13 @@ typedef struct _IC_VOLUME_EXT {
     BOOLEAN         IsRotationalHdd;
     BOOLEAN         IsRemovable;
     BOOLEAN         UserCustomMaxRam;
+    BOOLEAN         UserCustomDefer;
+    BOOLEAN         UserCustomHonorFlush;
+    BOOLEAN         Phase0BootChecked;
+    BOOLEAN         EarlyHotPackArmed;
+    volatile LONG   EarlyCowReplayed;
+    volatile LONG   EarlyHotPackLoaded;
+    IC_COW_EXTENT   EarlyHotPackExtent;
     volatile LONG   CachingActive;      /* 1 = intercepted by worker thread, 0 = direct pass-through */
     volatile LONG   Paused;             /* 1 = user paused */
     volatile LONG   LowMemShrunk;       /* 1 = shrunk under memory pressure */
@@ -130,9 +169,11 @@ typedef struct _IC_VOLUME_EXT {
 
     /* Policy & config */
     ULONG           DeferWriteMs;
+    ULONG           UserDeferWriteMs;
     ULONG           MaxRamMb;
     ULONG           MinRamMb;
     BOOLEAN         HonorAppFlush;
+    BOOLEAN         UserHonorAppFlush;
 
     /* Non-paged IRP & control queues processed at PASSIVE_LEVEL by per-volume worker thread */
     KSPIN_LOCK      QueueLock;
@@ -164,14 +205,33 @@ typedef struct _IC_GLOBALS {
     ULONG           RegHonorAppFlush;
     ULONG           RegForceAllDisks;        /* Debug/VM override: bypass !IsRotationalHdd SSD check only */
     ULONG           RegCacheNonSystemDisks;  /* 0 (default) = cache ONLY partitions on SystemDiskNumber */
+    volatile LONG   RegPowerPolicyMode;      /* 0=Auto, 1=ForceAggressive15s, 2=ForceSafeDesktop3s */
+    volatile LONG   RegSimulatePowerTier;    /* 0=Real, 1=SimBatteryOK, 2=SimSafeDesktop, 3=SimLowBatteryWT */
+    volatile LONG   CurrentPowerTier;        /* Active IC_POWER_TIER (1..3) */
+
+    /* Boot-Start Phase-0 persisted system-volume extents (verified against sector-0 NTFS serial!) */
+    ULONGLONG       RegBootVolumeBytes;
+    ULONGLONG       RegBootNtfsSerial;
+    ULONG           RegBootCowArmed;
+    ULONGLONG       RegBootCowOffset;
+    ULONGLONG       RegBootCowLength;
+    ULONG           RegBootHotPackArmed;
+    ULONGLONG       RegBootHotPackOffset;
+    ULONGLONG       RegBootHotPackLength;
+
     volatile LONG   SystemDiskNumber;        /* Physical DiskNumber hosting \SystemRoot (-1 until resolved) */
     KMUTEX          ProbeMutex;              /* Serializes PASSIVE_LEVEL volume activation & system-disk discovery */
+    KMUTEX          PowerMutex;              /* Serializes PASSIVE_LEVEL power-tier transitions & emergency flushes */
 
     FAST_MUTEX      VolumeListLock;
     IC_VOLUME_EXT  *Volumes[IC_MAX_VOLUMES];
     ULONG           NextVolumeId;
     volatile LONG   ActiveHddCount;
     volatile LONG   LowMemoryEvents;
+
+    /* Per-spindle cross-partition actuator coordination (C: + D: sharing one physical head) */
+    volatile LONG   DiskPendingReads[IC_SPINDLE_SLOTS];
+    volatile LONG   DiskBgFlushBusy[IC_SPINDLE_SLOTS];
 
     /* Memory pressure watcher thread */
     KEVENT          MemWatchStopEvent;
@@ -185,6 +245,7 @@ extern IC_GLOBALS g_Ic;
 /* disk_probe.c */
 ULONGLONG IcQueryTotalPhysicalRamBytes(void);
 void      IcLoadRegistryParameters(PUNICODE_STRING RegistryPath);
+void      IcReloadDynamicPowerRegistryParams(void);
 NTSTATUS  IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext);
 void      IcTryResolveAndActivateSystemVolumes(void);
 void      IcRebalanceActiveVolumeBudgets(void);
@@ -211,8 +272,10 @@ NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);
 void      IcStopVolumeWorker(IC_VOLUME_EXT *Ext);
 
 /* mem_watch.c */
-NTSTATUS  IcStartMemoryWatcher(void);
-void      IcStopMemoryWatcher(void);
+IC_POWER_TIER IcQueryEffectivePowerTier(LONG PrevTier);
+void          IcEvaluateAndApplyPowerPolicy(BOOLEAN ForceBroadcast);
+NTSTATUS      IcStartMemoryWatcher(void);
+void          IcStopMemoryWatcher(void);
 
 /* ioctl_api.c */
 NTSTATUS  IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp);

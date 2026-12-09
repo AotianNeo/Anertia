@@ -42,6 +42,13 @@ func TestIoctlCodesAndABISizes(t *testing.T) {
 	if VolFlagSystemDisk != (1 << 11) {
 		t.Fatalf("VolFlagSystemDisk = 0x%x, want 0x%x", VolFlagSystemDisk, 1<<11)
 	}
+	if VolFlagEarlyCowReplayed != (1 << 12) ||
+		VolFlagEarlyHotPackLoaded != (1 << 13) ||
+		VolFlagPowerBatteryOK != (1 << 14) ||
+		VolFlagPowerSafeDesktop != (1 << 15) ||
+		VolFlagPowerLowBatteryWT != (1 << 16) {
+		t.Fatalf("Phase-0 / Power VolFlags mismatch")
+	}
 	if CowAttachAutoDetachOnClose != (1 << 0) {
 		t.Fatalf("CowAttachAutoDetachOnClose = 0x%x, want 0x1", CowAttachAutoDetachOnClose)
 	}

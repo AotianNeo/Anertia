@@ -1,5 +1,40 @@
 #include "anertia_drv.h"
 
+static ic_u32 BuildVolumeFlags(IC_VOLUME_EXT *Ext) {
+    ic_u32 flags = 0;
+    LONG sysDisk = InterlockedCompareExchange(&g_Ic.SystemDiskNumber, 0, 0);
+    LONG pwrTier = InterlockedCompareExchange(&g_Ic.CurrentPowerTier, 0, 0);
+
+    if (Ext->IsRotationalHdd) flags |= IC_VOL_FLAG_ROTATIONAL;
+    if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) flags |= IC_VOL_FLAG_CACHING_ACTIVE;
+    if (Ext->DeferWriteMs > 0) flags |= IC_VOL_FLAG_DEFER_WRITE;
+    if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) flags |= IC_VOL_FLAG_PAUSED;
+    if (InterlockedCompareExchange(&Ext->LowMemShrunk, 0, 0) != 0) flags |= IC_VOL_FLAG_LOW_MEM_SHRINK;
+    if (Ext->CowLog != NULL) flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL, NULL) != NULL) {
+        flags |= IC_VOL_FLAG_COW_PINNED;
+    }
+    if (InterlockedCompareExchange(&Ext->PagingCount, 0, 0) > 0) flags |= IC_VOL_FLAG_HAS_PAGING;
+    if (Ext->HonorAppFlush) flags |= IC_VOL_FLAG_HONOR_APP_FLUSH;
+    if (Ext->IsSystemBoot) flags |= IC_VOL_FLAG_SYSTEM_BOOT;
+    if (Ext->SingleDiskExtent && sysDisk >= 0 && Ext->DiskNumber == (ULONG)sysDisk) {
+        flags |= IC_VOL_FLAG_SYSTEM_DISK;
+    }
+    if (InterlockedCompareExchange(&Ext->EarlyCowReplayed, 0, 0) != 0) {
+        flags |= IC_VOL_FLAG_EARLY_COW_REPLAYED;
+    }
+    if (InterlockedCompareExchange(&Ext->EarlyHotPackLoaded, 0, 0) != 0) {
+        flags |= IC_VOL_FLAG_EARLY_HOTPACK_LOADED;
+    }
+    if (pwrTier == (LONG)IC_POWER_TIER_BATTERY_OK) {
+        flags |= IC_VOL_FLAG_POWER_BATTERY_OK;
+    } else if (pwrTier == (LONG)IC_POWER_TIER_SAFE_DESKTOP) {
+        flags |= IC_VOL_FLAG_POWER_SAFE_DESKTOP;
+    } else if (pwrTier == (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
+        flags |= IC_VOL_FLAG_POWER_LOW_BATTERY_WT;
+    }
+    return flags;
+}
 static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     RtlZeroMemory(Out, sizeof(*Out));
 
@@ -33,25 +68,7 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     Out->defer_write_ms   = Ext->DeferWriteMs;
     Out->max_ram_mb       = Ext->MaxRamMb;
     Out->min_ram_mb       = Ext->MinRamMb;
-
-    ic_u32 flags = 0;
-    LONG sysDisk = InterlockedCompareExchange(&g_Ic.SystemDiskNumber, 0, 0);
-    if (Ext->IsRotationalHdd) flags |= IC_VOL_FLAG_ROTATIONAL;
-    if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) flags |= IC_VOL_FLAG_CACHING_ACTIVE;
-    if (Ext->DeferWriteMs > 0) flags |= IC_VOL_FLAG_DEFER_WRITE;
-    if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) flags |= IC_VOL_FLAG_PAUSED;
-    if (InterlockedCompareExchange(&Ext->LowMemShrunk, 0, 0) != 0) flags |= IC_VOL_FLAG_LOW_MEM_SHRINK;
-    if (Ext->CowLog != NULL) flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
-    if (InterlockedCompareExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL, NULL) != NULL) {
-        flags |= IC_VOL_FLAG_COW_PINNED;
-    }
-    if (InterlockedCompareExchange(&Ext->PagingCount, 0, 0) > 0) flags |= IC_VOL_FLAG_HAS_PAGING;
-    if (Ext->HonorAppFlush) flags |= IC_VOL_FLAG_HONOR_APP_FLUSH;
-    if (Ext->IsSystemBoot) flags |= IC_VOL_FLAG_SYSTEM_BOOT;
-    if (Ext->SingleDiskExtent && sysDisk >= 0 && Ext->DiskNumber == (ULONG)sysDisk) {
-        flags |= IC_VOL_FLAG_SYSTEM_DISK;
-    }
-    Out->flags = flags;
+    Out->flags            = BuildVolumeFlags(Ext);
 
     if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0 && Ext->WorkerThreadObj != NULL) {
         IC_STATS st;
@@ -78,13 +95,11 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
             Out->cow_blocks_destaged     = st.cow_blocks_destaged;
             Out->cow_read_hits           = st.cow_read_hits;
             Out->boot_trace_count        = st.boot_trace_count;
-            if (Ext->CowLog != NULL) Out->flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
-            else Out->flags &= ~IC_VOL_FLAG_COW_LOG_ATTACHED;
-            if (InterlockedCompareExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL, NULL) != NULL) {
-                Out->flags |= IC_VOL_FLAG_COW_PINNED;
-            } else {
-                Out->flags &= ~IC_VOL_FLAG_COW_PINNED;
-            }
+            /* Refresh post-worker-fence fields (EarlyHotPackLoaded, CowPinned, PowerTier deferMs) */
+            Out->defer_write_ms          = Ext->DeferWriteMs;
+            Out->max_ram_mb              = Ext->MaxRamMb;
+            Out->min_ram_mb              = Ext->MinRamMb;
+            Out->flags                   = BuildVolumeFlags(Ext);
         }
     }
 }
@@ -112,9 +127,13 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
 
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
-        InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
-        IcTryResolveAndActivateSystemVolumes();
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
+            IcTryResolveAndActivateSystemVolumes();
+        }
+        if (code == IOCTL_ANERTIA_GET_GLOBAL_STATUS || code == IOCTL_ANERTIA_LIST_VOLUMES) {
+            IcEvaluateAndApplyPowerPolicy(FALSE);
+        }
     }
 
     switch (code) {

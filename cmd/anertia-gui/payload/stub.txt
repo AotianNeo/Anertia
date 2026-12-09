@@ -1,0 +1,1 @@
+Anertia Setup GUI embedded payload staging directory (stub for clean git test builds).

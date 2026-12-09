@@ -12,3 +12,8 @@ packages/
 *.exe
 *.zip
 .DS_Store
+cmd/anertia-gui/payload/*.sys
+cmd/anertia-gui/payload/*.exe
+cmd/anertia-gui/payload/*.cer
+cmd/anertia-gui/payload/*.inf
+cmd/anertia-gui/payload/*.cat

@@ -109,4 +109,7 @@ IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks);
 
 void ic_cow_get_stats(const IC_COW_LOG *log, IC_COW_STATS *out_stats);
 
+/* Returns count of active redirected blocks or entries replayed during crash-recovery open */
+ic_u32 ic_cow_pending_blocks(const IC_COW_LOG *log);
+
 #endif /* ANERTIA_COW_LOG_H */

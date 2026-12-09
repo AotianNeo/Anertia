@@ -20,6 +20,7 @@ var (
 	procRegQueryValueEx = advapi32.NewProc("RegQueryValueExW")
 	procRegSetValueExW  = advapi32.NewProc("RegSetValueExW")
 	procRegDeleteTreeW  = advapi32.NewProc("RegDeleteTreeW")
+	procRegFlushKey     = advapi32.NewProc("RegFlushKey")
 	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
 )
 
@@ -29,11 +30,14 @@ const (
 	keyWrite         = 0x20006
 	keyAllAccess     = 0xF003F
 
-	regSZ         = 1
-	regExpandSZ   = 2
-	regBinary     = 3
-	regDword      = 4
-	regMultiSZ    = 7
+	regSZ       = 1
+	regExpandSZ = 2
+	regBinary   = 3
+	regDword    = 4
+	regMultiSZ  = 7
+	regQword    = 11
+
+	liveDriverParamsKey = `SYSTEM\CurrentControlSet\Services\` + DriverService + `\Parameters`
 )
 
 func regOpenKey(root syscall.Handle, subkey string, access uint32) (syscall.Handle, error) {
@@ -87,6 +91,21 @@ func regSetDword(h syscall.Handle, name string, val uint32) error {
 		return syscall.Errno(r)
 	}
 	return nil
+}
+
+func regSetQword(h syscall.Handle, name string, val uint64) error {
+	np, _ := syscall.UTF16PtrFromString(name)
+	r, _, _ := procRegSetValueExW.Call(uintptr(h), uintptr(unsafe.Pointer(np)), 0, regQword, uintptr(unsafe.Pointer(&val)), 8)
+	if r != 0 {
+		return syscall.Errno(r)
+	}
+	return nil
+}
+
+func regFlushKey(h syscall.Handle) {
+	if h != 0 {
+		procRegFlushKey.Call(uintptr(h))
+	}
 }
 
 func regSetString(h syscall.Handle, name string, val string, expand bool) error {
@@ -203,7 +222,7 @@ func runCmd(name string, args ...string) (string, error) {
 func configureSystemHive(hivePrefix string, controlSet string, opts InjectOptions, add bool) ([]string, error) {
 	csBase := hivePrefix + `\` + controlSet
 
-	// Clean up any stale typo class key if present from an older pre-v1.0.1 build
+	// Clean up any stale typo class key if present
 	regDeleteTree(hkeyLocalMachine, csBase+`\Control\Class\{71A27CDD-812A-11D0-BEC7-08002B2EF92F}`)
 
 	// 1. Update Volume Class UpperFilters safely preserving volsnap, fvevol, rdyboost, etc.
@@ -239,7 +258,7 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 	_ = regSetDword(hSvc, "Start", 0)        // SERVICE_BOOT_START (loads Phase 0 before C:\ NTFS mount!)
 	_ = regSetDword(hSvc, "ErrorControl", 1) // SERVICE_ERROR_NORMAL
 	_ = regSetString(hSvc, "Group", "PnP Filter", false)
-	_ = regSetString(hSvc, "DisplayName", "Anertia HDD Volume Accelerator Driver", false)
+	_ = regSetString(hSvc, "DisplayName", "Anertia Zero-Inertia Volume Accelerator Driver", false)
 	_ = regSetString(hSvc, "ImagePath", `\SystemRoot\System32\drivers\`+DriverFileName, true)
 	regCloseKey(hSvc)
 
@@ -253,6 +272,9 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		_ = regSetDword(hParam, "MaxRamMB", 0) // Auto elastic sizing (16 GB RAM -> 512 MB..4.5 GB)
 		_ = regSetDword(hParam, "MinRamMB", 0)
 		_ = regSetDword(hParam, "HonorAppFlush", 0)
+		if opts.PowerPolicyMode <= PowerPolicyForceSafe3s {
+			_ = regSetDword(hParam, "PowerPolicyMode", opts.PowerPolicyMode)
+		}
 		if opts.ForceAllDisks {
 			_ = regSetDword(hParam, "ForceEnableOnAllDisks", 1)
 		} else {
@@ -274,8 +296,8 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 			_ = regSetDword(hUSvc, "Type", 16)       // SERVICE_WIN32_OWN_PROCESS
 			_ = regSetDword(hUSvc, "Start", 2)       // SERVICE_AUTO_START
 			_ = regSetDword(hUSvc, "ErrorControl", 1)
-			_ = regSetString(hUSvc, "DisplayName", "Anertia HDD Auto-Accelerator Service", false)
-			_ = regSetString(hUSvc, "Description", "Automatically preloads HotPack cold-boot cache, manages Sequential CoW write log, and tunes Windows 10/11 HDD settings.", false)
+			_ = regSetString(hUSvc, "DisplayName", "Anertia Zero-Inertia Storage Engine", false)
+			_ = regSetString(hUSvc, "Description", "Manages Phase-0 HotPack cold-boot cache, pinned Sequential CoW write journal, and power-aware HDD optimizations.", false)
 			_ = regSetString(hUSvc, "ImagePath", `%SystemRoot%\System32\`+SvcExeName, true)
 			_ = regSetString(hUSvc, "ObjectName", "LocalSystem", false)
 			regCloseKey(hUSvc)
@@ -336,6 +358,14 @@ func patchOfflineBCDTestSigning(targetDrive string, enable bool) ([]string, []st
 		} else {
 			warns = append(warns, fmt.Sprintf("bcdedit %s: %s (%v)", bcdPath, out, err))
 		}
+	}
+
+	// When targetDrive is an offline staging folder (e.g. C:\FakeWinPEImage) rather than a volume root ("C:"),
+	// only inspect BCD stores inside that staging folder so we never alter the live host's real ESP!
+	if len(targetDrive) > 2 {
+		findAndPatch(filepath.Join(targetDrive, "EFI", "Microsoft", "Boot", "BCD"))
+		findAndPatch(filepath.Join(targetDrive, "Boot", "BCD"))
+		return patched, warns
 	}
 
 	// 1. Check all currently mounted drive letters for UEFI & Legacy BCD stores
@@ -429,7 +459,7 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 	}
 
 	// 3. Load offline SYSTEM hive -> register Boot-Start driver + Volume UpperFilters + Companion Service
-	const sysMount = "IC_OFFLINE_SYS"
+	const sysMount = "AN_OFFLINE_SYS"
 	if out, err := runCmd("reg.exe", "load", `HKLM\`+sysMount, sysHivePath); err != nil {
 		return rep, fmt.Errorf("reg load offline SYSTEM hive failed: %s (%w)", out, err)
 	}
@@ -453,7 +483,7 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 	certPath := filepath.Join(pkgDir, CertFileName)
 	if _, err := os.Stat(certPath); err == nil {
 		if _, serr := os.Stat(swHivePath); serr == nil {
-			const swMount = "IC_OFFLINE_SW"
+			const swMount = "AN_OFFLINE_SW"
 			if out, lerr := runCmd("reg.exe", "load", `HKLM\`+swMount, swHivePath); lerr == nil {
 				thumb, cerr := injectCertIntoSoftwareHive(swMount, certPath)
 				_, _ = runCmd("reg.exe", "unload", `HKLM\`+swMount)
@@ -495,7 +525,7 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 	rep.TargetRoot = target
 
 	sysHivePath := filepath.Join(target+`\`, "Windows", "System32", "config", "SYSTEM")
-	const sysMount = "IC_OFFLINE_SYS"
+	const sysMount = "AN_OFFLINE_SYS"
 	if out, err := runCmd("reg.exe", "load", `HKLM\`+sysMount, sysHivePath); err != nil {
 		return rep, fmt.Errorf("reg load offline SYSTEM hive failed: %s (%w)", out, err)
 	}
@@ -517,6 +547,7 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 
 	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", "drivers", DriverFileName))
 	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", SvcExeName))
+	_ = os.Remove(filepath.Join(target+`\`, "Windows", "System32", CtlExeName))
 	_ = os.RemoveAll(filepath.Join(target+`\`, "Windows", "System32", "Anertia"))
 
 	if opts.DisableTestSign {
@@ -592,4 +623,128 @@ func UninstallLive(disableTestSign bool) (InjectReport, error) {
 		}
 	}
 	return rep, nil
+}
+
+// SetPowerPolicyMode persists PowerPolicyMode (0=Auto, 1=ForceAggressive15s, 2=ForceSafeDesktop3s)
+// under HKLM\SYSTEM\CurrentControlSet\Services\Anertia\Parameters and flushes the SYSTEM hive.
+func SetPowerPolicyMode(mode uint32) error {
+	if mode > PowerPolicyForceSafe3s {
+		return fmt.Errorf("invalid PowerPolicyMode %d (want 0..2)", mode)
+	}
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", liveDriverParamsKey, err)
+	}
+	defer regCloseKey(h)
+	if err := regSetDword(h, "PowerPolicyMode", mode); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
+}
+
+// GetPowerPolicyMode reads the configured PowerPolicyMode DWORD (default PowerPolicyAuto = 0).
+func GetPowerPolicyMode() (uint32, error) {
+	h, err := regOpenKey(hkeyLocalMachine, liveDriverParamsKey, keyRead)
+	if err != nil {
+		return PowerPolicyAuto, err
+	}
+	defer regCloseKey(h)
+	mode := regQueryDword(h, "PowerPolicyMode", PowerPolicyAuto)
+	if mode > PowerPolicyForceSafe3s {
+		mode = PowerPolicyAuto
+	}
+	return mode, nil
+}
+
+// SetSimulatePowerTier writes SimulatePowerTier (0=Real, 1=BatteryOK, 2=SafeDesktop, 3=LowBatteryWT)
+// under HKLM\SYSTEM\CurrentControlSet\Services\Anertia\Parameters for live kernel power-tier testing.
+func SetSimulatePowerTier(tier uint32) error {
+	if tier > SimPowerTierLowBatteryWT {
+		return fmt.Errorf("invalid SimulatePowerTier %d (want 0..3)", tier)
+	}
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", liveDriverParamsKey, err)
+	}
+	defer regCloseKey(h)
+	if err := regSetDword(h, "SimulatePowerTier", tier); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
+}
+
+// ArmBootPhase0Cow persists the contiguous physical byte extent of anertia_cow.bin and volume identity
+// (BootVolumeBytes + BootNtfsSerial) under Services\Anertia\Parameters and flushes the SYSTEM hive
+// so Boot-Start Phase-0 can replay any uncommitted pre-crash CoW journal BEFORE ntfs.sys mounts C:!
+func ArmBootPhase0Cow(volumeBytes, ntfsSerial, offset, length uint64) error {
+	if volumeBytes == 0 || ntfsSerial == 0 || length < 8*1024*1024 || (length%4096) != 0 {
+		return DisarmBootPhase0Cow()
+	}
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return err
+	}
+	defer regCloseKey(h)
+	_ = regSetQword(h, "BootVolumeBytes", volumeBytes)
+	_ = regSetQword(h, "BootNtfsSerial", ntfsSerial)
+	_ = regSetQword(h, "BootCowOffset", offset)
+	_ = regSetQword(h, "BootCowLength", length)
+	if err := regSetDword(h, "BootCowArmed", 1); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
+}
+
+// DisarmBootPhase0Cow sets BootCowArmed = 0 and flushes the SYSTEM hive upon clean CoW detach/shutdown.
+func DisarmBootPhase0Cow() error {
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return err
+	}
+	defer regCloseKey(h)
+	if err := regSetDword(h, "BootCowArmed", 0); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
+}
+
+// ArmBootPhase0HotPack persists the contiguous physical byte extent of anertia_hotpack.bin and volume
+// identity under Services\Anertia\Parameters and flushes the SYSTEM hive so Boot-Start Phase-0
+// streams the HotPack into L1 RAM T2 ~10 seconds before services.exe starts!
+func ArmBootPhase0HotPack(volumeBytes, ntfsSerial, offset, length uint64) error {
+	if volumeBytes == 0 || ntfsSerial == 0 || length < 8*1024*1024 || (length%4096) != 0 {
+		return DisarmBootPhase0HotPack()
+	}
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return err
+	}
+	defer regCloseKey(h)
+	_ = regSetQword(h, "BootVolumeBytes", volumeBytes)
+	_ = regSetQword(h, "BootNtfsSerial", ntfsSerial)
+	_ = regSetQword(h, "BootHotPackOffset", offset)
+	_ = regSetQword(h, "BootHotPackLength", length)
+	if err := regSetDword(h, "BootHotPackArmed", 1); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
+}
+
+// DisarmBootPhase0HotPack clears BootHotPackArmed = 0 and flushes the SYSTEM hive.
+func DisarmBootPhase0HotPack() error {
+	h, err := regCreateKey(hkeyLocalMachine, liveDriverParamsKey)
+	if err != nil {
+		return err
+	}
+	defer regCloseKey(h)
+	if err := regSetDword(h, "BootHotPackArmed", 0); err != nil {
+		return err
+	}
+	regFlushKey(h)
+	return nil
 }

@@ -752,3 +752,13 @@ void ic_cow_get_stats(const IC_COW_LOG *log, IC_COW_STATS *out_stats) {
     out_stats->ring_used_bytes = cow_ring_used(log);
     out_stats->active_redirect_blocks = log->active_blocks;
 }
+
+ic_u32 ic_cow_pending_blocks(const IC_COW_LOG *log) {
+    if (!log) return 0u;
+    if (log->active_blocks > 0u) return log->active_blocks;
+    if (log->stats.recovered_entries > 0ULL) {
+        return (log->stats.recovered_entries > 0xFFFFFFFFULL)
+               ? 0xFFFFFFFFu : (ic_u32)log->stats.recovered_entries;
+    }
+    return 0u;
+}

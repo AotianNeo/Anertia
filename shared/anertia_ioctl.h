@@ -35,15 +35,15 @@ typedef int64_t  ic_i64;
 #endif
 #endif
 
-#define ANERTIA_ABI_VERSION        1u
-#define ANERTIA_VERSION_MAJOR      1u
-#define ANERTIA_VERSION_MINOR      0u
-#define ANERTIA_VERSION_PATCH      0u
+#define ANERTIA_ABI_VERSION          1u
+#define ANERTIA_VERSION_MAJOR        1u
+#define ANERTIA_VERSION_MINOR        1u
+#define ANERTIA_VERSION_PATCH        0u
 
-#define ANERTIA_DEVICE_TYPE        0x8055u
-#define ANERTIA_NT_DEVICE_NAME     L"\\Device\\AnertiaCtl"
-#define ANERTIA_DOS_DEVICE_NAME    L"\\DosDevices\\Anertia"
-#define ANERTIA_WIN32_DEVICE_NAME  "\\\\.\\Anertia"
+#define ANERTIA_DEVICE_TYPE          0x8055u
+#define ANERTIA_NT_DEVICE_NAME       L"\\Device\\AnertiaCtl"
+#define ANERTIA_DOS_DEVICE_NAME      L"\\DosDevices\\Anertia"
+#define ANERTIA_WIN32_DEVICE_NAME    "\\\\.\\Anertia"
 
 /* Control IOCTLs */
 #define IOCTL_ANERTIA_GET_GLOBAL_STATUS \
@@ -77,18 +77,23 @@ typedef int64_t  ic_i64;
     CTL_CODE(ANERTIA_DEVICE_TYPE, 0x809, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 /* Volume flags */
-#define IC_VOL_FLAG_ROTATIONAL       (1u << 0)  /* Seek penalty detected (mechanical HDD) */
-#define IC_VOL_FLAG_CACHING_ACTIVE   (1u << 1)  /* L1 RAM cache currently active */
-#define IC_VOL_FLAG_DEFER_WRITE      (1u << 2)  /* Defer-Write + Elevator coalescing active */
-#define IC_VOL_FLAG_PAUSED           (1u << 3)  /* Manually paused (pass-through) */
-#define IC_VOL_FLAG_LOW_MEM_SHRINK   (1u << 4)  /* Currently shrunk due to low RAM pressure */
-#define IC_VOL_FLAG_COW_LOG_ATTACHED (1u << 5)  /* L2 Sequential CoW Write-Log attached */
-#define IC_VOL_FLAG_BOOT_TRACING     (1u << 6)  /* Currently recording boot hotset LBAs */
-#define IC_VOL_FLAG_HAS_PAGING       (1u << 7)  /* Volume hosts Windows pagefile/hiber/dump */
-#define IC_VOL_FLAG_HONOR_APP_FLUSH  (1u << 8)  /* Strict flush barrier mode */
-#define IC_VOL_FLAG_COW_PINNED       (1u << 9)  /* CoW backing file clusters pinned in kernel */
-#define IC_VOL_FLAG_SYSTEM_BOOT      (1u << 10) /* Windows \SystemRoot boot partition (C:) */
-#define IC_VOL_FLAG_SYSTEM_DISK      (1u << 11) /* Partition resides on the system physical disk */
+#define IC_VOL_FLAG_ROTATIONAL           (1u << 0)  /* Seek penalty detected (mechanical HDD) */
+#define IC_VOL_FLAG_CACHING_ACTIVE       (1u << 1)  /* L1 RAM cache currently active */
+#define IC_VOL_FLAG_DEFER_WRITE          (1u << 2)  /* Defer-Write + Elevator coalescing active */
+#define IC_VOL_FLAG_PAUSED               (1u << 3)  /* Manually paused (pass-through) */
+#define IC_VOL_FLAG_LOW_MEM_SHRINK       (1u << 4)  /* Currently shrunk due to low RAM pressure */
+#define IC_VOL_FLAG_COW_LOG_ATTACHED     (1u << 5)  /* L2 Sequential CoW Write-Log attached */
+#define IC_VOL_FLAG_BOOT_TRACING         (1u << 6)  /* Currently recording boot hotset LBAs */
+#define IC_VOL_FLAG_HAS_PAGING           (1u << 7)  /* Volume hosts Windows pagefile/hiber/dump */
+#define IC_VOL_FLAG_HONOR_APP_FLUSH      (1u << 8)  /* Strict flush barrier mode */
+#define IC_VOL_FLAG_COW_PINNED           (1u << 9)  /* CoW backing file clusters pinned in kernel */
+#define IC_VOL_FLAG_SYSTEM_BOOT          (1u << 10) /* Windows \SystemRoot boot partition (C:) */
+#define IC_VOL_FLAG_SYSTEM_DISK          (1u << 11) /* Partition resides on the system physical disk */
+#define IC_VOL_FLAG_EARLY_COW_REPLAYED   (1u << 12) /* Boot-Start Phase-0 replayed pre-crash CoW before NTFS mount */
+#define IC_VOL_FLAG_EARLY_HOTPACK_LOADED (1u << 13) /* Boot-Start Phase-0 preloaded HotPack into RAM T2 */
+#define IC_VOL_FLAG_POWER_BATTERY_OK     (1u << 14) /* Battery/UPS backed (AC or >=25%) -> 15s defer-write */
+#define IC_VOL_FLAG_POWER_SAFE_DESKTOP   (1u << 15) /* No battery/UPS -> safe 3s defer + sync flush barrier */
+#define IC_VOL_FLAG_POWER_LOW_BATTERY_WT (1u << 16) /* On battery <25% -> emergency flushed + 0ms write-through */
 
 #define IC_MAX_VOLUMES               16u
 #define IC_MAX_COW_EXTENTS           64u
@@ -155,7 +160,7 @@ typedef struct _IC_FLUSH_REQUEST {
 typedef struct _IC_POLICY_REQUEST {
     ic_u32 volume_id;      /* 0xFFFFFFFFu = apply to all HDD volumes */
     ic_u32 set_mask;       /* Bitmask of fields to update */
-    ic_u32 paused;         /* bit 0: 1=pause (flushes dirty first), 0=resume */
+    ic_u32 paused;         /* bit 0: 1=pause (flushes & invalidates first), 0=resume */
     ic_u32 defer_write_ms; /* bit 1: defer write latency in ms (0=write-through, 1000..60000) */
     ic_u32 max_ram_mb;     /* bit 2: max elastic RAM budget per volume (0=auto) */
     ic_u32 min_ram_mb;     /* bit 3: min elastic RAM floor under low memory */

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
+	"github.com/AotianNeo/Anertia/internal/peinject"
 	"github.com/AotianNeo/Anertia/internal/tuner"
 )
 
@@ -76,6 +77,7 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			if err := client.DetachCowLog(activeVolID, true); err != nil {
 				log.Printf("CoW detach on shutdown note (vol #%d): %v", activeVolID, err)
 			} else {
+				_ = peinject.DisarmBootPhase0Cow()
 				log.Printf("Destaged and detached L2 Sequential CoW Write-Log on %s (vol #%d)", osDrive, activeVolID)
 			}
 			cowAttached = false
@@ -94,6 +96,9 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 	// 2. Discover active HDD OS volume (typically C:)
 	if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
 		activeVolID = vol.VolumeID
+		if (vol.Flags & ioctl.VolFlagEarlyCowReplayed) != 0 {
+			log.Printf("Kernel Boot-Start Phase-0 replayed & healed pre-crash CoW journal before NTFS mount!")
+		}
 
 		// 2a. Relocate to outermost platter LCN, hard-pin clusters (dwShareMode=0 + MARK_HANDLE_PROTECT_CLUSTERS),
 		// and attach L2 Sequential CoW Write-Log with AUTO_DETACH_ON_CLOSE + BackingFileHandle!
@@ -106,25 +111,38 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			log.Printf("CoW log attach note on %s: %v", osDrive, cerr)
 		}
 
-		// 2b. Relocate & hard-pin anertia_hotpack.bin on outermost platter LCN (preserving any sealed HotPack!),
-		// then stream cold-boot HotPack sequentially at ~200 MB/s into L1 RAM T2!
-		hadHotPack := false
-		if lhp, existed, lerr := tuner.PrepareAndLockHotPackForDrive(osDrive, tuner.DefaultHotPackSizeMB); lerr == nil {
-			lockedHotPack = lhp
-			hadHotPack = existed
-			log.Printf("Pinned outer-track HotPack container on %s (%s) — %s",
-				osDrive, lhp.Path, ioctl.FormatOuterTrackSummary(lhp.Metrics))
+		// 2b. Check whether Boot-Start Phase-0 already preloaded HotPack in kernel ~10s before services.exe;
+		// otherwise stream any existing sealed cold-boot HotPack into L1 RAM T2 BEFORE adaptive container upgrade!
+		loadedHotPack := false
+		if (vol.Flags & ioctl.VolFlagEarlyHotPackLoaded) != 0 {
+			loadedHotPack = true
+			log.Printf("Kernel Boot-Start Phase-0 already preloaded HotPack into RAM T2 (skipping duplicate user-mode load)")
 		} else {
-			log.Printf("HotPack lock note on %s: %v", osDrive, lerr)
+			hpPath := filepath.Join(tuner.DataDirForDrive(osDrive), tuner.HotPackFileName)
+			if st, serr := os.Stat(hpPath); serr == nil && st.Size() >= int64(tuner.MinBackingSizeMB)*1024*1024 {
+				if resp, herr := tuner.LoadHotPackForDrive(client, osDrive); herr == nil && resp.BlocksProcessed > 0 {
+					loadedHotPack = true
+					log.Printf("Cold-boot HotPack preloaded %d hot 16 KiB blocks (%.1f MiB) into RAM T2",
+						resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+				}
+			}
 		}
 
-		loadedHotPack := false
-		if hadHotPack {
-			if resp, herr := tuner.LoadHotPackLocked(client, osDrive, lockedHotPack); herr == nil && resp.BlocksProcessed > 0 {
-				loadedHotPack = true
-				log.Printf("Cold-boot HotPack preloaded %d hot 16 KiB blocks (%.1f MiB) into RAM T2",
-					resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+		if lhp, existedValid, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
+			lockedHotPack = lhp
+			log.Printf("Pinned outer-track HotPack container on %s (%s, %.0f MiB) — %s",
+				osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
+				ioctl.FormatOuterTrackSummary(lhp.Metrics))
+			// If container was newly upgraded/created (e.g. 256 MiB -> 512/1024 MiB) and L1 RAM already has warm blocks,
+			// seal & arm BootHotPackArmed=1 immediately on the new container!
+			if !existedValid && loadedHotPack {
+				if resp, serr := tuner.SaveHotPackLocked(client, osDrive, lockedHotPack); serr == nil && resp.BlocksProcessed > 0 {
+					log.Printf("Re-sealed %d hot blocks into upgraded %.0f MiB Phase-0 HotPack container",
+						resp.BlocksProcessed, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0))
+				}
 			}
+		} else {
+			log.Printf("HotPack lock note on %s: %v", osDrive, lerr)
 		}
 		if !loadedHotPack {
 			// Fallback: replay saved boot hotset LBA trace if HotPack isn't sealed yet

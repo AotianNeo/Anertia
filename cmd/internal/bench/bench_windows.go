@@ -1,0 +1,540 @@
+//go:build windows
+
+package bench
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/AotianNeo/Anertia/internal/ioctl"
+	"github.com/AotianNeo/Anertia/internal/tuner"
+)
+
+const (
+	fileFlagNoBuffering = uint32(0x20000000)
+)
+
+func openUnbufferedHandle(filePath string, writeAccess bool) (syscall.Handle, error) {
+	p, err := syscall.UTF16PtrFromString(filePath)
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	access := uint32(syscall.GENERIC_READ)
+	if writeAccess {
+		access |= syscall.GENERIC_WRITE
+	}
+	h, err := syscall.CreateFile(
+		p,
+		access,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_ATTRIBUTE_NORMAL|fileFlagNoBuffering,
+		0,
+	)
+	if err != nil {
+		return syscall.InvalidHandle, fmt.Errorf("CreateFile(FILE_FLAG_NO_BUFFERING) %s failed: %w", filePath, err)
+	}
+	return h, nil
+}
+
+func unbufferedPread(h syscall.Handle, buf []byte, offset uint64) error {
+	var done uint32
+	ov := syscall.Overlapped{
+		Offset:     uint32(offset),
+		OffsetHigh: uint32(offset >> 32),
+	}
+	if err := syscall.ReadFile(h, buf, &done, &ov); err != nil {
+		return err
+	}
+	if int(done) != len(buf) {
+		return fmt.Errorf("short unbuffered read at 0x%x: got %d, want %d", offset, done, len(buf))
+	}
+	return nil
+}
+
+func unbufferedPwrite(h syscall.Handle, buf []byte, offset uint64) error {
+	var done uint32
+	ov := syscall.Overlapped{
+		Offset:     uint32(offset),
+		OffsetHigh: uint32(offset >> 32),
+	}
+	if err := syscall.WriteFile(h, buf, &done, &ov); err != nil {
+		return err
+	}
+	if int(done) != len(buf) {
+		return fmt.Errorf("short unbuffered write at 0x%x: got %d, want %d", offset, done, len(buf))
+	}
+	return nil
+}
+
+func setVolumePaused(c *ioctl.Client, volID uint32, paused bool) error {
+	req := ioctl.PolicyRequest{
+		VolumeID: volID,
+		SetMask:  ioctl.PolicySetPaused,
+	}
+	if paused {
+		req.Paused = 1
+	}
+	return c.SetPolicy(req)
+}
+
+func preparePreallocatedBenchFile(filePath string, sizeMB int) error {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	wantBytes := int64(sizeMB) * 1024 * 1024
+	_ = ioctl.PreallocateFileAllocationSize(f.Fd(), wantBytes)
+
+	// Fill non-zero deterministic pattern so NTFS allocates real clusters and advances ValidDataLength
+	chunk := make([]byte, 1024*1024)
+	rng := NewSplitMix64(0x123456789ABCDEF0)
+	for off := 0; off < len(chunk); off += 8 {
+		binary.LittleEndian.PutUint64(chunk[off:off+8], rng.Next())
+	}
+	for i := 0; i < sizeMB; i++ {
+		binary.LittleEndian.PutUint64(chunk[0:8], uint64(i))
+		if _, err := f.Write(chunk); err != nil {
+			return err
+		}
+	}
+	return f.Sync()
+}
+
+func runParallelRandom4K(
+	name string,
+	filePath string,
+	threads int,
+	totalOps int,
+	numSlots uint64,
+	isWrite bool,
+	baseSeed uint64,
+) (WorkloadMetrics, error) {
+	opsPerThread := totalOps / threads
+	if opsPerThread < 1 {
+		opsPerThread = 1
+	}
+	actualOps := opsPerThread * threads
+	latNs := make([]int64, actualOps)
+
+	// Pre-open 1 dedicated FILE_FLAG_NO_BUFFERING handle per thread so ntoskrnl FileObject->Lock
+	// never serializes concurrent goroutines!
+	handles := make([]syscall.Handle, threads)
+	for t := 0; t < threads; t++ {
+		h, err := openUnbufferedHandle(filePath, isWrite)
+		if err != nil {
+			for k := 0; k < t; k++ {
+				_ = syscall.CloseHandle(handles[k])
+			}
+			return WorkloadMetrics{}, err
+		}
+		handles[t] = h
+	}
+	defer func() {
+		for _, h := range handles {
+			_ = syscall.CloseHandle(h)
+		}
+	}()
+
+	buffers := make([][]byte, threads)
+	for t := 0; t < threads; t++ {
+		buf := AllocAlignedBuffer(PageAlignBytes, PageAlignBytes)
+		if isWrite {
+			FillDeterministicSlot4K(buf, baseSeed^uint64(t), uint64(t))
+		}
+		buffers[t] = buf
+	}
+
+	var startGate sync.WaitGroup
+	startGate.Add(1)
+	var wg sync.WaitGroup
+	wg.Add(threads)
+	var firstErr error
+	var errOnce sync.Once
+
+	for t := 0; t < threads; t++ {
+		tid := t
+		go func() {
+			defer wg.Done()
+			rng := NewSplitMix64(baseSeed + uint64(tid)*0x9E3779B97F4A7C15)
+			h := handles[tid]
+			buf := buffers[tid]
+			baseIdx := tid * opsPerThread
+
+			startGate.Wait()
+			for i := 0; i < opsPerThread; i++ {
+				slot := rng.Next() % numSlots
+				off := slot * PageAlignBytes
+				if isWrite {
+					binary.LittleEndian.PutUint64(buf[16:24], slot)
+				}
+				t0 := time.Now()
+				var ioErr error
+				if isWrite {
+					ioErr = unbufferedPwrite(h, buf, off)
+				} else {
+					ioErr = unbufferedPread(h, buf, off)
+				}
+				latNs[baseIdx+i] = time.Since(t0).Nanoseconds()
+				if ioErr != nil {
+					errOnce.Do(func() { firstErr = ioErr })
+					return
+				}
+			}
+		}()
+	}
+
+	wallStart := time.Now()
+	startGate.Done()
+	wg.Wait()
+	wallElapsed := time.Since(wallStart)
+
+	if firstErr != nil {
+		return WorkloadMetrics{}, firstErr
+	}
+	return ComputeLatencyStats(name, PageAlignBytes, wallElapsed, latNs), nil
+}
+
+func runSync4KFlushCommits(name string, filePath string, commits int, numSlots uint64, seed uint64) (WorkloadMetrics, error) {
+	h, err := openUnbufferedHandle(filePath, true)
+	if err != nil {
+		return WorkloadMetrics{}, err
+	}
+	defer syscall.CloseHandle(h)
+
+	buf := AllocAlignedBuffer(PageAlignBytes, PageAlignBytes)
+	FillDeterministicSlot4K(buf, seed, 0)
+	rng := NewSplitMix64(seed)
+	latNs := make([]int64, commits)
+
+	wallStart := time.Now()
+	for i := 0; i < commits; i++ {
+		slot := rng.Next() % numSlots
+		off := slot * PageAlignBytes
+		binary.LittleEndian.PutUint64(buf[16:24], slot)
+
+		t0 := time.Now()
+		if err := unbufferedPwrite(h, buf, off); err != nil {
+			return WorkloadMetrics{}, err
+		}
+		if err := syscall.FlushFileBuffers(h); err != nil {
+			return WorkloadMetrics{}, fmt.Errorf("FlushFileBuffers failed at commit %d: %w", i, err)
+		}
+		latNs[i] = time.Since(t0).Nanoseconds()
+	}
+	wallElapsed := time.Since(wallStart)
+	return ComputeLatencyStats(name, PageAlignBytes, wallElapsed, latNs), nil
+}
+
+func warmSequentialUnbuffered(filePath string, totalBytes uint64) error {
+	h, err := openUnbufferedHandle(filePath, false)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+
+	buf := AllocAlignedBuffer(SeqSweepChunkSize, PageAlignBytes)
+	for off := uint64(0); off < totalBytes; off += SeqSweepChunkSize {
+		rem := totalBytes - off
+		slice := buf
+		if rem < SeqSweepChunkSize {
+			slice = buf[:rem]
+		}
+		if err := unbufferedPread(h, slice, off); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Run executes the full 3-stage Unbuffered Kernel A/B Benchmark + 16-Thread On-Platter Integrity Torture.
+func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) {
+	cfg := rawCfg.Normalized()
+	logStep := func(msg string) {
+		if progress != nil {
+			progress(msg)
+		}
+	}
+
+	vol, dinfo, err := tuner.MatchVolumeForDrive(c, cfg.Drive)
+	if err != nil {
+		return Report{}, err
+	}
+	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
+		return Report{}, fmt.Errorf("drive %s (Vol #%d) is not actively cached by Anertia", dinfo.DriveLetter, vol.VolumeID)
+	}
+	wasPaused := (vol.Flags & ioctl.VolFlagPaused) != 0
+
+	benchDir := filepath.Join(dinfo.DriveLetter+`\`, "AnertiaBench")
+	benchFile := filepath.Join(benchDir, "bench.dat")
+	totalBytes := uint64(cfg.SizeMB) * 1024 * 1024
+	numSlots := totalBytes / PageAlignBytes
+
+	rep := Report{
+		Drive:         dinfo.DriveLetter,
+		VolumeID:      vol.VolumeID,
+		BenchFilePath: benchFile,
+		FileSizeMB:    cfg.SizeMB,
+		Threads:       cfg.Threads,
+	}
+
+	// Safety net: ALWAYS restore initial Paused state BEFORE deleting benchDir so NTFS metadata stays coherent!
+	defer func() {
+		_ = setVolumePaused(c, vol.VolumeID, wasPaused)
+		if !cfg.KeepFile {
+			_ = os.RemoveAll(benchDir)
+		}
+	}()
+
+	// Ensure active caching during file preallocation so NTFS MFT/Bitmap allocation is 100% coherent
+	if wasPaused {
+		if err := setVolumePaused(c, vol.VolumeID, false); err != nil {
+			return rep, err
+		}
+	}
+
+	logStep(fmt.Sprintf("[0/3] Preallocating %d MiB contiguous benchmark target (%s)...", cfg.SizeMB, benchFile))
+	if err := preparePreallocatedBenchFile(benchFile, cfg.SizeMB); err != nil {
+		return rep, fmt.Errorf("prepare %s failed: %w", benchFile, err)
+	}
+	if err := c.FlushVolume(vol.VolumeID, true); err != nil {
+		return rep, fmt.Errorf("pre-benchmark flush failed: %w", err)
+	}
+
+	// =========================================================================
+	// PHASE 1: Baseline (Paused = true -> Pure Kernel Pass-Through, No Cache)
+	// =========================================================================
+	logStep("[1/3] Measuring Baseline (Paused=true, pure kernel pass-through + FILE_FLAG_NO_BUFFERING)...")
+	if err := setVolumePaused(c, vol.VolumeID, true); err != nil {
+		return rep, fmt.Errorf("pause volume for baseline failed: %w", err)
+	}
+
+	const (
+		readSeed  = uint64(0xA11CE001B002C003)
+		writeSeed = uint64(0xB22DF112C113D114)
+		syncSeed  = uint64(0xC33EA223D224E225)
+	)
+
+	if rep.BaselineRandRead, err = runParallelRandom4K("Baseline Rand 4K Read", benchFile, cfg.Threads, cfg.Ops, numSlots, false, readSeed); err != nil {
+		return rep, err
+	}
+	if rep.BaselineRandWrt, err = runParallelRandom4K("Baseline Rand 4K Write", benchFile, cfg.Threads, cfg.Ops, numSlots, true, writeSeed); err != nil {
+		return rep, err
+	}
+	if rep.BaselineSyncWrt, err = runSync4KFlushCommits("Baseline Sync 4K+Flush", benchFile, cfg.SyncOps, numSlots, syncSeed); err != nil {
+		return rep, err
+	}
+
+	// =========================================================================
+	// PHASE 2: Accelerated (Paused = false -> Anertia L1 ARC + Defer + CoW)
+	// =========================================================================
+	logStep("[2/3] Measuring Anertia Accelerated (Paused=false, L1 ARC + Defer-Write + L2 CoW)...")
+	if err := setVolumePaused(c, vol.VolumeID, false); err != nil {
+		return rep, fmt.Errorf("resume volume for accelerated run failed: %w", err)
+	}
+	if err := warmSequentialUnbuffered(benchFile, totalBytes); err != nil {
+		return rep, fmt.Errorf("warm pass failed: %w", err)
+	}
+
+	if rep.AccelRandRead, err = runParallelRandom4K("Anertia Rand 4K Read", benchFile, cfg.Threads, cfg.Ops, numSlots, false, readSeed); err != nil {
+		return rep, err
+	}
+	if rep.AccelRandWrt, err = runParallelRandom4K("Anertia Rand 4K Write", benchFile, cfg.Threads, cfg.Ops, numSlots, true, writeSeed); err != nil {
+		return rep, err
+	}
+	if rep.AccelSyncWrt, err = runSync4KFlushCommits("Anertia Sync 4K+Flush", benchFile, cfg.SyncOps, numSlots, syncSeed); err != nil {
+		return rep, err
+	}
+	rep.FinalizeSpeedups()
+
+	// =========================================================================
+	// PHASE 3: 16-Thread Adversarial On-Platter Integrity Torture
+	// =========================================================================
+	logStep(fmt.Sprintf("[3/3] Running %d-Thread Adversarial Overlapping 4K/16K/64K/1.5MiB Write-Around + Raw On-Platter SHA-256 Torture...", cfg.Threads))
+	tortureStart := time.Now()
+
+	volBefore, _, _ := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
+
+	// 3a. 16 goroutines concurrently writing overlapping 4 KiB, 16 KiB, 64 KiB, and 1.5 MiB (write-around!)
+	// unbuffered aligned chunks + periodic FlushFileBuffers barriers!
+	const opsPerChaosWorker = 160
+	var totalChaosOps int64
+	var writeAroundCount int64
+	var chaosErr error
+	var chaosErrOnce sync.Once
+	var chaosWG sync.WaitGroup
+	chaosWG.Add(cfg.Threads)
+
+	for t := 0; t < cfg.Threads; t++ {
+		tid := t
+		go func() {
+			defer chaosWG.Done()
+			h, herr := openUnbufferedHandle(benchFile, true)
+			if herr != nil {
+				chaosErrOnce.Do(func() { chaosErr = herr })
+				return
+			}
+			defer syscall.CloseHandle(h)
+
+			bigBuf := AllocAlignedBuffer(WriteAroundChunkSize, PageAlignBytes)
+			rng := NewSplitMix64(0xD44FB334E335F336 ^ (uint64(tid) * 0x9E3779B97F4A7C15))
+			for off := 0; off < len(bigBuf); off += 8 {
+				binary.LittleEndian.PutUint64(bigBuf[off:off+8], rng.Next())
+			}
+
+			for i := 0; i < opsPerChaosWorker; i++ {
+				var chunkLen uint64
+				switch i & 15 {
+				case 0:
+					// 1.5 MiB (> 1 MiB IC_WRITE_AROUND_THRESHOLD -> triggers write-around + overlapping L1 invalidation!)
+					chunkLen = WriteAroundChunkSize
+					atomic.AddInt64(&writeAroundCount, 1)
+				case 1, 2, 3:
+					chunkLen = Chunk64KBytes // 64 KiB (4-block span)
+				case 4, 5, 6, 7:
+					chunkLen = Block16KBytes // 16 KiB (exact 1 cache block)
+				default:
+					chunkLen = PageAlignBytes // 4 KiB (sub-block 8-sector bitmask merge!)
+				}
+				maxSlot := (totalBytes - chunkLen) / PageAlignBytes
+				slot := uint64(0)
+				if maxSlot > 0 {
+					slot = rng.Next() % (maxSlot + 1)
+				}
+				off := slot * PageAlignBytes
+				binary.LittleEndian.PutUint64(bigBuf[0:8], uint64(tid)<<32|uint64(i))
+				if werr := unbufferedPwrite(h, bigBuf[:chunkLen], off); werr != nil {
+					chaosErrOnce.Do(func() { chaosErr = werr })
+					return
+				}
+				atomic.AddInt64(&totalChaosOps, 1)
+				if (i & 31) == 31 {
+					_ = syscall.FlushFileBuffers(h)
+				}
+			}
+		}()
+	}
+	chaosWG.Wait()
+	if chaosErr != nil {
+		return rep, fmt.Errorf("adversarial chaos phase failed: %w", chaosErr)
+	}
+
+	// 3b. Deterministic single-writer scattered 4 KiB stamp pass across ALL 4 KiB slots (0..numSlots-1)
+	// in coprime bijective non-sequential order while Anertia is ACTIVE!
+	runSeed := uint64(time.Now().UnixNano()) ^ 0x55AA55AA13579BDF
+	expectedSHA := ExpectedFileSHA256(runSeed, int(numSlots))
+
+	hStamp, err := openUnbufferedHandle(benchFile, true)
+	if err != nil {
+		return rep, err
+	}
+	stampBuf := AllocAlignedBuffer(PageAlignBytes, PageAlignBytes)
+	stride := CoprimeStride(numSlots)
+	for step := uint64(0); step < numSlots; step++ {
+		slot := (step * stride) % numSlots
+		FillDeterministicSlot4K(stampBuf, runSeed, slot)
+		if err := unbufferedPwrite(hStamp, stampBuf, slot*PageAlignBytes); err != nil {
+			_ = syscall.CloseHandle(hStamp)
+			return rep, fmt.Errorf("stamp pass write failed at slot %d: %w", slot, err)
+		}
+	}
+	_ = syscall.FlushFileBuffers(hStamp)
+	_ = syscall.CloseHandle(hStamp)
+
+	// 3c. FlushVolume(volID, destageCow=true) -> destage all L1 dirty + L2 CoW entries to physical platter!
+	if err := c.FlushVolume(vol.VolumeID, true); err != nil {
+		return rep, fmt.Errorf("FlushVolume(destage=true) before raw verification failed: %w", err)
+	}
+
+	volAfter, _, _ := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
+
+	// 3d. SetPaused(volID, true) -> 100% bypass Anertia L1 RAM!
+	if err := setVolumePaused(c, vol.VolumeID, true); err != nil {
+		return rep, fmt.Errorf("SetPaused(true) for raw disk verification failed: %w", err)
+	}
+
+	// 3e. Re-read ALL 256 MiB directly from underlying disk with FILE_FLAG_NO_BUFFERING
+	// and verify both every individual 4 KiB slot AND full-file SHA-256!
+	hVerify, err := openUnbufferedHandle(benchFile, false)
+	if err != nil {
+		return rep, err
+	}
+	verifyChunk := AllocAlignedBuffer(SeqSweepChunkSize, PageAlignBytes)
+	var expectSlot [PageAlignBytes]byte
+	hasher := sha256.New()
+	mismatches := 0
+
+	for off := uint64(0); off < totalBytes; off += SeqSweepChunkSize {
+		rem := totalBytes - off
+		slice := verifyChunk
+		if rem < SeqSweepChunkSize {
+			slice = verifyChunk[:rem]
+		}
+		if err := unbufferedPread(hVerify, slice, off); err != nil {
+			_ = syscall.CloseHandle(hVerify)
+			return rep, fmt.Errorf("raw unbuffered verification read failed at 0x%x: %w", off, err)
+		}
+		_, _ = hasher.Write(slice)
+
+		for sub := uint64(0); sub < uint64(len(slice)); sub += PageAlignBytes {
+			slotIdx := (off + sub) / PageAlignBytes
+			FillDeterministicSlot4K(expectSlot[:], runSeed, slotIdx)
+			if !bytes.Equal(slice[sub:sub+PageAlignBytes], expectSlot[:]) {
+				mismatches++
+			}
+		}
+	}
+	_ = syscall.CloseHandle(hVerify)
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+
+	// 3f. Restore SetPaused(volID, false) BEFORE defer deletes benchDir!
+	if err := setVolumePaused(c, vol.VolumeID, wasPaused); err != nil {
+		return rep, fmt.Errorf("restore active caching failed: %w", err)
+	}
+
+	rep.Torture = TortureResult{
+		ChaosThreads:     cfg.Threads,
+		ChaosMixedWrites: int(totalChaosOps),
+		WriteAroundOps:   int(writeAroundCount),
+		StampedSlots4K:   int(numSlots),
+		VerifiedBytes:    totalBytes,
+		ExpectedSHA256:   expectedSHA,
+		OnPlatterSHA256:  actualSHA,
+		SlotMismatches:   mismatches,
+		Passed:           mismatches == 0 && actualSHA == expectedSHA,
+		ElapsedMs:        float64(time.Since(tortureStart).Nanoseconds()) / 1e6,
+	}
+	if volAfter.WriteAroundBypass >= volBefore.WriteAroundBypass {
+		rep.Torture.WriteAroundDelta = volAfter.WriteAroundBypass - volBefore.WriteAroundBypass
+	}
+	if volAfter.WriteAbsorbed >= volBefore.WriteAbsorbed {
+		rep.Torture.WriteAbsorbedDelta = volAfter.WriteAbsorbed - volBefore.WriteAbsorbed
+	}
+	if volAfter.WriteCoalesced >= volBefore.WriteCoalesced {
+		rep.Torture.WriteCoalescedDelta = volAfter.WriteCoalesced - volBefore.WriteCoalesced
+	}
+	if volAfter.CowBlocksLogged >= volBefore.CowBlocksLogged {
+		rep.Torture.CowBlocksLoggedDelta = volAfter.CowBlocksLogged - volBefore.CowBlocksLogged
+	}
+
+	if !rep.Torture.Passed {
+		return rep, fmt.Errorf("on-platter integrity check failed: %d slot mismatches (expected SHA256 %s, got %s)",
+			mismatches, expectedSHA, actualSHA)
+	}
+	return rep, nil
+}

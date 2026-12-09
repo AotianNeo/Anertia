@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 echo ============================================================
-echo   Anertia WinPE Offline Injector (Win10 / Win11 x64)
+echo   ANERTIA // WinPE Offline Injector (Win10 / Win11 x64+ARM64)
 echo   Run right after applying install.wim / install.esd in PE!
 echo ============================================================
 echo.

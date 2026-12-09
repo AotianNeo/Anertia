@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Anertia — Pure Native macOS Zero-Wine WDK Cross-Compiler & Signer (Plan A)
+# Anertia — Pure Native macOS Zero-Wine WDK Cross-Compiler & Signer
 #
 # Cross-compiles, links (/DRIVER /SUBSYSTEM:NATIVE /INTEGRITYCHECK), and
 # Authenticode-signs BOTH ARM64 (aarch64-pc-windows-msvc) and x64
 # (x86_64-pc-windows-msvc) anertia.sys + companion Windows Go tools
-# (anertia-ctl.exe, anertia-svc.exe) directly on Apple Silicon / Intel macOS
-# in ~1-2 seconds — zero Wine, zero Mono, zero NuGet CLI, zero Windows VM build!
+# (anertia-ctl.exe, anertia-svc.exe) + single-file Win32/WinPE GUI installers
+# (Anertia-Setup-arm64.exe, Anertia-Setup-x64.exe) directly on Apple Silicon /
+# Intel macOS in ~1-2 seconds — zero Wine, zero Mono, zero NuGet CLI!
 #
 # Usage:
 #   ./scripts/build_mac_native.sh [arm64|x64|all]   (default: all)
@@ -24,8 +25,8 @@ case "${TARGET_MODE}" in
   -h|--help)
     echo "Usage: $0 [arm64|x64|all]"
     echo "Env overrides:"
-    echo "  ANERTIA_WDK_CACHE   Cache dir for WDK/SDK NuGet & test cert (default: \$HOME/.cache/anertia-wdk)"
-    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.0.0.0)"
+    echo "  ANERTIA_WDK_CACHE     Cache dir for WDK/SDK NuGet & test cert (default: \$HOME/.cache/anertia-wdk)"
+    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.1.0.0)"
     echo "  SKIP_GO               Set to 1 to skip building Go .exe tools (default: 0)"
     exit 0
     ;;
@@ -39,8 +40,21 @@ CACHE_ROOT="${ANERTIA_WDK_CACHE:-${HOME}/.cache/anertia-wdk}"
 NUPKG_DIR="${CACHE_ROOT}/nupkg"
 PKGS_DIR="${CACHE_ROOT}/pkgs"
 CERT_DIR="${CACHE_ROOT}/cert"
-DRIVER_VERSION="${DRIVER_VERSION:-1.0.0.0}"
+DRIVER_VERSION="${DRIVER_VERSION:-1.1.0.0}"
 PFX_PASS="${ANERTIA_PFX_PASS:-anertia}"
+GUI_PAYLOAD_DIR="${ROOT_DIR}/cmd/anertia-gui/payload"
+
+clean_gui_payload() {
+  if [ -d "${GUI_PAYLOAD_DIR}" ]; then
+    rm -f \
+      "${GUI_PAYLOAD_DIR}"/*.sys \
+      "${GUI_PAYLOAD_DIR}"/*.exe \
+      "${GUI_PAYLOAD_DIR}"/*.inf \
+      "${GUI_PAYLOAD_DIR}"/*.cer \
+      "${GUI_PAYLOAD_DIR}"/*.cat
+  fi
+}
+trap clean_gui_payload EXIT
 
 # ------------------------------------------------------------------------------
 # 1. Resolve / Auto-Install Native macOS LLVM + LLD + osslsigncode Toolchain
@@ -207,7 +221,7 @@ x509_extensions    = v3_codesign
 prompt             = no
 
 [ req_dn ]
-CN = Anertia Open-Source HDD Accelerator Test Cert
+CN = Anertia Test Root CA
 
 [ v3_codesign ]
 subjectKeyIdentifier   = hash
@@ -226,7 +240,7 @@ EOF
   "${OPENSSL_BIN}" pkcs12 -export \
     -inkey "${CERT_KEY}" \
     -in "${CERT_PEM}" \
-    -name "Anertia Test Signing" \
+    -name "Anertia Test Root CA" \
     -passout "pass:${PFX_PASS}" \
     -out "${CERT_PFX}" >/dev/null 2>&1
 
@@ -377,7 +391,7 @@ build_one_arch() {
   "${OSSLSIGNCODE}" sign \
     -pkcs12 "${CERT_PFX}" \
     -pass "${PFX_PASS}" \
-    -n "Anertia Boot-Start Volume Filter" \
+    -n "Anertia Zero-Inertia Kernel Storage Engine" \
     -h sha256 \
     -in "${unsigned_sys}" \
     -out "${signed_sys}" >/dev/null
@@ -390,11 +404,46 @@ build_one_arch() {
     wait "${go_pid}"
   fi
 
-  # Stage stamped INF, test-signing DER certificate, and helper .cmd scripts
+  # Stage stamped INF, test-signing DER certificate, and helper .cmd / .ps1 scripts
   sed "s|^DriverVer[[:space:]]*=.*$|DriverVer   = ${UTC_DATE},${DRIVER_VERSION}|" \
     "${ROOT_DIR}/driver/anertia.inf" > "${dist_dir}/anertia.inf"
   cp "${CERT_CER}" "${dist_dir}/AnertiaTest.cer"
   cp "${ROOT_DIR}/scripts/"*.cmd "${dist_dir}/"
+  cp "${ROOT_DIR}/scripts/"*.ps1 "${dist_dir}/"
+
+  # Build & Authenticode-sign single-file self-contained Setup GUI (Live + WinPE)
+  if [ "${SKIP_GO:-0}" != "1" ] && [ -d "${ROOT_DIR}/cmd/anertia-gui" ]; then
+    echo "=== [${arch}] Building & signing self-contained GUI installer Anertia-Setup-${arch}.exe ==="
+    clean_gui_payload
+    mkdir -p "${GUI_PAYLOAD_DIR}"
+    cp "${dist_dir}/anertia.sys" \
+       "${dist_dir}/anertia-ctl.exe" \
+       "${dist_dir}/anertia-svc.exe" \
+       "${dist_dir}/anertia.inf" \
+       "${dist_dir}/AnertiaTest.cer" \
+       "${GUI_PAYLOAD_DIR}/"
+
+    local unsigned_setup="${obj_dir}/Anertia-Setup-${arch}.unsigned.exe"
+    local signed_setup="${dist_dir}/Anertia-Setup-${arch}.exe"
+    (
+      cd "${ROOT_DIR}/cmd"
+      CGO_ENABLED=0 GOOS=windows GOARCH="${go_arch}" \
+        go build -trimpath -ldflags="-H=windowsgui -s -w" -o "${unsigned_setup}" ./anertia-gui
+    )
+    clean_gui_payload
+
+    "${OSSLSIGNCODE}" sign \
+      -pkcs12 "${CERT_PFX}" \
+      -pass "${PFX_PASS}" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.1.0" \
+      -h sha256 \
+      -in "${unsigned_setup}" \
+      -out "${signed_setup}" >/dev/null
+
+    "${OSSLSIGNCODE}" verify \
+      -CAfile "${CERT_PEM}" \
+      -in "${signed_setup}" >/dev/null
+  fi
 
   echo "=== [${arch}] Package ready: ${dist_dir} (Cert SHA1: ${CERT_THUMBPRINT}) ==="
   ls -lh "${dist_dir}"

@@ -7,9 +7,9 @@
 #include <ntddk.h>
 #include <string.h>
 
-#define IC_POOL_TAG_META  'MCrI'
-#define IC_POOL_TAG_DATA  'DCrI'
-#define IC_POOL_TAG_COW   'WCrI'
+#define IC_POOL_TAG_META  'MEnA'
+#define IC_POOL_TAG_DATA  'DEnA'
+#define IC_POOL_TAG_COW   'tEnA'
 
 /* Use ExAllocatePoolWithTag(NonPagedPoolNx) for full Windows 10 1809..22H2 + Windows 11 21H2..25H2 compatibility
  * (ExAllocatePool2 is only exported starting in Windows 10 2004 / Build 19041). */
@@ -46,9 +46,9 @@ static __inline ic_u64 ic_now_ms(void) {
 #include <string.h>
 #include <stdbool.h>
 
-#define IC_POOL_TAG_META  0x4D437249u
-#define IC_POOL_TAG_DATA  0x44437249u
-#define IC_POOL_TAG_COW   0x57437249u
+#define IC_POOL_TAG_META  0x4D456E41u
+#define IC_POOL_TAG_DATA  0x44456E41u
+#define IC_POOL_TAG_COW   0x74456E41u
 
 static inline void *ic_alloc_zero(ic_u64 bytes, ic_u32 tag) {
     (void)tag;

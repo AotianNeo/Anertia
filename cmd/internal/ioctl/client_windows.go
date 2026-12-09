@@ -179,14 +179,15 @@ func (c *Client) HotPackLoad(req HotPackRequest) (HotPackResponse, error) {
 // VolumeDiskInfo maps a drive letter (e.g. "C:") to its DiskNumber, PartitionNumber,
 // NTFS BytesPerCluster, and live NTFS $Mft byte offset (for HotPack offline-modification anchor).
 type VolumeDiskInfo struct {
-	DriveLetter     string
-	DiskNumber      uint32
-	PartitionNumber uint32
-	BytesPerSector  uint32
-	BytesPerCluster uint64
-	TotalClusters   uint64
-	VolumeBytes     uint64
-	MftByteOffset   uint64
+	DriveLetter      string
+	DiskNumber       uint32
+	PartitionNumber  uint32
+	BytesPerSector   uint32
+	BytesPerCluster  uint64
+	TotalClusters    uint64
+	VolumeBytes      uint64
+	MftByteOffset    uint64
+	NtfsSerialNumber uint64
 }
 
 func normalizeDriveLetter(driveLetter string) string {
@@ -232,9 +233,17 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 		info.PartitionNumber = binary.LittleEndian.Uint32(devNum[8:12])
 	}
 
-	// 2. FSCTL_GET_NTFS_VOLUME_DATA -> TotalClusters @ 16 (i64), BytesPerSector @ 40 (u32), BytesPerCluster @ 44 (u32), MftStartLcn @ 64 (i64)
+	// 2. IOCTL_DISK_GET_LENGTH_INFO -> exact raw partition byte length matching kernel Ext->VolumeBytes
+	var lenBuf [8]byte
+	if err := syscall.DeviceIoControl(h, ioctlDiskGetLengthInfo, nil, 0, &lenBuf[0], 8, &ret, nil); err == nil && ret >= 8 {
+		info.VolumeBytes = binary.LittleEndian.Uint64(lenBuf[0:8])
+	}
+
+	// 3. FSCTL_GET_NTFS_VOLUME_DATA -> VolumeSerialNumber @ 0 (i64), TotalClusters @ 16 (i64),
+	//    BytesPerSector @ 40 (u32), BytesPerCluster @ 44 (u32), MftStartLcn @ 64 (i64)
 	var ntfsBuf [128]byte
 	if err := syscall.DeviceIoControl(h, fsctlGetNtfsVolumeData, nil, 0, &ntfsBuf[0], uint32(len(ntfsBuf)), &ret, nil); err == nil && ret >= 72 {
+		info.NtfsSerialNumber = binary.LittleEndian.Uint64(ntfsBuf[0:8])
 		totClust := int64(binary.LittleEndian.Uint64(ntfsBuf[16:24]))
 		bps := binary.LittleEndian.Uint32(ntfsBuf[40:44])
 		if bps >= 512 && bps <= 4096 {
@@ -246,7 +255,9 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 		}
 		if totClust > 0 {
 			info.TotalClusters = uint64(totClust)
-			info.VolumeBytes = uint64(totClust) * info.BytesPerCluster
+			if info.VolumeBytes == 0 {
+				info.VolumeBytes = uint64(totClust) * info.BytesPerCluster
+			}
 		}
 		mftLcn := binary.LittleEndian.Uint64(ntfsBuf[64:72])
 		if mftLcn > 0 {
@@ -254,11 +265,17 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 		}
 	}
 
-	// 3. Fallback volume length query via IOCTL_DISK_GET_LENGTH_INFO if non-NTFS
-	if info.VolumeBytes == 0 {
-		var lenBuf [8]byte
-		if err := syscall.DeviceIoControl(h, ioctlDiskGetLengthInfo, nil, 0, &lenBuf[0], 8, &ret, nil); err == nil && ret >= 8 {
-			info.VolumeBytes = binary.LittleEndian.Uint64(lenBuf[0:8])
+	// 4. Read raw VBR sector 0 (512B @ offset 0) to extract exact 64-bit LE VolumeSerialNumber @ 0x48
+	//    matching kernel Phase-0 sector-0 identity verification byte-for-byte!
+	var sec0 [512]byte
+	var nRead uint32
+	var ov0 syscall.Overlapped
+	if rerr := syscall.ReadFile(h, sec0[:], &nRead, &ov0); rerr == nil && nRead == 512 {
+		if string(sec0[0x03:0x0B]) == "NTFS    " {
+			vbrSerial := binary.LittleEndian.Uint64(sec0[0x48:0x50])
+			if vbrSerial != 0 {
+				info.NtfsSerialNumber = vbrSerial
+			}
 		}
 	}
 

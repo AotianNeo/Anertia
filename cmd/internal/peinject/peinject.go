@@ -11,26 +11,38 @@ import (
 )
 
 const (
-	VolumeClassGUID  = `{71A27CDD-812A-11D0-BEC7-08002BE2092F}`
+	VolumeClassGUID     = `{71A27CDD-812A-11D0-BEC7-08002BE2092F}`
 	DriverService    = "Anertia"
 	UserService      = "AnertiaSvc"
 	DriverFileName   = "anertia.sys"
-	InfFileName      = "anertia.inf"
-	CatFileName      = "anertia.cat"
-	CertFileName     = "AnertiaTest.cer"
-	CtlExeName       = "anertia-ctl.exe"
-	SvcExeName       = "anertia-svc.exe"
-	CertPropSHA1Hash = uint32(3)
-	CertPropCert     = uint32(32)
+	InfFileName         = "anertia.inf"
+	CatFileName         = "anertia.cat"
+	CertFileName        = "AnertiaTest.cer"
+	CtlExeName          = "anertia-ctl.exe"
+	SvcExeName          = "anertia-svc.exe"
+	CertPropSHA1Hash    = uint32(3)
+	CertPropCert        = uint32(32)
+
+	// PowerPolicyMode registry values (HKLM\SYSTEM\CurrentControlSet\Services\Anertia\Parameters\PowerPolicyMode)
+	PowerPolicyAuto            = uint32(0) // Auto: Battery/UPS >=25% -> 15s, No-battery Desktop -> 3s, Low-Bat <25% -> 0ms WT
+	PowerPolicyForceAggressive = uint32(1) // Force 15s aggressive defer-write (except low-battery emergency)
+	PowerPolicyForceSafe3s     = uint32(2) // Force 3s safe desktop defer-write
+
+	// SimulatePowerTier live test overrides (Parameters\SimulatePowerTier)
+	SimPowerTierReal         = uint32(0) // Use real hardware battery/AC telemetry
+	SimPowerTierBatteryOK    = uint32(1) // Simulate AC / UPS / Battery >= 25% (15000 ms)
+	SimPowerTierSafeDesktop  = uint32(2) // Simulate Desktop without UPS/Battery (3000 ms)
+	SimPowerTierLowBatteryWT = uint32(3) // Simulate Low Battery < 25% on DC (instant flush + 0 ms Write-Through)
 )
 
 type InjectOptions struct {
-	TargetRoot       string // e.g. "C:" (empty = auto-detect applied Windows image!)
-	PackageDir       string // Directory containing anertia.sys, .inf, .cat, .cer, .exe
-	SkipBCD          bool   // Skip bcdedit testsigning enable (set true if commercially EV/WHQL signed)
-	SkipService      bool   // Only inject boot-start kernel driver without companion HotPack/CoW service
-	SkipDism         bool   // Skip DISM /Add-Driver step and use direct offline hive registration only
+	TargetRoot          string // e.g. "C:" or staging directory (empty = auto-detect applied Windows image!)
+	PackageDir          string // Directory containing anertia.sys, .inf, .cat, .cer, .exe
+	SkipBCD             bool   // Skip bcdedit testsigning enable (set true if commercially EV/WHQL signed)
+	SkipService         bool   // Only inject boot-start kernel driver without companion HotPack/CoW service
+	SkipDism            bool   // Skip DISM /Add-Driver step and use direct offline hive registration only
 	DeferWriteMs        uint32 // Default 15000 ms
+	PowerPolicyMode     uint32 // 0 = Auto (default), 1 = ForceAggressive15s, 2 = ForceSafeDesktop3s
 	ForceAllDisks       bool   // Debug/VM flag: accelerate even non-rotational virtual disks on the system disk
 	CacheNonSystemDisks bool   // Default false (0): strictly cache only partitions on SystemDiskNumber
 	DisableTestSign     bool   // Used by Uninject: also turn off testsigning in BCD
@@ -163,12 +175,76 @@ func DecodeMultiSZ(raw []byte) []string {
 	return out
 }
 
-// NormalizeDriveRoot cleans inputs like "c", "C:", "C:\" into "C:".
+// NormalizeDriveRoot cleans inputs like "c", "C:", "C:\", or staging directories like "c:\FakeWinPEImage\".
 func NormalizeDriveRoot(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimRight(s, `\/`)
-	if len(s) == 1 {
-		s += ":"
+	if len(s) == 0 {
+		return ""
 	}
-	return strings.ToUpper(s)
+	if len(s) == 1 {
+		return strings.ToUpper(s) + ":"
+	}
+	if len(s) >= 2 && s[1] == ':' {
+		return strings.ToUpper(s[:1]) + s[1:]
+	}
+	return s
+}
+
+// ParsePowerPolicyMode parses CLI/GUI power policy names ("auto", "aggressive", "safe-desktop") into 0..2.
+func ParsePowerPolicyMode(raw string) (uint32, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "0":
+		return PowerPolicyAuto, nil
+	case "aggressive", "force-aggressive", "15s", "1":
+		return PowerPolicyForceAggressive, nil
+	case "safe-desktop", "safe", "desktop", "3s", "2":
+		return PowerPolicyForceSafe3s, nil
+	default:
+		return 0, fmt.Errorf("invalid power mode %q (valid: auto, aggressive, safe-desktop)", raw)
+	}
+}
+
+func FormatPowerPolicyMode(mode uint32) string {
+	switch mode {
+	case PowerPolicyAuto:
+		return "auto (Battery/UPS 15s | No-Battery Desktop 3s | Low-Bat <25% 0ms WT)"
+	case PowerPolicyForceAggressive:
+		return "aggressive (15000 ms defer-write)"
+	case PowerPolicyForceSafe3s:
+		return "safe-desktop (3000 ms defer-write)"
+	default:
+		return fmt.Sprintf("mode(%d)", mode)
+	}
+}
+
+// ParseSimulatePowerTier parses power-sim tier names ("real", "battery-ok", "safe-desktop", "low-battery") into 0..3.
+func ParseSimulatePowerTier(raw string) (uint32, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "real", "hardware", "off", "none", "0":
+		return SimPowerTierReal, nil
+	case "battery-ok", "battery", "ac", "ups", "1":
+		return SimPowerTierBatteryOK, nil
+	case "safe-desktop", "desktop", "no-battery", "2":
+		return SimPowerTierSafeDesktop, nil
+	case "low-battery", "low", "emergency", "wt", "write-through", "3":
+		return SimPowerTierLowBatteryWT, nil
+	default:
+		return 0, fmt.Errorf("invalid power-sim tier %q (valid: real, battery-ok, safe-desktop, low-battery)", raw)
+	}
+}
+
+func FormatSimulatePowerTier(tier uint32) string {
+	switch tier {
+	case SimPowerTierReal:
+		return "real (live ZwPowerInformation hardware telemetry)"
+	case SimPowerTierBatteryOK:
+		return "battery-ok (simulated AC/UPS/Battery >= 25% -> 15000 ms POWER_BATTERY_OK)"
+	case SimPowerTierSafeDesktop:
+		return "safe-desktop (simulated no-battery desktop -> 3000 ms POWER_SAFE_DESKTOP)"
+	case SimPowerTierLowBatteryWT:
+		return "low-battery (simulated DC < 25% -> emergency flush + 0 ms POWER_LOW_BATTERY_WT)"
+	default:
+		return fmt.Sprintf("tier(%d)", tier)
+	}
 }

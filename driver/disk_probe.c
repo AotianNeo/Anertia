@@ -46,6 +46,28 @@ static ULONG ReadRegDword(HANDLE Key, PCWSTR ValueName, ULONG DefaultVal) {
     return DefaultVal;
 }
 
+static ULONGLONG ReadRegQword(HANDLE Key, PCWSTR ValueName, ULONGLONG DefaultVal) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, ValueName);
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONGLONG)];
+    ULONG resultLen = 0;
+    NTSTATUS st = ZwQueryValueKey(Key, &name, KeyValuePartialInformation, buf, sizeof(buf), &resultLen);
+    if (NT_SUCCESS(st)) {
+        PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+        if (info->Type == REG_QWORD && info->DataLength == sizeof(ULONGLONG)) {
+            ULONGLONG val = 0;
+            RtlCopyMemory(&val, info->Data, sizeof(ULONGLONG));
+            return val;
+        }
+        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+            ULONG val32 = 0;
+            RtlCopyMemory(&val32, info->Data, sizeof(ULONG));
+            return (ULONGLONG)val32;
+        }
+    }
+    return DefaultVal;
+}
+
 void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     g_Ic.RegDeferWriteMs        = IC_DEFAULT_DEFER_MS;
     g_Ic.RegMaxRamMb            = 0; /* 0 = automatic elastic sizing */
@@ -53,6 +75,16 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     g_Ic.RegHonorAppFlush       = 0;
     g_Ic.RegForceAllDisks       = 0;
     g_Ic.RegCacheNonSystemDisks = 0;
+    g_Ic.RegPowerPolicyMode     = 0;
+    g_Ic.RegSimulatePowerTier   = 0;
+    g_Ic.RegBootVolumeBytes     = 0;
+    g_Ic.RegBootNtfsSerial      = 0;
+    g_Ic.RegBootCowArmed        = 0;
+    g_Ic.RegBootCowOffset       = 0;
+    g_Ic.RegBootCowLength       = 0;
+    g_Ic.RegBootHotPackArmed    = 0;
+    g_Ic.RegBootHotPackOffset   = 0;
+    g_Ic.RegBootHotPackLength   = 0;
 
     if (RegistryPath == NULL || RegistryPath->Length == 0) return;
 
@@ -78,6 +110,46 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
         g_Ic.RegHonorAppFlush       = ReadRegDword(hKey, L"HonorAppFlush", 0);
         g_Ic.RegForceAllDisks       = ReadRegDword(hKey, L"ForceEnableOnAllDisks", 0);
         g_Ic.RegCacheNonSystemDisks = ReadRegDword(hKey, L"CacheNonSystemDisks", 0);
+        g_Ic.RegPowerPolicyMode     = (LONG)ReadRegDword(hKey, L"PowerPolicyMode", 0);
+        g_Ic.RegSimulatePowerTier   = (LONG)ReadRegDword(hKey, L"SimulatePowerTier", 0);
+
+        g_Ic.RegBootVolumeBytes     = ReadRegQword(hKey, L"BootVolumeBytes", 0);
+        g_Ic.RegBootNtfsSerial      = ReadRegQword(hKey, L"BootNtfsSerial", 0);
+        g_Ic.RegBootCowArmed        = ReadRegDword(hKey, L"BootCowArmed", 0);
+        g_Ic.RegBootCowOffset       = ReadRegQword(hKey, L"BootCowOffset", 0);
+        g_Ic.RegBootCowLength       = ReadRegQword(hKey, L"BootCowLength", 0);
+        g_Ic.RegBootHotPackArmed    = ReadRegDword(hKey, L"BootHotPackArmed", 0);
+        g_Ic.RegBootHotPackOffset   = ReadRegQword(hKey, L"BootHotPackOffset", 0);
+        g_Ic.RegBootHotPackLength   = ReadRegQword(hKey, L"BootHotPackLength", 0);
+        ZwClose(hKey);
+    }
+    ic_free(buf, IC_DRV_POOL_TAG);
+}
+
+void IcReloadDynamicPowerRegistryParams(void) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (g_Ic.RegistryPath.Buffer == NULL || g_Ic.RegistryPath.Length == 0) return;
+
+    USHORT extraBytes = (USHORT)(sizeof(L"\\Parameters"));
+    USHORT totalLen = (USHORT)(g_Ic.RegistryPath.Length + extraBytes);
+    PWCHAR buf = (PWCHAR)ic_alloc_zero(totalLen, IC_DRV_POOL_TAG);
+    if (!buf) return;
+
+    UNICODE_STRING paramPath;
+    paramPath.Buffer = buf;
+    paramPath.Length = 0;
+    paramPath.MaximumLength = totalLen;
+    RtlCopyUnicodeString(&paramPath, &g_Ic.RegistryPath);
+    RtlAppendUnicodeToString(&paramPath, L"\\Parameters");
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &paramPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa))) {
+        ULONG mode = ReadRegDword(hKey, L"PowerPolicyMode", 0);
+        ULONG sim  = ReadRegDword(hKey, L"SimulatePowerTier", 0);
+        InterlockedExchange(&g_Ic.RegPowerPolicyMode, (LONG)mode);
+        InterlockedExchange(&g_Ic.RegSimulatePowerTier, (LONG)sim);
         ZwClose(hKey);
     }
     ic_free(buf, IC_DRV_POOL_TAG);
@@ -314,6 +386,41 @@ static BOOLEAN ResolveSystemRootVolumeName(UNICODE_STRING *OutName, PWCHAR OutBu
     return ok;
 }
 
+/*
+ * Verifies sector 0 (512B VBR at byte offset 0) on Ext->LowerDeviceObject against registry-persisted
+ * BootVolumeBytes + BootNtfsSerial ("NTFS    " @ 0x03..0x0A and 64-bit LE VolumeSerialNumber @ 0x48).
+ * Safe to invoke right inside IRP_MN_START_DEVICE BEFORE ntfs.sys mounts C: or IopMarkBootPartition runs!
+ */
+static BOOLEAN VerifyBootNtfsIdentityForLength(IC_VOLUME_EXT *Ext, ULONGLONG VolBytes) {
+    if (!Ext || !Ext->LowerDeviceObject || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    if (g_Ic.RegBootVolumeBytes == 0 || g_Ic.RegBootNtfsSerial == 0) {
+        return FALSE;
+    }
+    if (VolBytes != g_Ic.RegBootVolumeBytes) {
+        return FALSE;
+    }
+
+    ic_u8 *sec0 = (ic_u8 *)ic_alloc_zero(IC_SECTOR_SIZE, IC_DRV_POOL_TAG);
+    if (sec0 == NULL) {
+        return FALSE;
+    }
+
+    IC_RESULT rr = IcLowerDiskRead(Ext, 0ULL, sec0, IC_SECTOR_SIZE);
+    BOOLEAN matched = FALSE;
+    if (rr == IC_OK && memcmp(sec0 + 0x03u, "NTFS    ", 8u) == 0) {
+        ULONGLONG liveSerial = 0;
+        RtlCopyMemory(&liveSerial, sec0 + 0x48u, sizeof(ULONGLONG));
+        if (liveSerial == g_Ic.RegBootNtfsSerial) {
+            matched = TRUE;
+        }
+    }
+
+    ic_free(sec0, IC_DRV_POOL_TAG);
+    return matched;
+}
+
 static BOOLEAN CheckIsVolumeSystemBoot(IC_VOLUME_EXT *Ext, const UNICODE_STRING *SysRootDevName) {
     if (!Ext) return FALSE;
     if (Ext->PhysicalDeviceObject != NULL &&
@@ -322,6 +429,9 @@ static BOOLEAN CheckIsVolumeSystemBoot(IC_VOLUME_EXT *Ext, const UNICODE_STRING 
     }
     if (Ext->LowerDeviceObject != NULL &&
         (Ext->LowerDeviceObject->Flags & DO_SYSTEM_BOOT_PARTITION) != 0) {
+        return TRUE;
+    }
+    if (VerifyBootNtfsIdentityForLength(Ext, Ext->VolumeBytes)) {
         return TRUE;
     }
     if (SysRootDevName != NULL && SysRootDevName->Buffer != NULL && SysRootDevName->Length > 0 &&
@@ -430,10 +540,33 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
         }
     }
 
-    Ext->DeferWriteMs  = g_Ic.RegDeferWriteMs;
-    Ext->HonorAppFlush = (g_Ic.RegHonorAppFlush != 0) ? TRUE : FALSE;
     Ext->MaxRamMb      = (ULONG)(((ULONGLONG)budget.max_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
     Ext->MinRamMb      = (ULONG)(((ULONGLONG)budget.min_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+    Ext->SpindleSlot   = (Ext->DiskNumber != 0xFFFFFFFFu)
+                         ? (LONG)(Ext->DiskNumber & IC_SPINDLE_MASK) : -1;
+
+    /* Compute power-tier initial DeferWriteMs & HonorAppFlush before first block enters cache */
+    {
+        LONG curTier = InterlockedCompareExchange(&g_Ic.CurrentPowerTier, 0, 0);
+        if (curTier < (LONG)IC_POWER_TIER_BATTERY_OK || curTier > (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
+            curTier = (LONG)IcQueryEffectivePowerTier(0);
+            InterlockedExchange(&g_Ic.CurrentPowerTier, curTier);
+        }
+        if (curTier == (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
+            Ext->DeferWriteMs  = 0u;
+            Ext->HonorAppFlush = TRUE;
+        } else if (curTier == (LONG)IC_POWER_TIER_SAFE_DESKTOP) {
+            ULONG defMs = g_Ic.RegDeferWriteMs;
+            if (defMs == IC_DEFAULT_DEFER_MS || defMs > IC_SAFE_DESKTOP_DEFER_MS) {
+                defMs = IC_SAFE_DESKTOP_DEFER_MS;
+            }
+            Ext->DeferWriteMs  = defMs;
+            Ext->HonorAppFlush = TRUE; /* Switches to FALSE automatically once CowLog attaches! */
+        } else {
+            Ext->DeferWriteMs  = g_Ic.RegDeferWriteMs;
+            Ext->HonorAppFlush = (g_Ic.RegHonorAppFlush != 0) ? TRUE : FALSE;
+        }
+    }
 
     RtlZeroMemory(&Ext->DiskOps, sizeof(Ext->DiskOps));
     Ext->DiskOps.ctx                    = Ext;
@@ -442,6 +575,47 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     Ext->DiskOps.flush_disk             = IcLowerDiskFlush;
     Ext->DiskOps.has_foreground_waiters = IcHasForegroundWaiters;
     Ext->DiskOps.now_ms                 = IcKernelNowMs;
+
+    /*
+     * Boot-Start Phase-0 Pre-NTFS CoW Crash Replay & Early HotPack Arming:
+     * Executes synchronously inside IRP_MN_START_DEVICE BEFORE ntfs.sys mounts C:!
+     */
+    if (Ext->IsSystemBoot && !Ext->Phase0BootChecked) {
+        Ext->Phase0BootChecked = TRUE;
+        if (VerifyBootNtfsIdentityForLength(Ext, Ext->VolumeBytes)) {
+            if (g_Ic.RegBootCowArmed != 0 &&
+                g_Ic.RegBootCowLength >= IC_MIN_BOOT_EXTENT_BYTES &&
+                (g_Ic.RegBootCowOffset & 4095ULL) == 0 &&
+                (g_Ic.RegBootCowLength & 4095ULL) == 0 &&
+                g_Ic.RegBootCowOffset < Ext->VolumeBytes &&
+                g_Ic.RegBootCowLength <= (Ext->VolumeBytes - g_Ic.RegBootCowOffset)) {
+                IC_COW_EXTENT cowExt;
+                cowExt.start_byte_offset = g_Ic.RegBootCowOffset;
+                cowExt.length_bytes      = g_Ic.RegBootCowLength;
+                IC_RESULT cerr = IC_OK;
+                IC_COW_LOG *bootCow = ic_cow_open(&Ext->DiskOps, &cowExt, 1u, 0, &cerr);
+                if (bootCow != NULL) {
+                    BOOLEAN hadPending = (ic_cow_pending_blocks(bootCow) > 0u) ? TRUE : FALSE;
+                    ic_cow_close(bootCow, 1);
+                    (void)IcLowerDiskFlush(Ext);
+                    if (hadPending) {
+                        InterlockedExchange(&Ext->EarlyCowReplayed, 1);
+                    }
+                }
+            }
+
+            if (g_Ic.RegBootHotPackArmed != 0 &&
+                g_Ic.RegBootHotPackLength >= IC_MIN_BOOT_EXTENT_BYTES &&
+                (g_Ic.RegBootHotPackOffset & 4095ULL) == 0 &&
+                (g_Ic.RegBootHotPackLength & 4095ULL) == 0 &&
+                g_Ic.RegBootHotPackOffset < Ext->VolumeBytes &&
+                g_Ic.RegBootHotPackLength <= (Ext->VolumeBytes - g_Ic.RegBootHotPackOffset)) {
+                Ext->EarlyHotPackExtent.start_byte_offset = g_Ic.RegBootHotPackOffset;
+                Ext->EarlyHotPackExtent.length_bytes      = g_Ic.RegBootHotPackLength;
+                Ext->EarlyHotPackArmed                    = TRUE;
+            }
+        }
+    }
 
     IC_CONFIG cfg;
     RtlZeroMemory(&cfg, sizeof(cfg));

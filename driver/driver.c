@@ -106,6 +106,7 @@ static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     ext->Common.IsControlDevice = FALSE;
     ext->Self                   = filterDev;
     ext->PhysicalDeviceObject   = PhysicalDeviceObject;
+    ext->SpindleSlot            = -1;
 
     KeInitializeSpinLock(&ext->QueueLock);
     InitializeListHead(&ext->ReadQueue);
@@ -438,6 +439,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_Ic.SystemDiskNumber = -1;
     ExInitializeFastMutex(&g_Ic.VolumeListLock);
     KeInitializeMutex(&g_Ic.ProbeMutex, 0);
+    KeInitializeMutex(&g_Ic.PowerMutex, 0);
 
     if (RegistryPath != NULL && RegistryPath->Length > 0) {
         g_Ic.RegistryPath.Buffer = (PWCH)ic_alloc_zero(RegistryPath->Length + sizeof(WCHAR), IC_DRV_POOL_TAG);
@@ -449,6 +451,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     g_Ic.TotalPhysicalRamBytes = IcQueryTotalPhysicalRamBytes();
     IcLoadRegistryParameters(RegistryPath);
+    g_Ic.CurrentPowerTier = (LONG)IcQueryEffectivePowerTier(0);
 
     /* Wire all WDM dispatch routines */
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {

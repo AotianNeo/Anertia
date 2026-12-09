@@ -29,4 +29,17 @@ func TestFormatFlagsIncludesCowPinnedAndSystemScope(t *testing.T) {
 	if !strings.Contains(withoutPin, "SYSTEM_DISK") {
 		t.Fatalf("expected SYSTEM_DISK preserved: %q", withoutPin)
 	}
+
+	phase0AndPower := formatFlags(
+		ioctl.VolFlagRotational |
+			ioctl.VolFlagCachingActive |
+			ioctl.VolFlagEarlyCowReplayed |
+			ioctl.VolFlagEarlyHotPackLoaded |
+			ioctl.VolFlagPowerLowBatteryWT,
+	)
+	for _, tok := range []string{"EARLY_COW_REPLAYED", "EARLY_HOTPACK_LOADED", "POWER_LOW_BATTERY_WT"} {
+		if !strings.Contains(phase0AndPower, tok) {
+			t.Fatalf("formatFlags missing %s in %q", tok, phase0AndPower)
+		}
+	}
 }

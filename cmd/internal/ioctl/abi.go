@@ -44,9 +44,14 @@ const (
 	VolFlagBootTracing    = uint32(1 << 6)
 	VolFlagHasPaging      = uint32(1 << 7)
 	VolFlagHonorAppFlush  = uint32(1 << 8)
-	VolFlagCowPinned      = uint32(1 << 9)
-	VolFlagSystemBoot     = uint32(1 << 10)
-	VolFlagSystemDisk     = uint32(1 << 11)
+	VolFlagCowPinned          = uint32(1 << 9)
+	VolFlagSystemBoot         = uint32(1 << 10)
+	VolFlagSystemDisk         = uint32(1 << 11)
+	VolFlagEarlyCowReplayed   = uint32(1 << 12)
+	VolFlagEarlyHotPackLoaded = uint32(1 << 13)
+	VolFlagPowerBatteryOK     = uint32(1 << 14)
+	VolFlagPowerSafeDesktop   = uint32(1 << 15)
+	VolFlagPowerLowBatteryWT  = uint32(1 << 16)
 
 	CowAttachAutoDetachOnClose = uint32(1 << 0)
 

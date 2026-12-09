@@ -8,7 +8,7 @@ param(
     [string]$Arch = "x64",
     [string]$OutDir = "dist\package",
     [string]$WdkPackagesDir = "packages",
-    [string]$DriverVersion = "1.0.0.0",
+    [string]$DriverVersion = "1.1.0.0",
     [string]$PfxPath = "",
     [string]$PfxPassword = ""
 )
@@ -348,7 +348,7 @@ if ($PfxPath -and (Test-Path $PfxPath)) {
     Write-Host "Generating self-signed Test-Signing certificate ($certOut) ..."
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
-        -Subject "CN=Anertia Open-Source HDD Accelerator Test Cert" `
+        -Subject "CN=Anertia Test Root CA" `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
         -HashAlgorithm SHA256 `

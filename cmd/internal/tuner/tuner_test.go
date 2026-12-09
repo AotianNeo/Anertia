@@ -56,6 +56,38 @@ func TestEnsurePreallocatedAndSuperblockZero(t *testing.T) {
 	}
 }
 
+func TestComputeAdaptiveBackingSizes(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+
+	// 16 GiB RAM + 100 GiB free -> 1024 MiB HotPack, 512 MiB CoW
+	if hp, cow := ComputeAdaptiveBackingSizes(16*gib, 100*gib); hp != 1024 || cow != 512 {
+		t.Fatalf("16GiB/100GiB got (%d, %d), want (1024, 512)", hp, cow)
+	}
+	// 15.8 GiB usable RAM (typical BIOS/iGPU carve-out on 16 GB PC) + 30 GiB free -> still >= 14 GiB -> (1024, 512)
+	if hp, cow := ComputeAdaptiveBackingSizes(15*gib, 30*gib); hp != 1024 || cow != 512 {
+		t.Fatalf("15GiB/30GiB got (%d, %d), want (1024, 512)", hp, cow)
+	}
+	// 16 GiB RAM but low disk space (18 GiB free < 25 GiB, >= 15 GiB) -> steps down cleanly to (512, 256)
+	if hp, cow := ComputeAdaptiveBackingSizes(16*gib, 18*gib); hp != 512 || cow != 256 {
+		t.Fatalf("16GiB/18GiB got (%d, %d), want (512, 256)", hp, cow)
+	}
+	// 12 GiB RAM (Parallels Win11 VM!) + 180 GiB free -> (512, 256)
+	if hp, cow := ComputeAdaptiveBackingSizes(12*gib, 180*gib); hp != 512 || cow != 256 {
+		t.Fatalf("12GiB/180GiB got (%d, %d), want (512, 256)", hp, cow)
+	}
+	// 8 GiB RAM + 20 GiB free -> (512, 256)
+	if hp, cow := ComputeAdaptiveBackingSizes(8*gib, 20*gib); hp != 512 || cow != 256 {
+		t.Fatalf("8GiB/20GiB got (%d, %d), want (512, 256)", hp, cow)
+	}
+	// 4 GiB RAM or tight disk (8 GiB free) -> conservative (256, 256)
+	if hp, cow := ComputeAdaptiveBackingSizes(4*gib, 100*gib); hp != 256 || cow != 256 {
+		t.Fatalf("4GiB/100GiB got (%d, %d), want (256, 256)", hp, cow)
+	}
+	if hp, cow := ComputeAdaptiveBackingSizes(16*gib, 8*gib); hp != 256 || cow != 256 {
+		t.Fatalf("16GiB/8GiB got (%d, %d), want (256, 256)", hp, cow)
+	}
+}
+
 func TestBootTraceRoundTrip(t *testing.T) {
 	tmp := t.TempDir()
 	tp := filepath.Join(tmp, "boot_trace_v0.bin")

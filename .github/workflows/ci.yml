@@ -9,7 +9,7 @@ on:
 
 jobs:
   core-and-go-tests:
-    name: C11 Core Fuzz (ASan/UBSan) & Go Tests
+    name: C11 Core Fuzz (ASan/UBSan), Physics Bench & Go Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,12 +19,16 @@ jobs:
           go-version: '1.22'
           cache: false
 
-      - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite
+      - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite & Physics Benchmark
         run: |
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
             -o /tmp/test_anertia
           /tmp/test_anertia
+          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
+            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
+            -lm -o /tmp/bench_hdd_physics
+          rm -f /tmp/test_anertia /tmp/bench_hdd_physics
 
       - name: Run Go Unit Tests & Cross-Compile Check (amd64 + arm64)
         working-directory: cmd
@@ -48,7 +52,7 @@ jobs:
           PY
 
   build-wdk-windows:
-    name: Build Real WDK x64 & ARM64 Kernel Drivers & WinPE Packages
+    name: Build Real WDK x64 & ARM64 Kernel Drivers, GUI Installers & WinPE Packages
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,12 +103,12 @@ jobs:
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.0.0.0
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.1.0.0
 
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK ARM64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.0.0.0
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.1.0.0
 
       - name: Verify PE Headers (x64 & ARM64) & Digital Signatures
         shell: pwsh
@@ -145,59 +149,127 @@ jobs:
               }
           }
 
-      - name: Build Go CLI (anertia-ctl.exe) & SCM Service (anertia-svc.exe) for x64 & ARM64
+      - name: Build Go CLI, SCM Service & Self-Contained Signed GUI Installers (x64 & ARM64)
         shell: pwsh
         run: |
+          $env:CGO_ENABLED = "0"
           Push-Location cmd
           $env:GOOS = "windows"
-
           $env:GOARCH = "amd64"
           go test -count=1 ./...
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (x64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (x64) failed" }
 
           $env:GOARCH = "arm64"
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-ctl.exe .\anertia-ctl
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (arm64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
-
+          if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (arm64) failed" }
           Pop-Location
+
+          $hostToolArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+          $signtoolExe = (Get-ChildItem -Path packages -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\$hostToolArch\\" } | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $signtoolExe) {
+              $winKits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+              $signtoolExe = (Get-ChildItem -Path $winKits -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "\\$hostToolArch\\|\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          }
+          if (-not $signtoolExe) { throw "signtool.exe not found!" }
+
+          $payloadDir = "cmd\anertia-gui\payload"
+          $guiTargets = @(
+              @{ Arch = "x64";   GoArch = "amd64"; PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
+              @{ Arch = "arm64"; GoArch = "arm64"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+          )
+          try {
+              foreach ($gt in $guiTargets) {
+                  New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+                  Get-ChildItem $payloadDir -File -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -notin @("stub.txt", ".keep") } |
+                      Remove-Item -Force
+
+                  foreach ($fn in @("anertia.sys", "anertia.inf", "anertia.cat", "AnertiaTest.cer", "anertia-ctl.exe", "anertia-svc.exe")) {
+                      Copy-Item (Join-Path $gt.PkgDir $fn) (Join-Path $payloadDir $fn) -Force
+                  }
+
+                  $setupOut = "dist\Anertia-Setup-$($gt.Arch).exe"
+                  Push-Location cmd
+                  $env:CGO_ENABLED = "0"
+                  $env:GOOS = "windows"
+                  $env:GOARCH = $gt.GoArch
+                  go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
+                  $buildExit = $LASTEXITCODE
+                  Pop-Location
+                  if ($buildExit -ne 0) { throw "go build Anertia-Setup-$($gt.Arch).exe failed (exit $buildExit)" }
+
+                  $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path (Join-Path $gt.PkgDir "AnertiaTest.cer")).Path)
+                  & $signtoolExe sign /v /s My /sha1 $certObj.Thumbprint /fd SHA256 $setupOut
+                  if ($LASTEXITCODE -ne 0) { throw "SignTool failed on $setupOut" }
+
+                  $sigSetup = Get-AuthenticodeSignature $setupOut
+                  if (-not $sigSetup.SignerCertificate) { throw "$setupOut is missing Authenticode signature!" }
+
+                  $exeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $setupOut).Path)
+                  $peOff = [BitConverter]::ToInt32($exeBytes, 0x3C)
+                  $machine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
+                  $subsys = [BitConverter]::ToUInt16($exeBytes, $peOff + 24 + 68)
+                  Write-Host ("[{0}] {1}: Machine=0x{2:X4} Subsystem={3} SignedBy={4}" -f $gt.Arch, $setupOut, $machine, $subsys, $sigSetup.SignerCertificate.Subject)
+                  if ($machine -ne $gt.ExpectedMachine -or $subsys -ne 2) {
+                      throw "Unexpected GUI Setup PE header on $setupOut (Machine=0x$($machine.ToString('X4')), Subsystem=$subsys)"
+                  }
+
+                  Copy-Item $setupOut (Join-Path $gt.PkgDir "Anertia-Setup-$($gt.Arch).exe") -Force
+              }
+          } finally {
+              Get-ChildItem $payloadDir -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -notin @("stub.txt", ".keep") } |
+                  Remove-Item -Force
+          }
 
       - name: Assemble Ready-to-Use WinPE / Windows Bundles (x64 & ARM64)
         shell: pwsh
         run: |
+          $scriptFiles = @(Get-ChildItem scripts -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.cmd', '.ps1') })
           foreach ($dir in @("dist\package-x64", "dist\package-arm64")) {
-              Copy-Item scripts\*.cmd $dir\
-              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\
+              foreach ($sf in $scriptFiles) {
+                  Copy-Item $sf.FullName $dir\ -Force
+              }
+              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\ -Force
               Write-Host "=== Contents of $dir ==="
               Get-ChildItem $dir | Format-Table Name, Length
           }
           Compress-Archive -Path dist\package-x64\* -DestinationPath dist\Anertia-win64-pe.zip -Force
           Compress-Archive -Path dist\package-arm64\* -DestinationPath dist\Anertia-win-arm64-pe.zip -Force
 
-      - name: Upload Signed x64 Driver & WinPE Bundle Artifact
+      - name: Upload Signed x64 Driver, GUI Setup & WinPE Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Anertia-win64-pe
           path: |
+            dist/Anertia-Setup-x64.exe
             dist/Anertia-win64-pe.zip
+            dist/package-x64/Anertia-Setup-x64.exe
             dist/package-x64/anertia.sys
             dist/package-x64/anertia.inf
             dist/package-x64/anertia.cat
             dist/package-x64/AnertiaTest.cer
             dist/package-x64/anertia-ctl.exe
             dist/package-x64/anertia-svc.exe
-            dist/package-x64/*.cmd
 
-      - name: Upload Signed ARM64 Driver & WinPE Bundle Artifact
+      - name: Upload Signed ARM64 Driver, GUI Setup & WinPE Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Anertia-win-arm64-pe
           path: |
+            dist/Anertia-Setup-arm64.exe
             dist/Anertia-win-arm64-pe.zip
+            dist/package-arm64/Anertia-Setup-arm64.exe
             dist/package-arm64/anertia.sys
             dist/package-arm64/anertia.inf
             dist/package-arm64/anertia.cat
             dist/package-arm64/AnertiaTest.cer
             dist/package-arm64/anertia-ctl.exe
             dist/package-arm64/anertia-svc.exe
-            dist/package-arm64/*.cmd

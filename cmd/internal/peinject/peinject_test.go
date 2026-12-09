@@ -21,6 +21,9 @@ func TestVolumeClassGUIDMatchesWindowsAndINF(t *testing.T) {
 	if VolumeClassGUID != wantGUID {
 		t.Fatalf("VolumeClassGUID = %q, want %q (GUID_DEVCLASS_VOLUME)", VolumeClassGUID, wantGUID)
 	}
+	if DriverService != "Anertia" || UserService != "AnertiaSvc" || DriverFileName != "anertia.sys" {
+		t.Fatalf("unexpected Anertia constants: %s / %s / %s", DriverService, UserService, DriverFileName)
+	}
 	infPath := filepath.Join("..", "..", "..", "driver", "anertia.inf")
 	if raw, err := os.ReadFile(infPath); err == nil {
 		if !strings.Contains(strings.ToUpper(string(raw)), strings.ToUpper(VolumeClassGUID)) {
@@ -30,21 +33,21 @@ func TestVolumeClassGUIDMatchesWindowsAndINF(t *testing.T) {
 }
 
 func TestMergeUpperFilters(t *testing.T) {
-	got := MergeUpperFilters([]string{"volsnap", "rdyboost"}, "Anertia", true)
+	got := MergeUpperFilters([]string{"volsnap", "rdyboost"}, DriverService, true)
 	want := []string{"volsnap", "rdyboost", "Anertia"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("add got %v, want %v", got, want)
 	}
 
 	// Idempotent dedup
-	got2 := MergeUpperFilters([]string{"volsnap", "anertia", "fvevol"}, "Anertia", true)
+	got2 := MergeUpperFilters([]string{"volsnap", "anertia", "fvevol"}, DriverService, true)
 	want2 := []string{"volsnap", "fvevol", "Anertia"}
 	if !reflect.DeepEqual(got2, want2) {
 		t.Fatalf("dedup got %v, want %v", got2, want2)
 	}
 
 	// Clean remove preserves all stock Windows volume filters!
-	got3 := MergeUpperFilters(want2, "Anertia", false)
+	got3 := MergeUpperFilters(want2, DriverService, false)
 	want3 := []string{"volsnap", "fvevol"}
 	if !reflect.DeepEqual(got3, want3) {
 		t.Fatalf("remove got %v, want %v", got3, want3)
@@ -67,7 +70,7 @@ func TestBuildWinCertBlob(t *testing.T) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "Anertia Test"},
+		Subject:      pkix.Name{CommonName: "Anertia Test Root CA"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 	}
@@ -93,5 +96,43 @@ func TestBuildWinCertBlob(t *testing.T) {
 	}
 	if gotDerLen := binary.LittleEndian.Uint32(blob[40:44]); int(gotDerLen) != len(der) {
 		t.Fatalf("der len = %d, want %d", gotDerLen, len(der))
+	}
+}
+
+func TestPowerPolicyAndSimTierParsers(t *testing.T) {
+	if m, err := ParsePowerPolicyMode("auto"); err != nil || m != PowerPolicyAuto {
+		t.Fatalf("ParsePowerPolicyMode(auto) = (%d, %v)", m, err)
+	}
+	if m, err := ParsePowerPolicyMode("aggressive"); err != nil || m != PowerPolicyForceAggressive {
+		t.Fatalf("ParsePowerPolicyMode(aggressive) = (%d, %v)", m, err)
+	}
+	if m, err := ParsePowerPolicyMode("safe-desktop"); err != nil || m != PowerPolicyForceSafe3s {
+		t.Fatalf("ParsePowerPolicyMode(safe-desktop) = (%d, %v)", m, err)
+	}
+	if _, err := ParsePowerPolicyMode("bogus"); err == nil {
+		t.Fatal("expected error for invalid power mode")
+	}
+
+	cases := map[string]uint32{
+		"real":         SimPowerTierReal,
+		"battery-ok":   SimPowerTierBatteryOK,
+		"safe-desktop": SimPowerTierSafeDesktop,
+		"low-battery":  SimPowerTierLowBatteryWT,
+	}
+	for in, want := range cases {
+		got, err := ParseSimulatePowerTier(in)
+		if err != nil || got != want {
+			t.Fatalf("ParseSimulatePowerTier(%q) = (%d, %v), want %d", in, got, err, want)
+		}
+	}
+	if _, err := ParseSimulatePowerTier("invalid-tier"); err == nil {
+		t.Fatal("expected error for invalid power-sim tier")
+	}
+
+	if got := NormalizeDriveRoot(`c:\FakeWinPEImage\`); got != `C:\FakeWinPEImage` {
+		t.Fatalf("NormalizeDriveRoot(staging) = %q, want %q", got, `C:\FakeWinPEImage`)
+	}
+	if got := NormalizeDriveRoot(`c`); got != `C:` {
+		t.Fatalf("NormalizeDriveRoot(c) = %q, want C:", got)
 	}
 }

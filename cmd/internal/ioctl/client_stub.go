@@ -9,14 +9,15 @@ var errNotWindows = errors.New("Anertia kernel driver IOCTL is only available on
 type Client struct{}
 
 type VolumeDiskInfo struct {
-	DriveLetter     string
-	DiskNumber      uint32
-	PartitionNumber uint32
-	BytesPerSector  uint32
-	BytesPerCluster uint64
-	TotalClusters   uint64
-	VolumeBytes     uint64
-	MftByteOffset   uint64
+	DriveLetter      string
+	DiskNumber       uint32
+	PartitionNumber  uint32
+	BytesPerSector   uint32
+	BytesPerCluster  uint64
+	TotalClusters    uint64
+	VolumeBytes      uint64
+	MftByteOffset    uint64
+	NtfsSerialNumber uint64
 }
 
 func Open() (*Client, error)                                       { return nil, errNotWindows }

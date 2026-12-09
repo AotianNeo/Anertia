@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/AotianNeo/Anertia/internal/bench"
 	"github.com/AotianNeo/Anertia/internal/ioctl"
 	"github.com/AotianNeo/Anertia/internal/peinject"
 	"github.com/AotianNeo/Anertia/internal/tuner"
@@ -61,29 +62,51 @@ func formatFlags(f uint32) string {
 	if (f & ioctl.VolFlagSystemDisk) != 0 {
 		parts = append(parts, "SYSTEM_DISK")
 	}
+	if (f & ioctl.VolFlagEarlyCowReplayed) != 0 {
+		parts = append(parts, "EARLY_COW_REPLAYED")
+	}
+	if (f & ioctl.VolFlagEarlyHotPackLoaded) != 0 {
+		parts = append(parts, "EARLY_HOTPACK_LOADED")
+	}
+	if (f & ioctl.VolFlagPowerBatteryOK) != 0 {
+		parts = append(parts, "POWER_BATTERY_OK")
+	}
+	if (f & ioctl.VolFlagPowerSafeDesktop) != 0 {
+		parts = append(parts, "POWER_SAFE_DESKTOP")
+	}
+	if (f & ioctl.VolFlagPowerLowBatteryWT) != 0 {
+		parts = append(parts, "POWER_LOW_BATTERY_WT")
+	}
 	return strings.Join(parts, " | ")
 }
 
 func usage() {
-	fmt.Println(`Anertia v1.0.1 — Automatic Mechanical HDD Accelerator for Windows 10 & Windows 11
+	fmt.Println(`Anertia v1.1.0 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE
 
 Usage:
-  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack & outer-track stats
+  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack & power-tier stats
   anertia-ctl outer-status [--drive C:] [--json]    Inspect physical outer-track LBA/LCN placement & cluster locks
   anertia-ctl verify-lock [--drive C:] [--json]     Verify MARK_HANDLE_PROTECT_CLUSTERS & exclusive CoW file lock
+  anertia-ctl bench [--drive C:] [--threads 16] [--size-mb 256] [--ops 16000]
+                                                    Run unbuffered (FILE_FLAG_NO_BUFFERING) A/B benchmark & torture
   anertia-ctl flush [--destage]                     Flush all dirty writes in LBA elevator order
   anertia-ctl pause | resume                        Pause or resume caching cleanly
-  anertia-ctl policy --max-mb <N|0> --defer-ms <N>  Adjust elastic RAM cap or defer-write latency
-  anertia-ctl cow-enable [--drive C:] [--size-mb 256] [--force-outer] [--attach-direct]
-                                                      Preallocate contiguous extent, lock clusters & attach CoW Log
+  anertia-ctl policy [--max-mb <N|0>] [--defer-ms <N>] [--power-mode auto|aggressive|safe-desktop]
+                                                    Adjust elastic RAM cap, defer-write latency, or power policy
+  anertia-ctl power-sim --tier real|battery-ok|safe-desktop|low-battery
+                                                    Simulate battery/UPS/low-battery power tiers live
+  anertia-ctl cow-enable [--drive C:] [--size-mb 0] [--force-outer] [--attach-direct]
+                                                    Preallocate contiguous extent, lock clusters & attach CoW Log
   anertia-ctl cow-disable [--drive C:]              Destage & detach L2 Sequential CoW Write-Log
-  anertia-ctl hotpack-save [--drive C:] [--size-mb 256] [--force-outer]
-                                                      Seal contiguous HotPack for fast cold boot
+  anertia-ctl hotpack-save [--drive C:] [--size-mb 0] [--force-outer]
+                                                    Seal contiguous HotPack for Phase-0 fast cold boot
   anertia-ctl hotpack-load [--drive C:]             Stream HotPack into L1 RAM (verifies offline guard)
   anertia-ctl tune                                  Apply safe Win10/Win11 HDD background-I/O relief
-  anertia-ctl inject [--target C:] [--pkg-dir .]    WinPE offline injection right after WIM apply!
+  anertia-ctl inject [--target C:] [--pkg-dir .] [--power-mode auto|aggressive|safe-desktop]
+                                                    WinPE offline injection right after WIM apply!
   anertia-ctl uninject [--target C:]                WinPE offline clean rollback
-  anertia-ctl install-live [--pkg-dir .]            Install into live Windows 10/11 (Admin)
+  anertia-ctl install-live [--pkg-dir .] [--power-mode auto|aggressive|safe-desktop]
+                                                    Install into live Windows 10/11 (Admin)
   anertia-ctl uninstall-live                        Remove from live Windows 10/11 (Admin)`)
 }
 
@@ -133,7 +156,7 @@ func cmdStatus(args []string) int {
 		return 0
 	}
 
-	fmt.Printf("=== Anertia v%d.%d.%d Kernel Accelerator Status ===\n", gs.VersionMajor, gs.VersionMinor, gs.VersionPatch)
+	fmt.Printf("=== Anertia v%d.%d.%d Zero-Inertia Storage Engine Status ===\n", gs.VersionMajor, gs.VersionMinor, gs.VersionPatch)
 	fmt.Printf("System RAM      : %s\n", formatBytes(gs.TotalPhysicalRamBytes))
 	fmt.Printf("Elastic Cache   : %s used / %s budget (Dirty: %s)\n",
 		formatBytes(gs.TotalCacheUsedBytes), formatBytes(gs.TotalCacheBudgetBytes), formatBytes(gs.TotalDirtyBytes))
@@ -284,6 +307,49 @@ func main() {
 	case "verify-lock":
 		os.Exit(cmdVerifyLock(args))
 
+	case "bench", "benchmark":
+		fs := flag.NewFlagSet("bench", flag.ExitOnError)
+		drive := fs.String("drive", "C:", "target cached drive letter")
+		threads := fs.Int("threads", bench.DefaultThreads, "concurrent unbuffered worker threads")
+		sizeMB := fs.Int("size-mb", bench.DefaultSizeMB, "benchmark file size in MiB (>= 16)")
+		ops := fs.Int("ops", bench.DefaultOps, "total random 4 KiB I/O operations per phase")
+		syncOps := fs.Int("sync-ops", bench.DefaultSyncOps, "1-thread sync 4 KiB + FlushFileBuffers commits per phase")
+		keepFile := fs.Bool("keep-file", false, "do not delete temporary AnertiaBench directory on exit")
+		asJSON := fs.Bool("json", false, "output JSON report")
+		_ = fs.Parse(args)
+
+		c, err := ioctl.Open()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		defer c.Close()
+
+		var prog func(string)
+		if !*asJSON {
+			prog = func(msg string) { fmt.Println(msg) }
+		}
+		rep, err := bench.Run(c, bench.Config{
+			Drive:    *drive,
+			Threads:  *threads,
+			SizeMB:   *sizeMB,
+			Ops:      *ops,
+			SyncOps:  *syncOps,
+			KeepFile: *keepFile,
+		}, prog)
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+		} else if rep.Drive != "" {
+			fmt.Println()
+			fmt.Print(bench.FormatReportTable(rep))
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bench failed: %v\n", err)
+			os.Exit(1)
+		}
+
 	case "flush":
 		fs := flag.NewFlagSet("flush", flag.ExitOnError)
 		destage := fs.Bool("destage", true, "also destage L2 CoW log to home LBAs")
@@ -322,13 +388,24 @@ func main() {
 		maxMB := fs.Int("max-mb", -1, "max elastic RAM MB (0=auto)")
 		deferMs := fs.Int("defer-ms", -1, "defer-write latency ms (0=write-through)")
 		strict := fs.Int("strict-flush", -1, "1=honor every app flush immediately, 0=smart coalescing")
+		powerMode := fs.String("power-mode", "", "power policy mode: auto | aggressive | safe-desktop")
 		_ = fs.Parse(args)
-		c, err := ioctl.Open()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+
+		didPower := false
+		if strings.TrimSpace(*powerMode) != "" {
+			mode, perr := peinject.ParsePowerPolicyMode(*powerMode)
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", perr)
+				os.Exit(1)
+			}
+			if err := peinject.SetPowerPolicyMode(mode); err != nil {
+				fmt.Fprintf(os.Stderr, "error setting PowerPolicyMode: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("Persisted PowerPolicyMode = %s.\n", peinject.FormatPowerPolicyMode(mode))
+			didPower = true
 		}
-		defer c.Close()
+
 		req := ioctl.PolicyRequest{VolumeID: ioctl.AllVolumesID}
 		if *maxMB >= 0 {
 			req.SetMask |= ioctl.PolicySetMaxRam
@@ -343,19 +420,51 @@ func main() {
 			req.HonorAppFlush = uint32(*strict)
 		}
 		if req.SetMask == 0 {
-			fmt.Fprintln(os.Stderr, "specify at least one of --max-mb, --defer-ms, or --strict-flush")
+			if didPower {
+				os.Exit(0)
+			}
+			fmt.Fprintln(os.Stderr, "specify at least one of --max-mb, --defer-ms, --strict-flush, or --power-mode")
 			os.Exit(1)
 		}
+		c, err := ioctl.Open()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		defer c.Close()
 		if err := c.SetPolicy(req); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println("Updated Anertia policy.")
 
+	case "power-sim":
+		fs := flag.NewFlagSet("power-sim", flag.ExitOnError)
+		tierStr := fs.String("tier", "", "simulated power tier: real | battery-ok | safe-desktop | low-battery")
+		_ = fs.Parse(args)
+		rawTier := strings.TrimSpace(*tierStr)
+		if rawTier == "" && fs.NArg() > 0 {
+			rawTier = fs.Arg(0)
+		}
+		if rawTier == "" {
+			fmt.Fprintln(os.Stderr, "usage: anertia-ctl power-sim --tier real|battery-ok|safe-desktop|low-battery")
+			os.Exit(1)
+		}
+		tier, err := peinject.ParseSimulatePowerTier(rawTier)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		if err := peinject.SetSimulatePowerTier(tier); err != nil {
+			fmt.Fprintf(os.Stderr, "power-sim failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Set SimulatePowerTier = %d: %s\n", tier, peinject.FormatSimulatePowerTier(tier))
+
 	case "cow-enable":
 		fs := flag.NewFlagSet("cow-enable", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
-		sizeMB := fs.Uint("size-mb", tuner.DefaultCowSizeMB, "sequential CoW journal size in MiB")
+		sizeMB := fs.Uint("size-mb", 0, "sequential CoW journal size in MiB (0 = adaptive 256..512 MiB)")
 		fresh := fs.Bool("format", false, "force fresh CoW superblock")
 		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
 		direct := fs.Bool("attach-direct", false, "attach directly without AnertiaSvc cluster lock / auto-detach")
@@ -375,8 +484,9 @@ func main() {
 		if pinned {
 			mode = "service-pinned (MARK_HANDLE_PROTECT_CLUSTERS + AUTO_DETACH_ON_CLOSE)"
 		}
+		actualMB := metrics.FileBytes / (1024 * 1024)
 		fmt.Printf("L2 Sequential CoW Write-Log attached on %s (%s, %d MiB, %s).\n  %s\n",
-			*drive, metrics.FilePath, *sizeMB, mode, ioctl.FormatOuterTrackSummary(metrics))
+			*drive, metrics.FilePath, actualMB, mode, ioctl.FormatOuterTrackSummary(metrics))
 
 	case "cow-disable":
 		fs := flag.NewFlagSet("cow-disable", flag.ExitOnError)
@@ -397,12 +507,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "cow-disable failed: %v\n", err)
 			os.Exit(1)
 		}
+		_ = peinject.DisarmBootPhase0Cow()
 		fmt.Printf("Destaged and detached L2 Sequential CoW Write-Log on %s.\n", *drive)
 
 	case "hotpack-save":
 		fs := flag.NewFlagSet("hotpack-save", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
-		sizeMB := fs.Uint("size-mb", tuner.DefaultHotPackSizeMB, "HotPack file size in MiB")
+		sizeMB := fs.Uint("size-mb", 0, "HotPack file size in MiB (0 = adaptive 256..1024 MiB)")
 		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
@@ -456,12 +567,19 @@ func main() {
 		skipSvc := fs.Bool("skip-service", false, "only inject kernel driver without companion service")
 		forceAll := fs.Bool("force-all-disks", false, "bypass rotational HDD check on system disk (VM testing)")
 		nonSys := fs.Bool("cache-non-system-disks", false, "also accelerate secondary physical disks beyond the OS system disk")
+		powerMode := fs.String("power-mode", "auto", "power policy mode: auto | aggressive | safe-desktop")
 		_ = fs.Parse(args)
+		pm, perr := peinject.ParsePowerPolicyMode(*powerMode)
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", perr)
+			os.Exit(1)
+		}
 		rep, err := peinject.InjectOffline(peinject.InjectOptions{
 			TargetRoot:          *target,
 			PackageDir:          *pkgDir,
 			SkipBCD:             *skipBCD,
 			SkipService:         *skipSvc,
+			PowerPolicyMode:     pm,
 			ForceAllDisks:       *forceAll,
 			CacheNonSystemDisks: *nonSys,
 		})
@@ -504,10 +622,17 @@ func main() {
 		skipBCD := fs.Bool("skip-bcd", false, "do not patch live BCD testsigning")
 		forceAll := fs.Bool("force-all-disks", false, "bypass rotational HDD check on system disk (VM testing)")
 		nonSys := fs.Bool("cache-non-system-disks", false, "also accelerate secondary physical disks beyond the OS system disk")
+		powerMode := fs.String("power-mode", "auto", "power policy mode: auto | aggressive | safe-desktop")
 		_ = fs.Parse(args)
+		pm, perr := peinject.ParsePowerPolicyMode(*powerMode)
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", perr)
+			os.Exit(1)
+		}
 		rep, err := peinject.InstallLive(peinject.InjectOptions{
 			PackageDir:          *pkgDir,
 			SkipBCD:             *skipBCD,
+			PowerPolicyMode:     pm,
 			ForceAllDisks:       *forceAll,
 			CacheNonSystemDisks: *nonSys,
 		})

@@ -1,7 +1,7 @@
 ;
-; Anertia -- Automatic Mechanical HDD Accelerator (Boot-Start Volume Upper Filter)
+; Anertia -- Zero-Inertia Kernel Storage Phase-Transition Engine (Boot-Start Volume Upper Filter)
 ; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-26H1) x64 & ARM64
-; Supports WinPE offline injection via DISM /Image:C:\ /Add-Driver /ForceUnsigned
+; Supports Live OS Install & WinPE Offline Injection via DISM /Image:C:\ /Add-Driver /ForceUnsigned
 ;
 
 [Version]
@@ -9,12 +9,12 @@ Signature   = "$WINDOWS NT$"
 Class       = Volume
 ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
 Provider    = %ProviderName%
-DriverVer   = 12/09/2026,1.0.0.0
+DriverVer   = 12/09/2026,1.1.0.0
 CatalogFile = anertia.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir       = 12
+DefaultDestDir     = 12
 Anertia_CopyFiles  = 12
 
 [SourceDisksNames]
@@ -67,10 +67,12 @@ HKR,"Parameters","DeferWriteMs",0x00010001,15000
 HKR,"Parameters","MaxRamMB",0x00010001,0
 HKR,"Parameters","MinRamMB",0x00010001,0
 HKR,"Parameters","HonorAppFlush",0x00010001,0
+HKR,"Parameters","PowerPolicyMode",0x00010001,0
+HKR,"Parameters","CacheNonSystemDisks",0x00010001,0
 
 [Strings]
-ProviderName          = "Anertia Project"
-ManufacturerName      = "Anertia Project"
-DiskName              = "Anertia HDD Accelerator Driver Package"
-Anertia.DeviceDesc  = "Anertia Accelerated Storage Volume"
-Anertia.ServiceDesc = "Anertia HDD Volume Accelerator Driver"
+ProviderName        = "Anertia Project"
+ManufacturerName    = "Anertia Project"
+DiskName            = "Anertia Zero-Inertia Storage Engine Driver Package"
+Anertia.DeviceDesc  = "Anertia Zero-Inertia Storage Volume"
+Anertia.ServiceDesc = "Anertia Zero-Inertia Kernel Storage Engine"
