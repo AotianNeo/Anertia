@@ -2,6 +2,7 @@
 #define ANERTIA_CORE_H
 
 #include "cache_platform.h"
+#include "ml_cache.h"
 
 /*
  * Block geometry:
@@ -93,6 +94,16 @@ struct _IC_COW_LOG *ic_cache_get_cow_log(IC_CACHE *c);
 IC_RESULT ic_cache_read(IC_CACHE *c, ic_u64 byte_offset, void *buf, ic_u32 len);
 IC_RESULT ic_cache_write(IC_CACHE *c, ic_u64 byte_offset, const void *buf, ic_u32 len, ic_u32 write_flags);
 
+/* Async NCQ (QD=32) fast-path helpers (worker-thread only; zero internal locks!) */
+int       ic_cache_is_full_hit(const IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
+int       ic_cache_try_read_hit(IC_CACHE *c, ic_u64 byte_offset, void *buf, ic_u32 len);
+int       ic_cache_range_is_clean_disk(const IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
+void      ic_cache_populate_clean(IC_CACHE *c, ic_u64 byte_offset, const void *buf, ic_u32 len);
+int       ic_cache_predict_bypass_read_async(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
+void      ic_cache_record_async_read_bypass(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len, int ml_gate_bypass);
+int       ic_cache_should_bypass_write_async(const IC_CACHE *c, ic_u64 byte_offset, ic_u32 len, ic_u32 write_flags);
+void      ic_cache_invalidate_clean_range(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
+
 /*
  * Flush control:
  *   strict_barrier = 0: application IRP_MJ_FLUSH_BUFFERS (honored if honor_app_flush=1 or write-through,
@@ -122,13 +133,25 @@ IC_RESULT ic_cache_invalidate_clean(IC_CACHE *c);
 ic_u32    ic_cache_copy_boot_trace(const IC_CACHE *c, ic_u64 *out_blocks, ic_u32 max_entries);
 IC_RESULT ic_cache_prefetch_blocks(IC_CACHE *c, const ic_u64 *block_indices, ic_u32 count);
 
-/* Persistent Outer-Track HotPack helpers (export hottest clean T2/T1 blocks & fast T2 cold-boot preload) */
-typedef int (*IC_HOT_BLOCK_VISITOR)(void *ctx, ic_u64 block_idx, const ic_u8 *data_16k);
+/* Persistent HotPack helpers (export hottest clean boot-trace/T2/T1 blocks with exact valid_mask & fast T2 cold-boot preload) */
+typedef int (*IC_HOT_BLOCK_VISITOR)(void *ctx, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k);
 ic_u32    ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BLOCK_VISITOR visitor, void *ctx);
+void      ic_cache_hotpack_seal_begin(IC_CACHE *c);
+int       ic_cache_block_may_be_in_hotpack(const IC_CACHE *c, ic_u64 block_idx);
+IC_RESULT ic_cache_preload_hot_block_masked(IC_CACHE *c, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k);
 IC_RESULT ic_cache_preload_hot_block(IC_CACHE *c, ic_u64 block_idx, const ic_u8 *data_16k);
 ic_u64    ic_cache_volume_bytes(const IC_CACHE *c);
 
 /* Telemetry snapshot */
 void      ic_cache_get_stats(const IC_CACHE *c, IC_STATS *out_stats);
+
+/* Control-Plane ML / Integer Data-Plane API (worker-thread only; zero internal locks!) */
+void      ic_cache_set_ml_enabled(IC_CACHE *c, int enabled);
+int       ic_cache_get_ml_enabled(const IC_CACHE *c);
+IC_RESULT ic_cache_set_ml_model(IC_CACHE *c, const IC_ML_MODEL_BLOB *blob);
+void      ic_cache_reset_ml_model(IC_CACHE *c);
+ic_u32    ic_cache_read_ml_trace(IC_CACHE *c, IC_ML_TRACE_EVENT *out_events, ic_u32 max_entries,
+                                 IC_ML_TRACE_RESPONSE *out_meta);
+void      ic_cache_get_ml_stats(const IC_CACHE *c, IC_ML_STATS *out_stats);
 
 #endif /* ANERTIA_CORE_H */

@@ -5,10 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/AotianNeo/Anertia/internal/bench"
 	"github.com/AotianNeo/Anertia/internal/ioctl"
+	"github.com/AotianNeo/Anertia/internal/ml"
 	"github.com/AotianNeo/Anertia/internal/peinject"
 	"github.com/AotianNeo/Anertia/internal/tuner"
 )
@@ -77,14 +79,42 @@ func formatFlags(f uint32) string {
 	if (f & ioctl.VolFlagPowerLowBatteryWT) != 0 {
 		parts = append(parts, "POWER_LOW_BATTERY_WT")
 	}
+	if (f & ioctl.VolFlagMLEnabled) != 0 {
+		parts = append(parts, "ML-ACTIVE")
+	}
 	return strings.Join(parts, " | ")
 }
 
+func formatMLSummaryLine(st ioctl.MLStats) string {
+	state := "OFF (Pure ARC)"
+	if st.MLEnabled != 0 {
+		state = "ON"
+	}
+	verStr := "v0/builtin"
+	if st.ModelVersion > 0 {
+		verStr = fmt.Sprintf("v%d", st.ModelVersion)
+	}
+	prefPct := 0.0
+	if st.PrefetchIssued > 0 {
+		prefPct = 100.0 * float64(st.PrefetchHits) / float64(st.PrefetchIssued)
+	}
+	cbSuffix := ""
+	if st.CircuitBreakerLvl > 0 {
+		cbSuffix = fmt.Sprintf(" [CB-L%d]", st.CircuitBreakerLvl)
+	}
+	return fmt.Sprintf("%s (%s)%s | admit=%d, bypass=%d (false=%d), evict_rescues=%d | prefetch=%d (hits=%d, %.1f%%)",
+		state, verStr, cbSuffix, st.Admitted, st.Bypassed, st.ShadowFalseBypass,
+		st.EvictRescues, st.PrefetchIssued, st.PrefetchHits, prefPct)
+}
+
 func usage() {
-	fmt.Println(`Anertia v1.1.0 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE
+	fmt.Println(`Anertia v1.2.0 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE
 
 Usage:
-  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack & power-tier stats
+  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack, ML & power-tier stats
+  anertia-ctl ml-status [--drive C:] [--json]       Show detailed ML GBDT, circuit-breaker & Markov prefetch stats
+  anertia-ctl ml-toggle --enable | --disable [--reset-default] [--drive C:]
+                                                    Toggle kernel ML data-plane live (ON vs Pure ARC A/B testing)
   anertia-ctl outer-status [--drive C:] [--json]    Inspect physical outer-track LBA/LCN placement & cluster locks
   anertia-ctl verify-lock [--drive C:] [--json]     Verify MARK_HANDLE_PROTECT_CLUSTERS & exclusive CoW file lock
   anertia-ctl bench [--drive C:] [--threads 16] [--size-mb 256] [--ops 16000]
@@ -134,6 +164,7 @@ func cmdStatus(args []string) int {
 	}
 
 	outerByVol := make(map[uint32]tuner.DriveOuterStatus)
+	mlByVol := make(map[uint32]ioctl.MLStats)
 	for _, v := range vols {
 		if (v.Flags & ioctl.VolFlagCachingActive) == 0 {
 			continue
@@ -142,6 +173,9 @@ func cmdStatus(args []string) int {
 			if st, serr := tuner.InspectDriveOuterStatus(c, dl); serr == nil {
 				outerByVol[v.VolumeID] = st
 			}
+		}
+		if mst, merr := c.GetMLStats(v.VolumeID); merr == nil {
+			mlByVol[v.VolumeID] = mst
 		}
 	}
 
@@ -152,6 +186,7 @@ func cmdStatus(args []string) int {
 			"global":       gs,
 			"volumes":      vols,
 			"outer_tracks": outerByVol,
+			"ml_stats":     mlByVol,
 		})
 		return 0
 	}
@@ -187,6 +222,9 @@ func cmdStatus(args []string) int {
 			if v.CowSegmentsWritten > 0 || (v.Flags&ioctl.VolFlagCowLogAttached) != 0 {
 				fmt.Printf("  L2 Seq CoW    : segments=%d, logged=%d, destaged=%d, read_hits=%d\n",
 					v.CowSegmentsWritten, v.CowBlocksLogged, v.CowBlocksDestaged, v.CowReadHits)
+			}
+			if mst, ok := mlByVol[v.VolumeID]; ok {
+				fmt.Printf("  ML Engine     : %s\n", formatMLSummaryLine(mst))
 			}
 			if st, ok := outerByVol[v.VolumeID]; ok {
 				if st.CowPresent {
@@ -289,6 +327,222 @@ func cmdVerifyLock(args []string) int {
 	return 1
 }
 
+func cmdMLStatus(args []string) int {
+	fs := flag.NewFlagSet("ml-status", flag.ExitOnError)
+	drive := fs.String("drive", "", "filter to target drive letter (e.g. C:)")
+	volFlag := fs.Int("volume", -1, "filter to specific volume ID")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	c, err := ioctl.Open()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer c.Close()
+
+	type volMLReport struct {
+		VolumeID uint32        `json:"volume_id"`
+		Drive    string        `json:"drive,omitempty"`
+		Stats    ioctl.MLStats `json:"stats"`
+	}
+
+	var reports []volMLReport
+	if *drive != "" {
+		vol, _, err := tuner.MatchVolumeForDrive(c, *drive)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ml-status error matching %s: %v\n", *drive, err)
+			return 1
+		}
+		st, err := c.GetMLStats(vol.VolumeID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ml-status error querying vol #%d: %v\n", vol.VolumeID, err)
+			return 1
+		}
+		reports = append(reports, volMLReport{VolumeID: vol.VolumeID, Drive: *drive, Stats: st})
+	} else if *volFlag >= 0 {
+		vid := uint32(*volFlag)
+		st, err := c.GetMLStats(vid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ml-status error querying vol #%d: %v\n", vid, err)
+			return 1
+		}
+		reports = append(reports, volMLReport{VolumeID: vid, Stats: st})
+	} else {
+		vols, err := c.ListVolumes()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error listing volumes: %v\n", err)
+			return 1
+		}
+		for _, v := range vols {
+			if (v.Flags & ioctl.VolFlagCachingActive) == 0 {
+				continue
+			}
+			st, merr := c.GetMLStats(v.VolumeID)
+			if merr != nil {
+				continue
+			}
+			dl := tuner.FindDriveForVolume(v)
+			reports = append(reports, volMLReport{VolumeID: v.VolumeID, Drive: dl, Stats: st})
+		}
+	}
+
+	osDrive := os.Getenv("SystemDrive")
+	if osDrive == "" {
+		osDrive = "C:"
+	}
+	storePath := filepath.Join(tuner.DataDirForDrive(osDrive), ml.ModelStoreFileName)
+	var storeSize int64
+	var storePresent bool
+	if fi, serr := os.Stat(storePath); serr == nil {
+		storePresent = true
+		storeSize = fi.Size()
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"volumes":           reports,
+			"persisted_path":    storePath,
+			"persisted_present": storePresent,
+			"persisted_bytes":   storeSize,
+		})
+		return 0
+	}
+
+	fmt.Println("=== Anertia ML Control-Plane / Integer Data-Plane Status ===")
+	if storePresent {
+		fmt.Printf("Persisted Model : %s (%s)\n", storePath, formatBytes(uint64(storeSize)))
+	} else {
+		fmt.Printf("Persisted Model : %s (not saved yet; built-in default active)\n", storePath)
+	}
+	if len(reports) == 0 {
+		fmt.Println("No active accelerated HDD volumes found.")
+		return 0
+	}
+
+	for _, r := range reports {
+		st := r.Stats
+		label := fmt.Sprintf("Vol #%d", r.VolumeID)
+		if r.Drive != "" {
+			label += " (" + r.Drive + ")"
+		}
+		stateStr := "DISABLED (Pure ARC)"
+		if st.MLEnabled != 0 {
+			stateStr = "ENABLED (ML GBDT + Markov)"
+		}
+		modelSrc := "built-in default"
+		if st.ModelVersion > 0 {
+			modelSrc = "user-mode LRB trained"
+		}
+		totalGate := st.Admitted + st.Bypassed
+		bypassPct := 0.0
+		if totalGate > 0 {
+			bypassPct = 100.0 * float64(st.Bypassed) / float64(totalGate)
+		}
+		falseBypassPct := 0.0
+		if st.Bypassed > 0 {
+			falseBypassPct = 100.0 * float64(st.ShadowFalseBypass) / float64(st.Bypassed)
+		}
+		prefHitPct := 0.0
+		if st.PrefetchIssued > 0 {
+			prefHitPct = 100.0 * float64(st.PrefetchHits) / float64(st.PrefetchIssued)
+		}
+
+		fmt.Printf("\n[%s] %s\n", label, stateStr)
+		fmt.Printf("  Model           : version=%d (%s, active=%v) | effective_admit_thr=%d | circuit_breaker_lvl=%d\n",
+			st.ModelVersion, modelSrc, st.ModelActive != 0, st.EffectiveAdmitThr, st.CircuitBreakerLvl)
+		fmt.Printf("  Admission Gate  : admitted=%d, bypassed=%d (%.1f%%) | shadow_false_bypass=%d (%.2f%%)\n",
+			st.Admitted, st.Bypassed, bypassPct, st.ShadowFalseBypass, falseBypassPct)
+		fmt.Printf("  Eviction Rescue : evict_rescues=%d | total_inferences=%d\n",
+			st.EvictRescues, st.TotalInferences)
+		fmt.Printf("  Markov Prefetch : prefetch_issued=%d, prefetch_hits=%d (%.1f%%)\n",
+			st.PrefetchIssued, st.PrefetchHits, prefHitPct)
+		fmt.Printf("  Trace Ring      : trace_dropped=%d\n", st.TraceDropped)
+	}
+	return 0
+}
+
+func cmdMLToggle(args []string) int {
+	fs := flag.NewFlagSet("ml-toggle", flag.ExitOnError)
+	enable := fs.Bool("enable", false, "enable kernel ML data-plane (GBDT + Markov)")
+	disable := fs.Bool("disable", false, "disable kernel ML data-plane (Pure ARC A/B mode)")
+	resetDef := fs.Bool("reset-default", false, "restore built-in default kernel GBDT model")
+	drive := fs.String("drive", "", "target drive letter (default: all active HDD volumes)")
+	volFlag := fs.Int("volume", -1, "target specific volume ID")
+	_ = fs.Parse(args)
+
+	if !*enable && !*disable && fs.NArg() > 0 {
+		switch strings.ToLower(strings.TrimSpace(fs.Arg(0))) {
+		case "enable", "on", "1", "true":
+			*enable = true
+		case "disable", "off", "0", "false":
+			*disable = true
+		}
+	}
+
+	if *enable && *disable {
+		fmt.Fprintln(os.Stderr, "error: cannot specify both --enable and --disable")
+		return 1
+	}
+	if !*enable && !*disable && !*resetDef {
+		fmt.Fprintln(os.Stderr, "usage: anertia-ctl ml-toggle --enable | --disable [--reset-default] [--drive C:]")
+		return 1
+	}
+
+	c, err := ioctl.Open()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer c.Close()
+
+	targetVol := uint32(ioctl.AllVolumesID)
+	if *drive != "" {
+		vol, _, err := tuner.MatchVolumeForDrive(c, *drive)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error matching %s: %v\n", *drive, err)
+			return 1
+		}
+		targetVol = vol.VolumeID
+	} else if *volFlag >= 0 {
+		targetVol = uint32(*volFlag)
+	}
+
+	var req ioctl.MLSetModelRequest
+	req.VolumeID = targetVol
+	if *enable {
+		req.SetMask |= ioctl.MLSetEnabled
+		req.MLEnabled = 1
+	} else if *disable {
+		req.SetMask |= ioctl.MLSetEnabled
+		req.MLEnabled = 0
+	}
+	if *resetDef {
+		req.SetMask |= ioctl.MLResetDefault
+	}
+
+	if err := c.SetMLModel(req); err != nil {
+		fmt.Fprintf(os.Stderr, "ml-toggle failed: %v\n", err)
+		return 1
+	}
+
+	scope := "all active HDD volumes"
+	if targetVol != ioctl.AllVolumesID {
+		scope = fmt.Sprintf("volume #%d", targetVol)
+	}
+	if *enable {
+		fmt.Printf("Anertia ML engine ENABLED on %s (GBDT admission/eviction + Markov prefetch active).\n", scope)
+	} else if *disable {
+		fmt.Printf("Anertia ML engine DISABLED on %s (Pure ARC baseline mode active).\n", scope)
+	}
+	if *resetDef {
+		fmt.Printf("Restored built-in default kernel GBDT model on %s.\n", scope)
+	}
+	return 0
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -300,6 +554,12 @@ func main() {
 	switch sub {
 	case "status", "stats":
 		os.Exit(cmdStatus(args))
+
+	case "ml-status", "ml-stats":
+		os.Exit(cmdMLStatus(args))
+
+	case "ml-toggle":
+		os.Exit(cmdMLToggle(args))
 
 	case "outer-status":
 		os.Exit(cmdOuterStatus(args))
@@ -628,6 +888,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", perr)
 			os.Exit(1)
 		}
+		// Ensure any prior Phase-0 HotPack is disarmed before live install/upgrade overwrites binaries.
+		_ = peinject.DisarmBootPhase0HotPack()
 		rep, err := peinject.InstallLive(peinject.InjectOptions{
 			PackageDir:          *pkgDir,
 			SkipBCD:             *skipBCD,

@@ -15,8 +15,9 @@ const (
 	PageAlignBytes       = 4096
 	Block16KBytes        = 16384
 	Chunk64KBytes        = 65536
+	Chunk128KBytes       = 128 * 1024  // 128 KiB cold sequential & L1 warm-up chunk (<= async CacheAfterRead cap)
 	WriteAroundChunkSize = 1536 * 1024 // 1.5 MiB (> 1 MiB IC_WRITE_AROUND_THRESHOLD, 4 KiB aligned)
-	SeqSweepChunkSize    = 1024 * 1024 // 1.0 MiB sequential warm/verify buffer
+	SeqSweepChunkSize    = 1024 * 1024 // 1.0 MiB sequential read/verify buffer (>= 256 KiB IC_READ_AROUND_THRESHOLD)
 
 	DefaultThreads = 16
 	DefaultSizeMB  = 256
@@ -90,21 +91,30 @@ type TortureResult struct {
 }
 
 type Report struct {
-	Drive            string          `json:"drive"`
-	VolumeID         uint32          `json:"volume_id"`
-	BenchFilePath    string          `json:"bench_file_path"`
-	FileSizeMB       int             `json:"file_size_mb"`
-	Threads          int             `json:"threads"`
-	BaselineRandRead WorkloadMetrics `json:"baseline_rand_4k_read"`
-	BaselineRandWrt  WorkloadMetrics `json:"baseline_rand_4k_write"`
-	BaselineSyncWrt  WorkloadMetrics `json:"baseline_sync_4k_flush"`
-	AccelRandRead    WorkloadMetrics `json:"accel_rand_4k_read"`
-	AccelRandWrt     WorkloadMetrics `json:"accel_rand_4k_write"`
-	AccelSyncWrt     WorkloadMetrics `json:"accel_sync_4k_flush"`
-	ReadSpeedupX     float64         `json:"read_speedup_x"`
-	WriteSpeedupX    float64         `json:"write_speedup_x"`
-	SyncSpeedupX     float64         `json:"sync_speedup_x"`
-	Torture          TortureResult   `json:"torture"`
+	Drive               string          `json:"drive"`
+	VolumeID            uint32          `json:"volume_id"`
+	BenchFilePath       string          `json:"bench_file_path"`
+	FileSizeMB          int             `json:"file_size_mb"`
+	Threads             int             `json:"threads"`
+	BaselineColdSeq1M   WorkloadMetrics `json:"baseline_cold_seq_1m_read"`
+	BaselineColdSeq128K WorkloadMetrics `json:"baseline_cold_seq_128k_read"`
+	BaselineColdRand4K  WorkloadMetrics `json:"baseline_cold_rand_4k_q16"`
+	AccelColdSeq1M      WorkloadMetrics `json:"accel_cold_seq_1m_read"`
+	AccelColdSeq128K    WorkloadMetrics `json:"accel_cold_seq_128k_read"`
+	AccelColdRand4K     WorkloadMetrics `json:"accel_cold_rand_4k_q16"`
+	ColdSeq1MRatioX     float64         `json:"cold_seq_1m_ratio_x"`
+	ColdSeq128KRatioX   float64         `json:"cold_seq_128k_ratio_x"`
+	ColdRand4KRatioX    float64         `json:"cold_rand_4k_ratio_x"`
+	BaselineRandRead    WorkloadMetrics `json:"baseline_rand_4k_read"`
+	BaselineRandWrt     WorkloadMetrics `json:"baseline_rand_4k_write"`
+	BaselineSyncWrt     WorkloadMetrics `json:"baseline_sync_4k_flush"`
+	AccelRandRead       WorkloadMetrics `json:"accel_rand_4k_read"`
+	AccelRandWrt        WorkloadMetrics `json:"accel_rand_4k_write"`
+	AccelSyncWrt        WorkloadMetrics `json:"accel_sync_4k_flush"`
+	ReadSpeedupX        float64         `json:"read_speedup_x"`
+	WriteSpeedupX       float64         `json:"write_speedup_x"`
+	SyncSpeedupX        float64         `json:"sync_speedup_x"`
+	Torture             TortureResult   `json:"torture"`
 }
 
 // AllocAlignedBuffer returns a byte slice of exact length `size` whose starting virtual address
@@ -163,6 +173,41 @@ func CoprimeStride(numSlots uint64) uint64 {
 		stride += 2
 	}
 	return stride % numSlots
+}
+
+// ColdUnique4KSlot maps step (0..numBlocks16K-1) onto a scattered 4 KiB slot index whose enclosing
+// 16 KiB Anertia cache block is pairwise distinct across all steps, guaranteeing 100% pure cold-miss
+// reads (zero duplicate-block L1 hits) during Cold Random 4K (Q16) regression measurements.
+func ColdUnique4KSlot(numBlocks16K, stride16K, step uint64) uint64 {
+	if numBlocks16K == 0 {
+		return 0
+	}
+	blockIdx := (step * stride16K) % numBlocks16K
+	return blockIdx * (Block16KBytes / PageAlignBytes)
+}
+
+// ColdRand4KOpCount returns the maximum number of distinct-16KiB-block 4 KiB operations
+// (rounded down to a multiple of threads when possible) that fit within totalBytes.
+func ColdRand4KOpCount(totalBytes uint64, requestedOps int, threads int) int {
+	if threads < 1 {
+		threads = 1
+	}
+	numBlocks16K := int(totalBytes / Block16KBytes)
+	if numBlocks16K <= 0 {
+		return 0
+	}
+	ops := requestedOps
+	if ops <= 0 || ops > numBlocks16K {
+		ops = numBlocks16K
+	}
+	aligned := (ops / threads) * threads
+	if aligned >= threads {
+		return aligned
+	}
+	if numBlocks16K >= threads {
+		return threads
+	}
+	return numBlocks16K
 }
 
 const slotStampMagic = uint64(0x414E455243484B31) // "ANERCHK1"
@@ -246,39 +291,63 @@ func safeSpeedup(after, before float64) float64 {
 	return after / before
 }
 
-// FinalizeSpeedups computes the A/B speedup multipliers on Report.
+// FinalizeSpeedups computes the A/B speedup and cold-state regression ratios on Report.
 func (r *Report) FinalizeSpeedups() {
+	r.ColdSeq1MRatioX = safeSpeedup(r.AccelColdSeq1M.ThroughputMBs, r.BaselineColdSeq1M.ThroughputMBs)
+	r.ColdSeq128KRatioX = safeSpeedup(r.AccelColdSeq128K.ThroughputMBs, r.BaselineColdSeq128K.ThroughputMBs)
+	r.ColdRand4KRatioX = safeSpeedup(r.AccelColdRand4K.IOPS, r.BaselineColdRand4K.IOPS)
 	r.ReadSpeedupX = safeSpeedup(r.AccelRandRead.IOPS, r.BaselineRandRead.IOPS)
 	r.WriteSpeedupX = safeSpeedup(r.AccelRandWrt.IOPS, r.BaselineRandWrt.IOPS)
 	r.SyncSpeedupX = safeSpeedup(r.AccelSyncWrt.IOPS, r.BaselineSyncWrt.IOPS)
 }
 
-// FormatReportTable renders a clean Before-vs-After (Paused Pass-Through vs Anertia Active) summary.
+// FormatReportTable renders a clean Before-vs-After (Paused Pass-Through vs Anertia Active) summary,
+// explicitly separating Cold-State Regression (uncached reads & NCQ) from Warm-Cache & Write gains.
 func FormatReportTable(r Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== Anertia Unbuffered Kernel A/B Benchmark (FILE_FLAG_NO_BUFFERING) ===\n")
 	fmt.Fprintf(&b, "Target Volume : %s (Vol #%d) | File: %s (%d MiB) | Threads: %d\n\n",
 		r.Drive, r.VolumeID, r.BenchFilePath, r.FileSizeMB, r.Threads)
 
-	fmt.Fprintf(&b, "%-28s | %-22s | %-22s | %-10s\n",
-		"Workload (Unbuffered)", "No-Cache (Paused=1)", "Anertia (Active)", "Speedup")
-	fmt.Fprintf(&b, "%s\n", strings.Repeat("-", 91))
-
-	writeRow := func(label string, base, acc WorkloadMetrics, unit string, speedup float64) {
-		fmt.Fprintf(&b, "%-28s | %9.0f %-4s (%5.1fMB/s) | %9.0f %-4s (%5.1fMB/s) | %8.2fx\n",
+	writeSeqRow := func(label string, base, acc WorkloadMetrics, ratio float64) {
+		fmt.Fprintf(&b, "%-28s | %8.1f MB/s (%6.0f op/s) | %8.1f MB/s (%6.0f op/s) | %8.2fx\n",
 			label,
-			base.IOPS, unit, base.ThroughputMBs,
-			acc.IOPS, unit, acc.ThroughputMBs,
-			speedup)
-		fmt.Fprintf(&b, "  %-26s | avg %7.1f us / p99 %7.1f | avg %7.1f us / p99 %7.1f |\n",
+			base.ThroughputMBs, base.IOPS,
+			acc.ThroughputMBs, acc.IOPS,
+			ratio)
+		fmt.Fprintf(&b, "  %-26s | avg %7.1f / p99 %7.1f  | avg %7.1f / p99 %7.1f  |\n",
 			"Latency (us)",
 			base.AvgLatUs, base.P99LatUs,
 			acc.AvgLatUs, acc.P99LatUs)
 	}
 
-	writeRow(fmt.Sprintf("%dT Random 4K Read", r.Threads), r.BaselineRandRead, r.AccelRandRead, "IOPS", r.ReadSpeedupX)
-	writeRow(fmt.Sprintf("%dT Random 4K Write", r.Threads), r.BaselineRandWrt, r.AccelRandWrt, "IOPS", r.WriteSpeedupX)
-	writeRow("1T Sync 4K + FlushBuffers", r.BaselineSyncWrt, r.AccelSyncWrt, "cm/s", r.SyncSpeedupX)
+	writeIopsRow := func(label string, base, acc WorkloadMetrics, unit string, speedup float64) {
+		fmt.Fprintf(&b, "%-28s | %9.0f %-4s (%6.1fMB/s) | %9.0f %-4s (%6.1fMB/s) | %8.2fx\n",
+			label,
+			base.IOPS, unit, base.ThroughputMBs,
+			acc.IOPS, unit, acc.ThroughputMBs,
+			speedup)
+		fmt.Fprintf(&b, "  %-26s | avg %7.1f / p99 %7.1f  | avg %7.1f / p99 %7.1f  |\n",
+			"Latency (us)",
+			base.AvgLatUs, base.P99LatUs,
+			acc.AvgLatUs, acc.P99LatUs)
+	}
+
+	fmt.Fprintf(&b, "--- Cold-State Regression (Uncached Pass-Through vs Anertia Active) ---\n")
+	fmt.Fprintf(&b, "%-28s | %-27s | %-27s | %-10s\n",
+		"Cold Workload (Unbuffered)", "No-Cache (Paused=1)", "Anertia (Active)", "Ratio")
+	fmt.Fprintf(&b, "%s\n", strings.Repeat("-", 101))
+	writeSeqRow("Cold Seq 1 MB Read", r.BaselineColdSeq1M, r.AccelColdSeq1M, r.ColdSeq1MRatioX)
+	writeSeqRow("Cold Seq 128 KB Read", r.BaselineColdSeq128K, r.AccelColdSeq128K, r.ColdSeq128KRatioX)
+	writeIopsRow(fmt.Sprintf("Cold Rand 4K Read (Q%d)", r.Threads), r.BaselineColdRand4K, r.AccelColdRand4K, "IOPS", r.ColdRand4KRatioX)
+
+	fmt.Fprintf(&b, "\n--- Warm-Cache & Write Acceleration ---\n")
+	fmt.Fprintf(&b, "%-28s | %-27s | %-27s | %-10s\n",
+		"Workload (Unbuffered)", "No-Cache (Paused=1)", "Anertia (Active)", "Speedup")
+	fmt.Fprintf(&b, "%s\n", strings.Repeat("-", 101))
+	writeIopsRow(fmt.Sprintf("%dT Warm Rand 4K Read", r.Threads), r.BaselineRandRead, r.AccelRandRead, "IOPS", r.ReadSpeedupX)
+	writeIopsRow(fmt.Sprintf("%dT Random 4K Write", r.Threads), r.BaselineRandWrt, r.AccelRandWrt, "IOPS", r.WriteSpeedupX)
+	writeIopsRow("1T Sync 4K + FlushBuffers", r.BaselineSyncWrt, r.AccelSyncWrt, "cm/s", r.SyncSpeedupX)
 
 	fmt.Fprintf(&b, "\n=== %d-Thread Adversarial On-Platter Integrity Torture ===\n", r.Torture.ChaosThreads)
 	fmt.Fprintf(&b, "Mixed Chaos Storm : %d concurrent unbuffered 4K/16K/64K/1.5MiB overlapping writes (write-around=%d)\n",

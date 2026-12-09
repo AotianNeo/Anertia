@@ -12,7 +12,7 @@ const (
 
 	MaxVolumes        = 16
 	MaxCowExtents     = 64
-	MaxPrefetchBlocks = 16384
+	MaxPrefetchBlocks = 65536
 	BlockSize         = 16384
 	AllVolumesID      = 0xFFFFFFFF
 )

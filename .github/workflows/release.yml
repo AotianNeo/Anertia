@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.2.0)'
         required: true
         type: string
 
@@ -27,21 +27,10 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: latest
-      - name: Run C11 Core ASan/UBSan Suite & Physics Benchmark
+      - name: Run C11 Core + ML ASan/UBSan Suites & 7200-RPM Physics A/B Benchmarks
         run: |
-          for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
-            clang -std=c11 -Wall -Wextra -Wconversion -Werror -Wframe-larger-than=1024 -O2 -c "$src" -o /tmp/frame_check.o
-          done
-          rm -f /tmp/frame_check.o
-          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
-            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
-            -o /tmp/test_anertia
-          /tmp/test_anertia
-          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
-            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
-            -lm -o /tmp/bench_hdd_physics
-          /tmp/bench_hdd_physics
-          rm -f /tmp/test_anertia /tmp/bench_hdd_physics
+          make test test-ml bench-physics bench-ml
+          make clean
       - name: Run Go Tests & Windows Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
         working-directory: cmd
         run: |
@@ -198,7 +187,7 @@ jobs:
                   $env:GOARCH = $gt.GoArch
                   $env:CC = "zig cc -target $($gt.ZigTarget)"
                   $env:CXX = "zig c++ -target $($gt.ZigTarget)"
-                  go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
+                  go build -ldflags "-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "..\$setupOut" .\anertia-gui
                   $buildExit = $LASTEXITCODE
                   Pop-Location
                   if ($buildExit -ne 0) { throw "go build Anertia-Setup-$($gt.Arch).exe failed (exit $buildExit)" }
@@ -354,10 +343,12 @@ jobs:
           *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
           ### Highlights in $tag
-          - **Single-File Multi-Language Native GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency Direct2D/DirectWrite GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean with automatic OS locale detection. Runs natively on both Live Windows 10/11 and minimal WinPE with automatic architecture verification.
-          - **Instant Cold Boot & Early Crash Recovery**: Streams up to **1 GiB** of your hottest Windows and application data into RAM before the desktop starts, and heals interrupted writes automatically before the OS volume mounts after sudden power loss.
-          - **Automatic Battery / UPS / Desktop Power Protection**: Adapts write-buffering behavior to your power source and triggers an instant flush + write-through mode if laptop battery drops below 25%.
-          - **Elastic Memory & Multi-Partition HDD Coordination**: Dynamically scales memory between 512 MiB and 4.5 GiB on 16 GB PCs, accelerates all partitions on the OS hard drive while leaving SSDs untouched, yields immediately to games and browsers, and supports live partition resizing.
+          - **Machine-Learning Cache Engine (Control-Plane ML, O(1) Zero-FP Kernel Data-Plane)**:
+            - **Zero-FPU Q10 Integer GBDT Admission & 4-Way Belady Eviction**: Blocks one-shot cold scans (Defender / backups) from polluting hot RAM (`1.54x` faster live 7200-RPM Scan+Hot, `-28.5%` seeks, `0.36%` false bypass) with automatic circuit-breaker fallback.
+            - **Online Markov App-Launch Elevator Prefetcher**: Learns scattered cold DLL/app launch chains in user-mode `AnertiaSvc` and prefetches upcoming blocks in ascending LBA order (`8.20x` faster tail launch, `96.8%` precision, `-67.1%` disk reads).
+          - **Sub-30s 7200-RPM Cold Boot & Fail-Closed HotPack Coherence**: Preserves partial 4 KiB NTFS/registry boot blocks via `valid_mask`, cutting real 7200-RPM Win10 cold boot from **`110.99 s` to `28.05 s` (`3.96x`, `-90.1%` seeks)** — backed by single-use Consume-on-Load and shutdown finalization for 100% crash/upgrade safety.
+          - **64-Block Batched CoW Elevator Destage & Instant Container Allocation**: Cuts heavy CoW destage + integrity verification by **`7.28x`** (`205.7 s -> 28.3 s`), with in-place contiguous `SetFileValidData` allocation (zero unnecessary outer-track copy churn).
+          - **Single-File Multi-Language Native Direct2D/DirectWrite GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean on both Live Windows 10/11 and WinPE.
 
           ### Downloads
           - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 10/11 & WinPE (**x64**)

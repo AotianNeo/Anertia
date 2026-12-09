@@ -88,6 +88,18 @@ func setVolumePaused(c *ioctl.Client, volID uint32, paused bool) error {
 	return c.SetPolicy(req)
 }
 
+// resetCacheCold toggles Paused true -> false so anertia.sys drains any in-flight async I/O
+// and invalidates 100% of clean L1 blocks & ARC ghosts before the next cold-state measurement.
+func resetCacheCold(c *ioctl.Client, volID uint32) error {
+	if err := setVolumePaused(c, volID, true); err != nil {
+		return fmt.Errorf("resetCacheCold(pause) failed: %w", err)
+	}
+	if err := setVolumePaused(c, volID, false); err != nil {
+		return fmt.Errorf("resetCacheCold(resume) failed: %w", err)
+	}
+	return nil
+}
+
 func preparePreallocatedBenchFile(filePath string, sizeMB int) error {
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
 		return err
@@ -241,6 +253,116 @@ func runSync4KFlushCommits(name string, filePath string, commits int, numSlots u
 	return ComputeLatencyStats(name, PageAlignBytes, wallElapsed, latNs), nil
 }
 
+func runSequentialUnbufferedRead(name string, filePath string, chunkSize uint64, totalBytes uint64) (WorkloadMetrics, error) {
+	if chunkSize == 0 || totalBytes < chunkSize {
+		return WorkloadMetrics{}, fmt.Errorf("invalid sequential read geometry: chunk=%d total=%d", chunkSize, totalBytes)
+	}
+	h, err := openUnbufferedHandle(filePath, false)
+	if err != nil {
+		return WorkloadMetrics{}, err
+	}
+	defer syscall.CloseHandle(h)
+
+	numOps := int(totalBytes / chunkSize)
+	buf := AllocAlignedBuffer(int(chunkSize), PageAlignBytes)
+	latNs := make([]int64, numOps)
+
+	wallStart := time.Now()
+	for i := 0; i < numOps; i++ {
+		off := uint64(i) * chunkSize
+		t0 := time.Now()
+		if err := unbufferedPread(h, buf, off); err != nil {
+			return WorkloadMetrics{}, err
+		}
+		latNs[i] = time.Since(t0).Nanoseconds()
+	}
+	wallElapsed := time.Since(wallStart)
+	return ComputeLatencyStats(name, chunkSize, wallElapsed, latNs), nil
+}
+
+// runColdParallelUniqueRandom4K executes `threads` concurrent unbuffered 4 KiB readers across
+// pairwise distinct 16 KiB Anertia cache blocks (using ColdUnique4KSlot + CoprimeStride) so zero
+// intra-run duplicate-block L1 hits can ever mask cold NCQ miss latency or throughput.
+func runColdParallelUniqueRandom4K(
+	name string,
+	filePath string,
+	threads int,
+	requestedOps int,
+	totalBytes uint64,
+) (WorkloadMetrics, error) {
+	numBlocks16K := totalBytes / Block16KBytes
+	actualOps := ColdRand4KOpCount(totalBytes, requestedOps, threads)
+	if actualOps <= 0 {
+		return WorkloadMetrics{}, fmt.Errorf("benchmark file too small (%d bytes) for cold 4K Q%d", totalBytes, threads)
+	}
+	if threads > actualOps {
+		threads = actualOps
+	}
+	stride16K := CoprimeStride(numBlocks16K)
+	latNs := make([]int64, actualOps)
+
+	handles := make([]syscall.Handle, threads)
+	for t := 0; t < threads; t++ {
+		h, err := openUnbufferedHandle(filePath, false)
+		if err != nil {
+			for k := 0; k < t; k++ {
+				_ = syscall.CloseHandle(handles[k])
+			}
+			return WorkloadMetrics{}, err
+		}
+		handles[t] = h
+	}
+	defer func() {
+		for _, h := range handles {
+			_ = syscall.CloseHandle(h)
+		}
+	}()
+
+	buffers := make([][]byte, threads)
+	for t := 0; t < threads; t++ {
+		buffers[t] = AllocAlignedBuffer(PageAlignBytes, PageAlignBytes)
+	}
+
+	var startGate sync.WaitGroup
+	startGate.Add(1)
+	var wg sync.WaitGroup
+	wg.Add(threads)
+	var firstErr error
+	var errOnce sync.Once
+
+	for t := 0; t < threads; t++ {
+		tid := t
+		go func() {
+			defer wg.Done()
+			h := handles[tid]
+			buf := buffers[tid]
+
+			startGate.Wait()
+			for idx := tid; idx < actualOps; idx += threads {
+				slot := ColdUnique4KSlot(numBlocks16K, stride16K, uint64(idx))
+				off := slot * PageAlignBytes
+				t0 := time.Now()
+				ioErr := unbufferedPread(h, buf, off)
+				latNs[idx] = time.Since(t0).Nanoseconds()
+				if ioErr != nil {
+					errOnce.Do(func() { firstErr = ioErr })
+					return
+				}
+			}
+		}()
+	}
+
+	wallStart := time.Now()
+	startGate.Done()
+	wg.Wait()
+	wallElapsed := time.Since(wallStart)
+
+	if firstErr != nil {
+		return WorkloadMetrics{}, firstErr
+	}
+	return ComputeLatencyStats(name, PageAlignBytes, wallElapsed, latNs), nil
+}
+
 func warmSequentialUnbuffered(filePath string, totalBytes uint64) error {
 	h, err := openUnbufferedHandle(filePath, false)
 	if err != nil {
@@ -248,11 +370,13 @@ func warmSequentialUnbuffered(filePath string, totalBytes uint64) error {
 	}
 	defer syscall.CloseHandle(h)
 
-	buf := AllocAlignedBuffer(SeqSweepChunkSize, PageAlignBytes)
-	for off := uint64(0); off < totalBytes; off += SeqSweepChunkSize {
+	// Warm using 128 KiB chunks (<= async CacheAfterRead cap & below 256 KiB IC_READ_AROUND_THRESHOLD)
+	// so Anertia populates L1 RAM cleanly instead of bypassing via Large Sequential Read-Around!
+	buf := AllocAlignedBuffer(Chunk128KBytes, PageAlignBytes)
+	for off := uint64(0); off < totalBytes; off += Chunk128KBytes {
 		rem := totalBytes - off
 		slice := buf
-		if rem < SeqSweepChunkSize {
+		if rem < Chunk128KBytes {
 			slice = buf[:rem]
 		}
 		if err := unbufferedPread(h, slice, off); err != nil {
@@ -330,6 +454,18 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 		syncSeed  = uint64(0xC33EA223D224E225)
 	)
 
+	// 1A. Cold-State Baseline (1 MB Seq, 128 KB Seq, Unique Q16 Rand 4K)
+	if rep.BaselineColdSeq1M, err = runSequentialUnbufferedRead("Baseline Cold Seq 1M Read", benchFile, SeqSweepChunkSize, totalBytes); err != nil {
+		return rep, err
+	}
+	if rep.BaselineColdSeq128K, err = runSequentialUnbufferedRead("Baseline Cold Seq 128K Read", benchFile, Chunk128KBytes, totalBytes); err != nil {
+		return rep, err
+	}
+	if rep.BaselineColdRand4K, err = runColdParallelUniqueRandom4K(fmt.Sprintf("Baseline Cold Rand 4K Q%d", cfg.Threads), benchFile, cfg.Threads, cfg.Ops, totalBytes); err != nil {
+		return rep, err
+	}
+
+	// 1B. Standard Random 4K Read/Write + Sync Flush Baseline
 	if rep.BaselineRandRead, err = runParallelRandom4K("Baseline Rand 4K Read", benchFile, cfg.Threads, cfg.Ops, numSlots, false, readSeed); err != nil {
 		return rep, err
 	}
@@ -341,12 +477,31 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	}
 
 	// =========================================================================
-	// PHASE 2: Accelerated (Paused = false -> Anertia L1 ARC + Defer + CoW)
+	// PHASE 2A: Anertia Active Cold-State Regression (0% L1 residency before EACH test!)
 	// =========================================================================
-	logStep("[2/3] Measuring Anertia Accelerated (Paused=false, L1 ARC + Defer-Write + L2 CoW)...")
+	logStep("[2/3] Measuring Anertia Active Cold-State Regression (1MB Seq, 128KB Seq, Q16 Cold 4K) + Warm-Cache & Write...")
 	if err := setVolumePaused(c, vol.VolumeID, false); err != nil {
-		return rep, fmt.Errorf("resume volume for accelerated run failed: %w", err)
+		return rep, fmt.Errorf("resume volume for cold-state run failed: %w", err)
 	}
+	if rep.AccelColdSeq1M, err = runSequentialUnbufferedRead("Anertia Cold Seq 1M Read", benchFile, SeqSweepChunkSize, totalBytes); err != nil {
+		return rep, err
+	}
+	if err := resetCacheCold(c, vol.VolumeID); err != nil {
+		return rep, err
+	}
+	if rep.AccelColdSeq128K, err = runSequentialUnbufferedRead("Anertia Cold Seq 128K Read", benchFile, Chunk128KBytes, totalBytes); err != nil {
+		return rep, err
+	}
+	if err := resetCacheCold(c, vol.VolumeID); err != nil {
+		return rep, err
+	}
+	if rep.AccelColdRand4K, err = runColdParallelUniqueRandom4K(fmt.Sprintf("Anertia Cold Rand 4K Q%d", cfg.Threads), benchFile, cfg.Threads, cfg.Ops, totalBytes); err != nil {
+		return rep, err
+	}
+
+	// =========================================================================
+	// PHASE 2B: Anertia Active Warm-Cache & Defer-Write Acceleration
+	// =========================================================================
 	if err := warmSequentialUnbuffered(benchFile, totalBytes); err != nil {
 		return rep, fmt.Errorf("warm pass failed: %w", err)
 	}

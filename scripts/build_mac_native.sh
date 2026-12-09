@@ -254,6 +254,7 @@ CERT_THUMBPRINT="$("${OPENSSL_BIN}" x509 -in "${CERT_PEM}" -noout -fingerprint -
 # ------------------------------------------------------------------------------
 SOURCES=(
   "${ROOT_DIR}/core/cache_core.c"
+  "${ROOT_DIR}/core/ml_cache.c"
   "${ROOT_DIR}/core/cow_log.c"
   "${ROOT_DIR}/core/hotpack.c"
   "${ROOT_DIR}/driver/disk_probe.c"
@@ -326,7 +327,7 @@ build_one_arch() {
   rm -rf "${obj_dir}" "${dist_dir}"
   mkdir -p "${obj_dir}" "${dist_dir}"
 
-  echo "=== [${arch}] Compiling 8 kernel translation units (${target_triple}) ==="
+  echo "=== [${arch}] Compiling ${#SOURCES[@]} kernel translation units (${target_triple}) ==="
   local objs=()
   local compile_pids=()
   local src base obj
@@ -334,10 +335,19 @@ build_one_arch() {
     base="$(basename "${src}" .c)"
     obj="${obj_dir}/${base}.obj"
     objs+=("${obj}")
+    local extra_cc_flags=()
+    if [ "${base}" = "ml_cache" ]; then
+      if [ "${arch}" = "arm64" ]; then
+        extra_cc_flags+=("-mgeneral-regs-only")
+      else
+        extra_cc_flags+=("-mno-implicit-float" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-avx")
+      fi
+    fi
     "${CLANG_CL}" \
       "--target=${target_triple}" \
       /nologo /c /kernel /W4 /WX /O2 /Oi /GS /Zp8 /Gy /Zl \
       "${arch_defs[@]}" \
+      ${extra_cc_flags[@]+"${extra_cc_flags[@]}"} \
       -DWINNT=1 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 -DPOOL_NX_OPTIN=1 \
       -Wframe-larger-than=1024 \
       -Wno-nonportable-include-path -Wno-pragma-pack -Wno-microsoft-anon-tag \
@@ -435,14 +445,14 @@ build_one_arch() {
       CGO_ENABLED=1 GOOS=windows GOARCH="${go_arch}" \
         CC="zig cc -target ${zig_target}" \
         CXX="zig c++ -target ${zig_target}" \
-        go build -trimpath -ldflags="-H=windowsgui -s -w" -o "${unsigned_setup}" ./anertia-gui
+        go build -trimpath -ldflags="-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "${unsigned_setup}" ./anertia-gui
     )
     clean_gui_payload
 
     "${OSSLSIGNCODE}" sign \
       -pkcs12 "${CERT_PFX}" \
       -pass "${PFX_PASS}" \
-      -n "Anertia Zero-Inertia Kernel Engine Setup v1.1.1" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.0" \
       -h sha256 \
       -in "${unsigned_setup}" \
       -out "${signed_setup}" >/dev/null

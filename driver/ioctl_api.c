@@ -33,6 +33,9 @@ static ic_u32 BuildVolumeFlags(IC_VOLUME_EXT *Ext) {
     } else if (pwrTier == (LONG)IC_POWER_TIER_LOW_BATTERY_WT) {
         flags |= IC_VOL_FLAG_POWER_LOW_BATTERY_WT;
     }
+    if (InterlockedCompareExchange(&Ext->MlEnabled, 0, 0) != 0) {
+        flags |= IC_VOL_FLAG_ML_ENABLED;
+    }
     return flags;
 }
 static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
@@ -497,6 +500,140 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             } else {
                 status = STATUS_INVALID_DEVICE_STATE;
             }
+            break;
+        }
+
+        case IOCTL_ANERTIA_SET_ML_MODEL: {
+            /* Header is 16 bytes (volume_id, set_mask, ml_enabled, reserved); full struct adds 4128B IC_ML_MODEL_BLOB */
+            const ULONG hdrBytes = (ULONG)FIELD_OFFSET(IC_ML_SET_MODEL_REQUEST, model);
+            if (inLen < hdrBytes || buf == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const IC_ML_SET_MODEL_REQUEST *req = (const IC_ML_SET_MODEL_REQUEST *)buf;
+            const ic_u32 validMask = IC_ML_SET_ENABLED | IC_ML_SET_MODEL | IC_ML_RESET_DEFAULT;
+            if (req->set_mask == 0u || (req->set_mask & ~validMask) != 0u) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            if ((req->set_mask & IC_ML_SET_MODEL) != 0u) {
+                if (inLen < sizeof(IC_ML_SET_MODEL_REQUEST)) {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                IC_RESULT vr = ic_ml_validate_model(&req->model);
+                if (vr != IC_OK) {
+                    status = (vr == IC_ERR_CORRUPT) ? STATUS_DATA_ERROR : STATUS_INVALID_PARAMETER;
+                    break;
+                }
+            }
+
+            IC_VOLUME_EXT *snap[IC_MAX_VOLUMES];
+            ULONG n = 0;
+            ExAcquireFastMutex(&g_Ic.VolumeListLock);
+            for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+                IC_VOLUME_EXT *v = g_Ic.Volumes[i];
+                if (v != NULL &&
+                    InterlockedCompareExchange(&v->Removing, 0, 0) == 0 &&
+                    (req->volume_id == 0xFFFFFFFFu || v->VolumeId == req->volume_id)) {
+                    if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, Irp))) {
+                        snap[n++] = v;
+                    }
+                }
+            }
+            ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+            status = (n > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+            for (ULONG i = 0; i < n; ++i) {
+                if (InterlockedCompareExchange(&snap[i]->CachingActive, 0, 0) != 0) {
+                    IC_WORKER_CMD cmd;
+                    RtlZeroMemory(&cmd, sizeof(cmd));
+                    cmd.Type = IC_CMD_SET_ML_MODEL;
+                    cmd.InPtr = (PVOID)req;
+                    NTSTATUS cst = IcSubmitWorkerCommandSync(snap[i], &cmd);
+                    if (!NT_SUCCESS(cst)) status = cst;
+                } else if (req->volume_id != 0xFFFFFFFFu) {
+                    status = STATUS_DEVICE_NOT_READY;
+                }
+                IoReleaseRemoveLock(&snap[i]->RemoveLock, Irp);
+            }
+            break;
+        }
+
+        case IOCTL_ANERTIA_READ_ML_TRACE: {
+            if (inLen < sizeof(IC_ML_TRACE_REQUEST) || outLen < sizeof(IC_ML_TRACE_RESPONSE) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_ML_TRACE_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+            ULONG maxFit = (outLen - (ULONG)sizeof(IC_ML_TRACE_RESPONSE)) / (ULONG)sizeof(IC_ML_TRACE_EVENT);
+            ULONG want = (req.max_entries > 0u && req.max_entries < maxFit) ? req.max_entries : maxFit;
+            if (want > IC_ML_TRACE_RING_CAPACITY) want = IC_ML_TRACE_RING_CAPACITY;
+
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+
+            IC_ML_TRACE_RESPONSE *resp = (IC_ML_TRACE_RESPONSE *)buf;
+            RtlZeroMemory(resp, sizeof(*resp));
+            resp->volume_id = v->VolumeId;
+
+            if (InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0) {
+                IC_WORKER_CMD cmd;
+                RtlZeroMemory(&cmd, sizeof(cmd));
+                cmd.Type      = IC_CMD_READ_ML_TRACE;
+                cmd.UlongArg1 = want;
+                cmd.PtrArg1   = resp;
+                cmd.OutPtr    = (want > 0u) ? ((ic_u8 *)buf + sizeof(IC_ML_TRACE_RESPONSE)) : NULL;
+                status = IcSubmitWorkerCommandSync(v, &cmd);
+                if (NT_SUCCESS(status)) {
+                    resp->volume_id = v->VolumeId;
+                    resp->count     = cmd.OutCount;
+                    info = sizeof(IC_ML_TRACE_RESPONSE) + (ULONG_PTR)cmd.OutCount * sizeof(IC_ML_TRACE_EVENT);
+                }
+            } else {
+                status = STATUS_SUCCESS;
+                info = sizeof(IC_ML_TRACE_RESPONSE);
+            }
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_GET_ML_STATS: {
+            if (inLen < sizeof(IC_ML_STATS_REQUEST) || outLen < sizeof(IC_ML_STATS) || buf == NULL) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            IC_ML_STATS_REQUEST req;
+            RtlCopyMemory(&req, buf, sizeof(req));
+
+            IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
+            if (v == NULL) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+
+            IC_ML_STATS mlSt;
+            RtlZeroMemory(&mlSt, sizeof(mlSt));
+            mlSt.volume_id = v->VolumeId;
+            if (InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0) {
+                IC_WORKER_CMD cmd;
+                RtlZeroMemory(&cmd, sizeof(cmd));
+                cmd.Type   = IC_CMD_GET_ML_STATS;
+                cmd.OutPtr = &mlSt;
+                status = IcSubmitWorkerCommandSync(v, &cmd);
+            } else {
+                status = STATUS_SUCCESS;
+            }
+            if (NT_SUCCESS(status)) {
+                mlSt.volume_id = v->VolumeId;
+                RtlCopyMemory(buf, &mlSt, sizeof(mlSt));
+                info = sizeof(mlSt);
+            }
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
             break;
         }
 

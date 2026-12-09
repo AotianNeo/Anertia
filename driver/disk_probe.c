@@ -660,6 +660,7 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
     if (Ext->Cache == NULL) {
         return FALSE;
     }
+    InterlockedExchange(&Ext->MlEnabled, ic_cache_get_ml_enabled(Ext->Cache) ? 1 : 0);
     (void)ic_cache_set_limits(Ext->Cache, budget.max_blocks, budget.target_blocks, budget.min_blocks);
 
     InterlockedExchange(&Ext->StoppingCache, 0);
@@ -836,6 +837,14 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
         KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
 
         IcStopVolumeWorker(Ext);
+        if (Ext->HotPackPostSealDirty != NULL) {
+            ic_free(Ext->HotPackPostSealDirty, IC_DRV_POOL_TAG);
+            Ext->HotPackPostSealDirty = NULL;
+        }
+        Ext->HotPackSealed          = FALSE;
+        Ext->HotPackFinalizedOnDisk = FALSE;
+        Ext->HotPackExtentCount     = 0u;
+        Ext->HotPackPostSealCount   = 0u;
         if (Ext->Cache != NULL) {
             ic_cache_destroy(Ext->Cache);
             Ext->Cache = NULL;

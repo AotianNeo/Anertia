@@ -41,6 +41,40 @@ func TestCoprimeStrideBijection(t *testing.T) {
 	}
 }
 
+func TestColdUnique4KSlotAndOpCount(t *testing.T) {
+	// Default 256 MiB file has 16384 distinct 16 KiB blocks; 16000 ops across 16 threads
+	// must hit 16000 pairwise distinct 16 KiB blocks (0 duplicate-block L1 hits!).
+	const totalBytes = uint64(256) * 1024 * 1024
+	numBlocks16K := totalBytes / Block16KBytes
+	ops := ColdRand4KOpCount(totalBytes, DefaultOps, DefaultThreads)
+	if ops != DefaultOps {
+		t.Fatalf("ColdRand4KOpCount(256MiB, 16000, 16) = %d, want %d", ops, DefaultOps)
+	}
+	// Smaller 16 MiB file has 1024 blocks -> must cap cleanly at 1024 (not 16000!)
+	smallOps := ColdRand4KOpCount(16*1024*1024, DefaultOps, DefaultThreads)
+	if smallOps != 1024 {
+		t.Fatalf("ColdRand4KOpCount(16MiB, 16000, 16) = %d, want 1024", smallOps)
+	}
+
+	stride := CoprimeStride(numBlocks16K)
+	seenBlocks := make([]bool, numBlocks16K)
+	maxSlot := totalBytes / PageAlignBytes
+	for step := uint64(0); step < uint64(ops); step++ {
+		slot := ColdUnique4KSlot(numBlocks16K, stride, step)
+		if slot >= maxSlot {
+			t.Fatalf("slot %d out of bounds (max %d)", slot, maxSlot)
+		}
+		if (slot % (Block16KBytes / PageAlignBytes)) != 0 {
+			t.Fatalf("slot %d not aligned to 16 KiB block boundary", slot)
+		}
+		bidx := slot / (Block16KBytes / PageAlignBytes)
+		if seenBlocks[bidx] {
+			t.Fatalf("duplicate 16 KiB cache block %d at step %d", bidx, step)
+		}
+		seenBlocks[bidx] = true
+	}
+}
+
 func TestDeterministicSlot4KAndSHA256(t *testing.T) {
 	const seed = uint64(0xCAFEBABE12345678)
 	var b0, b0Copy, b1 [PageAlignBytes]byte
@@ -80,17 +114,23 @@ func TestComputeLatencyStatsAndReportTable(t *testing.T) {
 	}
 
 	rep := Report{
-		Drive:            "C:",
-		VolumeID:         3,
-		BenchFilePath:    `C:\AnertiaBench\bench.dat`,
-		FileSizeMB:       256,
-		Threads:          16,
-		BaselineRandRead: m,
-		BaselineRandWrt:  m,
-		BaselineSyncWrt:  m,
-		AccelRandRead:    WorkloadMetrics{IOPS: 120000, ThroughputMBs: 468.8, AvgLatUs: 8.1, P99LatUs: 22.0},
-		AccelRandWrt:     WorkloadMetrics{IOPS: 95000, ThroughputMBs: 371.1, AvgLatUs: 10.4, P99LatUs: 31.0},
-		AccelSyncWrt:     WorkloadMetrics{IOPS: 15000, ThroughputMBs: 58.6, AvgLatUs: 66.0, P99LatUs: 110.0},
+		Drive:               "C:",
+		VolumeID:            3,
+		BenchFilePath:       `C:\AnertiaBench\bench.dat`,
+		FileSizeMB:          256,
+		Threads:             16,
+		BaselineColdSeq1M:   WorkloadMetrics{IOPS: 1952, ThroughputMBs: 1952.0, AvgLatUs: 512.0, P99LatUs: 820.0},
+		BaselineColdSeq128K: WorkloadMetrics{IOPS: 6428, ThroughputMBs: 803.5, AvgLatUs: 155.0, P99LatUs: 310.0},
+		BaselineColdRand4K:  WorkloadMetrics{IOPS: 31200, ThroughputMBs: 121.9, AvgLatUs: 510.0, P99LatUs: 980.0},
+		AccelColdSeq1M:      WorkloadMetrics{IOPS: 1913, ThroughputMBs: 1913.0, AvgLatUs: 522.0, P99LatUs: 840.0},
+		AccelColdSeq128K:    WorkloadMetrics{IOPS: 6188, ThroughputMBs: 773.5, AvgLatUs: 161.0, P99LatUs: 325.0},
+		AccelColdRand4K:     WorkloadMetrics{IOPS: 29640, ThroughputMBs: 115.8, AvgLatUs: 538.0, P99LatUs: 1020.0},
+		BaselineRandRead:    m,
+		BaselineRandWrt:     m,
+		BaselineSyncWrt:     m,
+		AccelRandRead:       WorkloadMetrics{IOPS: 120000, ThroughputMBs: 468.8, AvgLatUs: 8.1, P99LatUs: 22.0},
+		AccelRandWrt:        WorkloadMetrics{IOPS: 95000, ThroughputMBs: 371.1, AvgLatUs: 10.4, P99LatUs: 31.0},
+		AccelSyncWrt:        WorkloadMetrics{IOPS: 15000, ThroughputMBs: 58.6, AvgLatUs: 66.0, P99LatUs: 110.0},
 		Torture: TortureResult{
 			ChaosThreads:    16,
 			StampedSlots4K:  65536,
@@ -100,11 +140,33 @@ func TestComputeLatencyStatsAndReportTable(t *testing.T) {
 		},
 	}
 	rep.FinalizeSpeedups()
+	if rep.ColdSeq1MRatioX < 0.97 || rep.ColdSeq1MRatioX > 0.99 {
+		t.Fatalf("ColdSeq1MRatioX = %.3f, want ~0.980", rep.ColdSeq1MRatioX)
+	}
+	if rep.ColdSeq128KRatioX < 0.95 || rep.ColdSeq128KRatioX > 0.97 {
+		t.Fatalf("ColdSeq128KRatioX = %.3f, want ~0.963", rep.ColdSeq128KRatioX)
+	}
+	if rep.ColdRand4KRatioX < 0.94 || rep.ColdRand4KRatioX > 0.96 {
+		t.Fatalf("ColdRand4KRatioX = %.3f, want ~0.950", rep.ColdRand4KRatioX)
+	}
 	if rep.ReadSpeedupX < 11.9 || rep.ReadSpeedupX > 12.1 {
 		t.Fatalf("ReadSpeedupX = %.2f, want 12.0", rep.ReadSpeedupX)
 	}
 	txt := FormatReportTable(rep)
-	if !strings.Contains(txt, "[INTEGRITY_VERIFIED]") || !strings.Contains(txt, "12.00x") {
-		t.Fatalf("FormatReportTable missing expected markers:\n%s", txt)
+	for _, want := range []string{
+		"Cold-State Regression",
+		"Cold Seq 1 MB Read",
+		"Cold Seq 128 KB Read",
+		"Cold Rand 4K Read (Q16)",
+		"0.98x",
+		"0.96x",
+		"0.95x",
+		"16T Warm Rand 4K Read",
+		"12.00x",
+		"[INTEGRITY_VERIFIED]",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("FormatReportTable missing expected marker %q:\n%s", want, txt)
+		}
 	}
 }

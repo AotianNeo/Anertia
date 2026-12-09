@@ -135,7 +135,13 @@ static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     InitializeListHead(&ext->ReadQueue);
     InitializeListHead(&ext->WriteQueue);
     InitializeListHead(&ext->CmdQueue);
+    InitializeListHead(&ext->PopulateQueue);
+    ext->PopulateQueued      = 0;
+    ext->InflightAsyncReads  = 0;
+    ext->InflightAsyncWrites = 0;
+    ext->WriteGen            = 0;
     KeInitializeEvent(&ext->WorkEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->AsyncIoDrainEvent, NotificationEvent, TRUE);
     IoInitializeRemoveLock(&ext->RemoveLock, IC_DRV_POOL_TAG, 0, 0);
 
     ext->LowerDeviceObject = IoAttachDeviceToDeviceStack(filterDev, PhysicalDeviceObject);
@@ -392,8 +398,13 @@ static NTSTATUS AnertiaDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
              sp->Parameters.Power.State.SystemState > PowerSystemWorking) ||
             (sp->Parameters.Power.Type == DevicePowerState &&
              sp->Parameters.Power.State.DeviceState > PowerDeviceD0)) {
-            /* Guarantee zero unflushed dirty blocks before Sleep / Hibernate / Shutdown! */
-            NTSTATUS flSt = IcFlushVolumeSync(ext, TRUE);
+            /* Guarantee zero unflushed dirty blocks before Sleep / Hibernate / Shutdown,
+             * and finalize any sealed HotPack with exact post-seal exclusion list on S4/S5! */
+            BOOLEAN isShutdownOrHibernate = (sp->Parameters.Power.Type == SystemPowerState &&
+                sp->Parameters.Power.State.SystemState >= PowerSystemHibernate) ? TRUE : FALSE;
+            NTSTATUS flSt = isShutdownOrHibernate
+                            ? IcShutdownVolumeSync(ext)
+                            : IcFlushVolumeSync(ext, TRUE);
             if (!NT_SUCCESS(flSt)) {
                 DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                            "Anertia: Power transition flush failed on vol %lu: 0x%08X\n",
@@ -408,8 +419,8 @@ static NTSTATUS AnertiaDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 static NTSTATUS AnertiaDispatchShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
     if (common->IsControlDevice) {
-        /* System shutdown barrier: flush ALL active HDD caches & destage CoW logs! */
-        IcFlushAllVolumesSync(TRUE);
+        /* System shutdown barrier: flush ALL active HDD caches, destage CoW, & finalize sealed HotPacks! */
+        IcShutdownAllVolumesSync();
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -425,7 +436,7 @@ static NTSTATUS AnertiaDispatchShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         return rl;
     }
     if (InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
-        NTSTATUS flSt = IcFlushVolumeSync(ext, TRUE);
+        NTSTATUS flSt = IcShutdownVolumeSync(ext);
         if (!NT_SUCCESS(flSt)) {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                        "Anertia: Shutdown flush failed on vol %lu: 0x%08X\n",
@@ -512,7 +523,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     ctrlDev->Flags &= ~DO_DEVICE_INITIALIZING;
     g_Ic.ControlDevice = ctrlDev;
 
-    (void)IoRegisterShutdownNotification(ctrlDev);
+    /* Last-chance shutdown notification fires AFTER filesystems (ntfs.sys) flush & dismount,
+     * ensuring HotPack finalization captures late shutdown metadata writes cleanly! */
+    if (!NT_SUCCESS(IoRegisterLastChanceShutdownNotification(ctrlDev))) {
+        (void)IoRegisterShutdownNotification(ctrlDev);
+    }
     (void)IcStartMemoryWatcher();
     return STATUS_SUCCESS;
 }

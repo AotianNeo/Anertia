@@ -23,21 +23,10 @@ jobs:
         with:
           version: latest
 
-      - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite & Physics Benchmark
+      - name: Compile & Run C11 Core + ML ASan/UBSan Suites & 7200-RPM Physics A/B Benchmarks
         run: |
-          for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
-            clang -std=c11 -Wall -Wextra -Wconversion -Werror -Wframe-larger-than=1024 -O2 -c "$src" -o /tmp/frame_check.o
-          done
-          rm -f /tmp/frame_check.o
-          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
-            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
-            -o /tmp/test_anertia
-          /tmp/test_anertia
-          clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 \
-            core/cache_core.c core/cow_log.c core/hotpack.c core/tests/bench_hdd_physics.c \
-            -lm -o /tmp/bench_hdd_physics
-          /tmp/bench_hdd_physics
-          rm -f /tmp/test_anertia /tmp/bench_hdd_physics
+          make test test-ml bench-physics bench-ml
+          make clean
 
       - name: Run Go Unit Tests & Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
         working-directory: cmd
@@ -118,12 +107,12 @@ jobs:
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.1.0.0
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.2.0.0
 
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK ARM64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.1.0.0
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.2.0.0
 
       - name: Verify PE Headers (x64 & ARM64) & Digital Signatures
         shell: pwsh
@@ -226,7 +215,7 @@ jobs:
                   $env:GOARCH = $gt.GoArch
                   $env:CC = "zig cc -target $($gt.ZigTarget)"
                   $env:CXX = "zig c++ -target $($gt.ZigTarget)"
-                  go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
+                  go build -ldflags "-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "..\$setupOut" .\anertia-gui
                   $buildExit = $LASTEXITCODE
                   Pop-Location
                   if ($buildExit -ne 0) { throw "go build Anertia-Setup-$($gt.Arch).exe failed (exit $buildExit)" }

@@ -61,25 +61,27 @@
 
 ## Features
 
-- **Instant Cold Boot & Early Crash Recovery** — Streams up to **1 GiB** of your most-used Windows and app blocks into RAM during early boot before the desktop loads, and automatically heals interrupted writes on restart after a sudden power loss.
-- **End 100% Disk Freezes Under Heavy Writes** — Absorbs scattered 4K writes from Windows Update, browsers, and antivirus in RAM, turns write bursts into smooth outer-track sequential writes, and lets interactive foreground reads cut straight to the front of the line.
-- **Automatic Laptop, UPS & Desktop Power Protection** — Detects whether your PC has a battery or UPS and automatically selects safe write-buffering windows — flushing everything immediately and switching to instant write-through if laptop battery drops below 25%.
-- **Elastic Memory That Yields to Games & Apps** — Uses 512 MiB to 4.5 GiB dynamically on a 16 GB PC, shares memory across all partitions (`C:`, `D:`, ...) on the OS hard drive while leaving SSDs and secondary drives untouched, and releases RAM within milliseconds when memory gets tight.
-- **One-File Multi-Language GUI for Live Windows & WinPE** — Single standalone executable with zero `.NET` or WebView2 dependencies, automatic locale detection + instant switching across **English, Simplified Chinese, Traditional Chinese, Japanese, and Korean**, and built-in cross-architecture guard.
-- **Live Partition Resize & Container Safety** — Stays fully compatible with live Disk Management / `diskpart` partition resizing and locks cache files on disk against fragmentation or accidental edits.
+- **ML-Guided Cache Admission, Eviction & Cold-Launch Prefetch** — Pairs an online user-mode learner (Belady-MIN GBDT trainer + Markov app-launch graph) with a zero-floating-point O(1) kernel scorer (`10.4 ns/op`) that blocks one-shot scan pollution and pre-warms scattered cold app launches in ascending LBA order.
+- **Sub-30s Cold Boot & Crash-Safe HotPack** — Streams up to **1 GiB** of your hottest Windows and 4 KiB NTFS/registry blocks into RAM before the desktop starts, with single-use consume-on-load + shutdown finalization and automatic pre-mount CoW recovery after sudden power loss.
+- **End 100% Disk Freezes Under Heavy Writes** — Absorbs scattered 4K writes from Windows Update, browsers, and antivirus in RAM, turns write bursts into sequential CoW writes with 64-block batched elevator destaging, and lets foreground reads cut straight to the front.
+- **Automatic Laptop, UPS & Desktop Power Protection** — Adapts write-buffering windows automatically to AC, battery, or UPS status, flushing immediately and switching to instant write-through if laptop battery drops below 25%.
+- **Elastic Memory That Yields to Games & Apps** — Scales dynamically on the OS hard drive (all partitions `C:`, `D:`, ...) while leaving SSDs and secondary drives untouched, and releases RAM within milliseconds under memory pressure.
+- **One-File Multi-Language Direct2D GUI (Live Windows & WinPE)** — Standalone executable with zero `.NET` or WebView2 dependencies, 200% HiDPI crisp DirectWrite text, 5-language instant switching (**English, Simplified Chinese, Traditional Chinese, Japanese, Korean**), and built-in cross-architecture guard.
 
-## Calibrated 7200-RPM HDD Physics Model Benchmark
+## Live 7200-RPM HDD Benchmark (Windows 10 x64, QEMU-AEHD Physical Platter Sim)
 
-Measured by running the real Anertia engine against our open-source **1 TB 7200-RPM SATA HDD physics model** (`make bench-physics`):
+Measured on live **Windows 10 x64** (`8 GiB` RAM, real NTFS + WDM `anertia.sys`, `rotation_rate=7200` + real 7200-RPM seek/rotation/ZBR/flush physics):
 
-| Windows 11 Workload | Raw 7200-RPM HDD | Anertia v1.1.1 | Platter Seeks | Speedup |
-|---|---:|---:|---:|---:|
-| **Cold Boot** (96 MiB scattered across 80 GiB) | `48.48 s` | **`0.88 s`** | `6,144` -> **`4`** (`-99.9%`) | **`55.3x`** |
-| **Desktop 4K Write + Sync Storm** (10k writes + 500 flushes) | `89.10 s` | **`3.37 s`** | `10,000` -> **`0`** (`-100%`) | **`26.4x`** |
-| **Interactive Read under 3:1 Write Storm** | `155.94 s` | **`6.87 s`** | `16,000` -> **`588`** (`-96.3%`) | **`22.7x`** |
-| **Working-Set 4K Random Read** (post-512 MiB scan) | `127.32 s` | **`35.30 s`** | `19,998` -> **`5,323`** (`-73.4%`) | **`3.6x`** |
+| Real 7200-RPM HDD Workload | Raw HDD / Pure ARC | Anertia v1.2.0 (ML Active) | Physical Seeks / Notes | Speedup |
+|---|---:|---:|---|---:|
+| **Cold Boot to Desktop + Services** | `110.99 s` *(Raw HDD)* | **`28.05 s`** | `13,593` -> **`1,351`** (`-90.1%`, `81.2%` boot hit) | **`3.96x`** |
+| **300 MiB Cold Scan + 64 MiB Hot System32** | `13.12 s` *(Pure ARC)* | **`8.55 s`** | `1,144` -> **`818`** (`-28.5%`, `0.36%` false bypass) | **`1.54x`** |
+| **40-File Scattered Cold App Launch** *(tail 39 files)* | `1,493 ms` *(Pure ARC)* | **`182 ms`** | Disk reads `-67.1%`, Markov prefetch **`96.8%`** hit | **`8.20x`** |
+| **16-Thread Warm Random 4K Read** *(unbuffered)* | `670 IOPS` *(Raw HDD)* | **`124,882 IOPS`** | Zero cold regression (`Q16 4K: 1.01x`) | **`186.5x`** |
+| **16-Thread Random 4K Write** *(unbuffered)* | `572 IOPS` *(Raw HDD)* | **`42,484 IOPS`** | 32,768-slot on-platter SHA-256: **`0` mismatches** | **`74.3x`** |
+| **4T WAL Flush Storm + Foreground 60 DLLs** | `15.18 s` *(Raw HDD)* | **`6.61 s`** | Foreground `10.00 s` -> **`4.74 s`** (`2.11x`) | **`2.30x`** |
 
-Under heavy 3:1 write load, interactive 4K read median latency drops from **`38.96 ms` to `0.001 ms`** (`P99: 46.62 ms -> 11.52 ms`).
+Offline 7200-RPM ML vs Pure ARC falsification suite (`make bench-ml`): Defender Scan+Hot **`+48.2%` (`1.93x`)**, Repeated App Launches **`+52.7%` (`2.12x`)**, Multi-Phase Shift **`+67.6%` (`3.09x`)**, Adversarial Random/Shift **`-0.00%` (`1.00x`, zero regression)**.
 
 ## Quick Start
 
@@ -90,8 +92,10 @@ Under heavy 3:1 write load, interactive 4K read median latency drops from **`38.
 ## CLI Reference
 
 ```cmd
-anertia-ctl status                                  :: Live cache hit rate, memory & power tier
-anertia-ctl bench --drive C: --threads 16           :: Live unbuffered A/B benchmark & integrity test
+anertia-ctl status                                  :: Live cache hit rate, ML stats, memory & power tier
+anertia-ctl ml-status                               :: Detailed GBDT model, circuit-breaker & Markov prefetch stats
+anertia-ctl ml-toggle --enable | --disable          :: Live toggle between ML Active and Pure ARC (A/B testing)
+anertia-ctl bench --drive C: --threads 16           :: Live unbuffered A/B benchmark & SHA-256 integrity test
 anertia-ctl flush --destage                         :: Flush pending writes to disk immediately
 anertia-ctl policy --max-mb 4096 --power-mode auto  :: Adjust memory cap or power profile
 anertia-ctl inject --target C:                      :: Headless WinPE offline system injection
@@ -100,8 +104,8 @@ anertia-ctl inject --target C:                      :: Headless WinPE offline sy
 ## Build from Source
 
 ```bash
-make test && make bench-physics      # C11 core ASan/UBSan suite + 7200-RPM physics model
-cd cmd && go test -race ./...        # Go CLI, service & GUI unit tests
+make test test-ml bench-ml           # C11 ASan/UBSan + ML zero-FP audit + 7200-RPM ML vs ARC suite
+cd cmd && go test -race ./...        # Go CLI, ML trainer/prefetcher, service & GUI unit tests
 ./scripts/build_mac_native.sh all    # Cross-build signed x64 & ARM64 packages on macOS (or .\driver\build_wdk.ps1 on Windows)
 ```
 

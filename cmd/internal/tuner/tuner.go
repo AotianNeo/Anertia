@@ -143,23 +143,42 @@ func EnsurePreallocatedFile(filePath string, sizeMB uint32) (created bool, err e
 	// Clear SYSTEM|HIDDEN before O_TRUNC in case file existed from a previous run.
 	ioctl.ClearSystemHiddenAttrs(filePath)
 
+	// Enable SeManageVolumePrivilege BEFORE os.OpenFile so SetFileValidData succeeds on the
+	// very first container handle (anertia_cow.bin) as well as subsequent containers!
+	ioctl.EnableManageVolumePrivilege()
+
 	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return false, err
 	}
+	// Apply SYSTEM/Administrator-only DACL BEFORE SetFileValidData so unprivileged users can never open it.
+	_ = ioctl.LockdownPathSystemAdminOnly(filePath)
 
 	// Hint full target byte allocation upfront (SetFileInformationByHandle FileAllocationInfo)
-	// so NTFS allocates 1 single contiguous cluster extent before zero-initialization!
+	// so NTFS allocates 1 single contiguous cluster extent in-place!
 	_ = ioctl.PreallocateFileAllocationSize(f.Fd(), wantBytes)
 
-	// Write contiguous zero chunks (1 MiB each) so NTFS allocates real clusters (not sparse!).
-	chunk := make([]byte, 1024*1024)
-	for i := uint32(0); i < sizeMB; i++ {
-		if _, err := f.Write(chunk); err != nil {
+	// Fast path (< 10 ms, zero 512 MiB-1 GiB platter write storm!): materialize non-sparse clusters via
+	// SetFileValidData and wipe the first 64 KiB (CoW superblock slots A/B + HotPack header).
+	// Falls back transparently to 1 MiB zero-chunk writes if SeManageVolumePrivilege is unavailable.
+	if verr := ioctl.FastPreallocateFileValidData(f.Fd(), wantBytes); verr == nil {
+		zeros64k := make([]byte, 64*1024)
+		if _, werr := f.WriteAt(zeros64k, 0); werr != nil {
 			_ = f.Close()
 			ioctl.ClearSystemHiddenAttrs(filePath)
 			_ = os.Remove(filePath)
-			return false, fmt.Errorf("preallocate %s failed at %d MiB: %w", filePath, i, err)
+			return false, fmt.Errorf("wipe header %s failed: %w", filePath, werr)
+		}
+	} else {
+		// Fallback: write contiguous zero chunks (1 MiB each) so NTFS allocates real clusters (not sparse!).
+		chunk := make([]byte, 1024*1024)
+		for i := uint32(0); i < sizeMB; i++ {
+			if _, err := f.Write(chunk); err != nil {
+				_ = f.Close()
+				ioctl.ClearSystemHiddenAttrs(filePath)
+				_ = os.Remove(filePath)
+				return false, fmt.Errorf("preallocate %s failed at %d MiB: %w", filePath, i, err)
+			}
 		}
 	}
 	if err := f.Sync(); err != nil {

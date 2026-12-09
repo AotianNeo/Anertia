@@ -116,6 +116,8 @@ IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask,
 
 /* Invalidate redirected sectors when a direct write-around overwrites home LBAs (commits WAW Tombstone!) */
 void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
+void ic_cow_invalidate_begin_batch(IC_COW_LOG *log);
+void ic_cow_invalidate_end_batch(IC_COW_LOG *log);
 
 /* Update tracked volume size on online extend/shrink & discard RAM-redirected sectors >= new_volume_bytes before shrink flush */
 void ic_cow_set_volume_bytes(IC_COW_LOG *log, ic_u64 new_volume_bytes);

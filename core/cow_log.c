@@ -52,6 +52,10 @@ struct _IC_COW_LOG {
     ic_u32 seg_ring_count;
     ic_u32 seg_ring_cap;
 
+    /* Coalesced tombstone batch state (avoids per-block outer<->inner HDD seek ping-pong during elevator flush) */
+    int    tomb_batch_active;
+    ic_u32 tomb_batch_count;
+
     IC_COW_STATS stats;
 };
 
@@ -571,7 +575,13 @@ IC_COW_LOG *ic_cow_open(
 void ic_cow_close(IC_COW_LOG *log, int destage_before_close) {
     if (!log) return;
     if (destage_before_close) {
+        if (log->tomb_batch_active) {
+            ic_cow_invalidate_end_batch(log);
+        }
         (void)ic_cow_destage(log, 1, 0);
+    } else {
+        log->tomb_batch_active = 0;
+        log->tomb_batch_count = 0;
     }
     cow_clear_all_nodes(log);
     ic_free(log->seg_buf, IC_POOL_TAG_COW);
@@ -671,6 +681,9 @@ static IC_RESULT cow_ensure_ring_space(IC_COW_LOG *log, ic_u32 total_seg_bytes, 
 
 IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices, ic_u32 slice_count) {
     if (!log || !slices || slice_count == 0) return IC_ERR_INVALID_ARG;
+    if (log->tomb_batch_active) {
+        ic_cow_invalidate_end_batch(log);
+    }
 
     ic_u32 idx = 0;
     while (idx < slice_count) {
@@ -840,12 +853,34 @@ static IC_RESULT cow_commit_staged_tombstone(IC_COW_LOG *log, ic_u32 entry_count
     return IC_OK;
 }
 
+void ic_cow_invalidate_begin_batch(IC_COW_LOG *log) {
+    if (!log) return;
+    if (!log->tomb_batch_active) {
+        log->tomb_batch_active = 1;
+        log->tomb_batch_count = 0;
+    }
+}
+
+void ic_cow_invalidate_end_batch(IC_COW_LOG *log) {
+    if (!log) return;
+    if (log->tomb_batch_count > 0) {
+        ic_u32 cnt = log->tomb_batch_count;
+        log->tomb_batch_count = 0;
+        log->tomb_batch_active = 0;
+        (void)cow_commit_staged_tombstone(log, cnt);
+    } else {
+        log->tomb_batch_active = 0;
+    }
+}
+
 /*
  * P0-B.1 WAW Tombstone Invalidation:
  *   1. Clears intersecting CoW sectors from RAM FIRST so any fallback destage never resurrects old data.
  *   2. Collects coalesced byte ranges of actually-invalidated sectors into log->meta_page_buf2 and
  *      commits 4 KiB 0-payload Tombstone segment(s) + flush_disk() so crash recovery NEVER overwrites
  *      a newer direct home-LBA write with a stale CoW segment!
+ *   When called between ic_cow_invalidate_begin_batch() / end_batch(), multiple ranges coalesce into
+ *   a SINGLE 4 KiB outer-track tombstone write + SINGLE flush_disk() instead of per-block ping-pong.
  */
 void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     if (!log || log->active_blocks == 0 || len == 0) return;
@@ -861,7 +896,7 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     if (cur >= end) return;
 
     IC_COW_SEG_HEADER *tomb = (IC_COW_SEG_HEADER *)log->meta_page_buf2;
-    ic_u32 tomb_count = 0;
+    ic_u32 tomb_count = log->tomb_batch_active ? log->tomb_batch_count : 0u;
     ic_u64 run_start = 0;
     ic_u32 run_len = 0;
 
@@ -899,14 +934,22 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
                         run_len += bytes;
                     } else {
                         if (run_len > 0) {
-                            if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
-                            tomb->entries[tomb_count].target_byte_offset = run_start;
-                            tomb->entries[tomb_count].length_bytes = run_len;
-                            tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
-                            tomb_count++;
-                            if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
-                                (void)cow_commit_staged_tombstone(log, tomb_count);
-                                tomb_count = 0;
+                            if (tomb_count > 0 &&
+                                tomb->entries[tomb_count - 1u].target_byte_offset +
+                                (ic_u64)tomb->entries[tomb_count - 1u].length_bytes == run_start &&
+                                tomb->entries[tomb_count - 1u].length_bytes <= (0x40000000u - run_len)) {
+                                tomb->entries[tomb_count - 1u].length_bytes += run_len;
+                            } else {
+                                if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
+                                tomb->entries[tomb_count].target_byte_offset = run_start;
+                                tomb->entries[tomb_count].length_bytes = run_len;
+                                tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
+                                tomb_count++;
+                                if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
+                                    log->tomb_batch_count = 0;
+                                    (void)cow_commit_staged_tombstone(log, tomb_count);
+                                    tomb_count = 0;
+                                }
                             }
                         }
                         run_start = off;
@@ -920,13 +963,28 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     }
 
     if (run_len > 0) {
-        if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
-        tomb->entries[tomb_count].target_byte_offset = run_start;
-        tomb->entries[tomb_count].length_bytes = run_len;
-        tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
-        tomb_count++;
+        if (tomb_count > 0 &&
+            tomb->entries[tomb_count - 1u].target_byte_offset +
+            (ic_u64)tomb->entries[tomb_count - 1u].length_bytes == run_start &&
+            tomb->entries[tomb_count - 1u].length_bytes <= (0x40000000u - run_len)) {
+            tomb->entries[tomb_count - 1u].length_bytes += run_len;
+        } else {
+            if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
+            tomb->entries[tomb_count].target_byte_offset = run_start;
+            tomb->entries[tomb_count].length_bytes = run_len;
+            tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
+            tomb_count++;
+            if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
+                log->tomb_batch_count = 0;
+                (void)cow_commit_staged_tombstone(log, tomb_count);
+                tomb_count = 0;
+            }
+        }
     }
-    if (tomb_count > 0) {
+
+    if (log->tomb_batch_active) {
+        log->tomb_batch_count = tomb_count;
+    } else if (tomb_count > 0) {
         (void)cow_commit_staged_tombstone(log, tomb_count);
     }
 }
@@ -1021,8 +1079,26 @@ static ic_u64 cow_find_min_live_seq(const IC_COW_LOG *log) {
     return min_seq;
 }
 
+/* Return lowest CoW log LBA among present sectors of node (for sequential batch CoW read ordering) */
+static ic_u64 cow_node_first_log_lba(const IC_COW_BLOCK_NODE *node) {
+    ic_u64 best = ~0ULL;
+    ic_u32 pm = node->present_mask;
+    for (ic_u32 s = 0; s < IC_SECTORS_PER_BLOCK; ++s) {
+        if ((pm & (1u << s)) != 0u && node->sector_log_lba[s] < best) {
+            best = node->sector_log_lba[s];
+        }
+    }
+    return best;
+}
+
+#define IC_COW_DESTAGE_FULL_BATCH 64u /* 1 MiB batched CoW read -> coalesced elevator write */
+#define IC_COW_DESTAGE_BG_BATCH   16u /* 256 KiB background batch (low foreground yield latency) */
+
 IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
     if (!log) return IC_OK;
+    if (log->tomb_batch_count > 0) {
+        ic_cow_invalidate_end_batch(log);
+    }
     if (log->active_blocks == 0 && log->head_offset == log->tail_offset) {
         return IC_OK;
     }
@@ -1044,53 +1120,159 @@ IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
         /* Sort ascending by home LBA for true HDD elevator sweep! */
         cow_sort_nodes(list, k);
 
-        ic_u8 *blk_buf = log->io_scratch_buf;
         ic_u32 limit = (destage_all || max_blocks == 0 || max_blocks > k) ? k : max_blocks;
 
-        for (ic_u32 i = 0; i < limit; ++i) {
+        /*
+         * Allocate a batched staging buffer (up to 64 blocks = 1 MiB for full destage,
+         * 16 blocks = 256 KiB for background idle tick) to completely eliminate
+         * 1-block-at-a-time actuator ping-pong between the CoW ring and home LBAs!
+         */
+        ic_u32 want_batch = destage_all ? IC_COW_DESTAGE_FULL_BATCH : IC_COW_DESTAGE_BG_BATCH;
+        if (want_batch > limit) want_batch = limit;
+        if (want_batch < 1u) want_batch = 1u;
+
+        ic_u8  *batch_buf = NULL;
+        ic_u32  batch_cap = 1u;
+        int     own_batch_buf = 0;
+        if (want_batch > 1u) {
+            batch_buf = (ic_u8 *)ic_alloc_uninit((ic_u64)want_batch * IC_BLOCK_SIZE, IC_POOL_TAG_COW);
+            if (batch_buf) {
+                batch_cap = want_batch;
+                own_batch_buf = 1;
+            } else if (want_batch > IC_COW_DESTAGE_BG_BATCH) {
+                batch_buf = (ic_u8 *)ic_alloc_uninit((ic_u64)IC_COW_DESTAGE_BG_BATCH * IC_BLOCK_SIZE, IC_POOL_TAG_COW);
+                if (batch_buf) {
+                    batch_cap = IC_COW_DESTAGE_BG_BATCH;
+                    own_batch_buf = 1;
+                }
+            }
+        }
+        if (!batch_buf) {
+            batch_buf = log->io_scratch_buf;
+            batch_cap = 1u;
+            own_batch_buf = 0;
+        }
+
+        /* Small fixed stack metadata (64 * 4 * 2 = 512 bytes total -> well under 1 KiB frame cap!) */
+        ic_u32 batch_filled[IC_COW_DESTAGE_FULL_BATCH];
+        ic_u32 read_order[IC_COW_DESTAGE_FULL_BATCH];
+
+        IC_RESULT io_err = IC_OK;
+        ic_u32 base = 0;
+        while (base < limit && io_err == IC_OK) {
             if (!destage_all && log->ops.has_foreground_waiters &&
                 log->ops.has_foreground_waiters(log->ops.ctx)) {
-                break; /* Yield immediately to foreground read requests! */
+                break; /* Yield immediately between batches to foreground read requests! */
             }
-            IC_COW_BLOCK_NODE *node = list[i];
-            ic_u32 filled = 0;
-            IC_RESULT rr = ic_cow_read_block(log, node->block_idx, node->present_mask, blk_buf, &filled);
-            if (rr != IC_OK) {
-                ic_free(list, IC_POOL_TAG_COW);
-                return rr;
-            }
-            /* Revert internal destage read_hits increment */
-            if (log->stats.read_hits > 0) log->stats.read_hits--;
+            ic_u32 n_batch = limit - base;
+            if (n_batch > batch_cap) n_batch = batch_cap;
 
-            /* Write contiguous valid sub-runs to home LBAs */
-            ic_u32 s = 0;
-            while (s < IC_SECTORS_PER_BLOCK) {
-                if ((filled & (1u << s)) == 0) {
-                    s++;
+            /* Phase A: Sort this batch by CoW log LBA and stream-read sequentially from CoW into RAM */
+            for (ic_u32 j = 0; j < n_batch; ++j) {
+                read_order[j] = j;
+            }
+            for (ic_u32 a = 1; a < n_batch; ++a) {
+                ic_u32 key_idx = read_order[a];
+                ic_u64 key_lba = cow_node_first_log_lba(list[base + key_idx]);
+                ic_u32 pos = a;
+                while (pos > 0 && cow_node_first_log_lba(list[base + read_order[pos - 1u]]) > key_lba) {
+                    read_order[pos] = read_order[pos - 1u];
+                    pos--;
+                }
+                read_order[pos] = key_idx;
+            }
+            for (ic_u32 r = 0; r < n_batch; ++r) {
+                ic_u32 slot = read_order[r];
+                IC_COW_BLOCK_NODE *node = list[base + slot];
+                ic_u32 filled = 0;
+                ic_u8 *dst = batch_buf + ((ic_u64)slot * IC_BLOCK_SIZE);
+                IC_RESULT rr = ic_cow_read_block(log, node->block_idx, node->present_mask, dst, &filled);
+                if (rr != IC_OK) {
+                    io_err = rr;
+                    break;
+                }
+                /* Revert internal destage read_hits increment */
+                if (log->stats.read_hits > 0) log->stats.read_hits--;
+                batch_filled[slot] = filled;
+            }
+            if (io_err != IC_OK) break;
+
+            /* Phase B: Sweep home LBAs in ascending elevator order, coalescing contiguous full blocks! */
+            ic_u32 j = 0;
+            while (j < n_batch) {
+                IC_COW_BLOCK_NODE *node = list[base + j];
+                ic_u64 home_off = node->block_idx << IC_BLOCK_SHIFT;
+
+                if (batch_filled[j] == IC_FULL_BLOCK_MASK &&
+                    home_off < log->volume_bytes &&
+                    log->volume_bytes - home_off >= IC_BLOCK_SIZE) {
+                    ic_u32 run = 1u;
+                    while (j + run < n_batch &&
+                           batch_filled[j + run] == IC_FULL_BLOCK_MASK &&
+                           list[base + j + run]->block_idx == node->block_idx + (ic_u64)run) {
+                        ic_u64 next_end_need = (ic_u64)(run + 1u) * IC_BLOCK_SIZE;
+                        if (next_end_need > log->volume_bytes - home_off) break;
+                        run++;
+                    }
+                    IC_RESULT wr = log->ops.write_bytes(
+                        log->ops.ctx,
+                        home_off,
+                        batch_buf + ((ic_u64)j * IC_BLOCK_SIZE),
+                        run * IC_BLOCK_SIZE);
+                    if (wr != IC_OK) {
+                        io_err = wr;
+                        break;
+                    }
+                    done += run;
+                    j += run;
                     continue;
                 }
-                ic_u32 run_s = s;
-                ic_u32 run_n = 1;
-                while (s + run_n < IC_SECTORS_PER_BLOCK && (filled & (1u << (s + run_n))) != 0) {
-                    run_n++;
-                }
-                ic_u64 home_off = (node->block_idx << IC_BLOCK_SHIFT) + ((ic_u64)run_s << IC_SECTOR_SHIFT);
-                ic_u32 run_bytes = run_n << IC_SECTOR_SHIFT;
-                if (home_off < log->volume_bytes) {
-                    if ((ic_u64)run_bytes > log->volume_bytes - home_off) {
-                        run_bytes = (ic_u32)(log->volume_bytes - home_off);
+
+                /* Partial-sector or volume-edge block: write contiguous valid sub-runs */
+                ic_u8 *blk_buf = batch_buf + ((ic_u64)j * IC_BLOCK_SIZE);
+                ic_u32 filled = batch_filled[j];
+                ic_u32 s = 0;
+                while (s < IC_SECTORS_PER_BLOCK) {
+                    if ((filled & (1u << s)) == 0) {
+                        s++;
+                        continue;
                     }
-                    IC_RESULT wr = log->ops.write_bytes(log->ops.ctx, home_off,
-                                                        blk_buf + ((ic_u64)run_s << IC_SECTOR_SHIFT),
-                                                        run_bytes);
-                    if (wr != IC_OK) {
-                        ic_free(list, IC_POOL_TAG_COW);
-                        return wr;
+                    ic_u32 run_s = s;
+                    ic_u32 run_n = 1;
+                    while (s + run_n < IC_SECTORS_PER_BLOCK && (filled & (1u << (s + run_n))) != 0) {
+                        run_n++;
                     }
+                    ic_u64 sub_off = home_off + ((ic_u64)run_s << IC_SECTOR_SHIFT);
+                    ic_u32 run_bytes = run_n << IC_SECTOR_SHIFT;
+                    if (sub_off < log->volume_bytes) {
+                        if ((ic_u64)run_bytes > log->volume_bytes - sub_off) {
+                            run_bytes = (ic_u32)(log->volume_bytes - sub_off);
+                        }
+                        IC_RESULT wr = log->ops.write_bytes(
+                            log->ops.ctx,
+                            sub_off,
+                            blk_buf + ((ic_u64)run_s << IC_SECTOR_SHIFT),
+                            run_bytes);
+                        if (wr != IC_OK) {
+                            io_err = wr;
+                            break;
+                        }
+                    }
+                    s += run_n;
                 }
-                s += run_n;
+                if (io_err != IC_OK) break;
+                done++;
+                j++;
             }
-            done++;
+            base += n_batch;
+        }
+
+        if (own_batch_buf) {
+            ic_free(batch_buf, IC_POOL_TAG_COW);
+        }
+        if (io_err != IC_OK) {
+            ic_free(list, IC_POOL_TAG_COW);
+            return io_err;
         }
 
         if (done > 0 && log->ops.flush_disk) {

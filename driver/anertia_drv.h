@@ -44,21 +44,38 @@ C_ASSERT(sizeof(IC_GLOBAL_STATUS) == 64);
 C_ASSERT(sizeof(IC_VOLUME_INFO) == 176);
 C_ASSERT(sizeof(IC_COW_ATTACH_REQUEST) == 1048);
 C_ASSERT(sizeof(IC_HOTPACK_REQUEST) == 1072);
+C_ASSERT(sizeof(IC_ML_NODE) == 8);
+C_ASSERT(sizeof(IC_ML_TREE) == 256);
+C_ASSERT(sizeof(IC_ML_MODEL_BLOB) == 4128);
+C_ASSERT(sizeof(IC_ML_SET_MODEL_REQUEST) == 4144);
+C_ASSERT(sizeof(IC_ML_TRACE_EVENT) == 16);
+C_ASSERT(sizeof(IC_ML_TRACE_REQUEST) == 8);
+C_ASSERT(sizeof(IC_ML_TRACE_RESPONSE) == 40);
+C_ASSERT(sizeof(IC_ML_STATS_REQUEST) == 8);
+C_ASSERT(sizeof(IC_ML_STATS) == 88);
 
 #define IC_DEV_MAGIC_CTRL   0x43544E41u /* 'ANTC' */
 #define IC_DEV_MAGIC_VOL    0x564F4E41u /* 'ANOV' */
 #define IC_DRV_POOL_TAG     'tEnA'
 
 /* Per-spindle physical actuator coordination slots (indexed by DiskNumber & 15) */
-#define IC_SPINDLE_SLOTS    16u
-#define IC_SPINDLE_MASK     (IC_SPINDLE_SLOTS - 1u)
+#define IC_SPINDLE_SLOTS             16u
+#define IC_SPINDLE_MASK              (IC_SPINDLE_SLOTS - 1u)
+#define IC_MAX_POPULATE_QUEUED       128L
+#define IC_MAX_INFLIGHT_ASYNC_WRITES 64u
+
+typedef struct _IC_ASYNC_WRITE_SLOT {
+    ULONGLONG Offset;
+    ULONGLONG End;
+    BOOLEAN   Active;
+} IC_ASYNC_WRITE_SLOT;
 
 /* Default registry parameter values */
 #define IC_DEFAULT_DEFER_MS       15000u
 #define IC_SAFE_DESKTOP_DEFER_MS  3000u
 #define IC_MIN_VOLUME_BYTES       (4ULL * 1024ULL * 1024ULL * 1024ULL) /* Skip tiny ESP/MSR/WinRE < 4 GiB */
 #define IC_MIN_BOOT_EXTENT_BYTES  (8ULL * 1024ULL * 1024ULL)            /* Minimum 8 MiB Phase-0 backing file */
-#define IC_DEFAULT_BOOT_WINDOW_MS 60000u
+#define IC_DEFAULT_BOOT_WINDOW_MS 150000u
 
 /* Power-aware adaptive defer-write tiers */
 typedef enum _IC_POWER_TIER {
@@ -102,7 +119,11 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_RESIZE_VOLUME,
     IC_CMD_REBALANCE_BUDGET,
     IC_CMD_APPLY_POWER_TIER,
-    IC_CMD_PAUSE_VOLUME
+    IC_CMD_PAUSE_VOLUME,
+    IC_CMD_SET_ML_MODEL,
+    IC_CMD_READ_ML_TRACE,
+    IC_CMD_GET_ML_STATS,
+    IC_CMD_SHUTDOWN_FLUSH
 } IC_CMD_TYPE;
 
 typedef struct _IC_WORKER_CMD {
@@ -163,6 +184,7 @@ typedef struct _IC_VOLUME_EXT {
     BOOLEAN         LowerFlushUnsupported;
     volatile LONG   EarlyCowReplayed;
     volatile LONG   EarlyHotPackLoaded;
+    volatile LONG   MlEnabled;          /* 1 = ML GBDT engine active, 0 = Pure ARC */
     IC_COW_EXTENT   Phase0CowExtent;
     IC_COW_EXTENT   EarlyHotPackExtent;
     volatile LONG   CachingActive;      /* 1 = intercepted by worker thread, 0 = direct pass-through */
@@ -191,8 +213,15 @@ typedef struct _IC_VOLUME_EXT {
     LIST_ENTRY      ReadQueue;          /* Foreground reads (highest priority!) */
     LIST_ENTRY      WriteQueue;         /* Writes & flushes */
     LIST_ENTRY      CmdQueue;           /* Synchronous maintenance / IOCTL commands */
+    LIST_ENTRY      PopulateQueue;      /* Completed async clean reads queued for L1 population */
     volatile LONG   PendingReads;
+    volatile LONG   PopulateQueued;     /* Bounded at IC_MAX_POPULATE_QUEUED */
+    volatile LONG   InflightAsyncReads; /* Concurrent lower-driver NCQ async reads */
+    volatile LONG   InflightAsyncWrites;/* Concurrent lower-driver NCQ async bypass writes */
+    IC_ASYNC_WRITE_SLOT AsyncWriteSlots[IC_MAX_INFLIGHT_ASYNC_WRITES]; /* Active async write ranges (prevents WAW reordering!) */
+    volatile LONG64 WriteGen;           /* Monotonic write epoch guarding async L1 populate */
     KEVENT          WorkEvent;
+    KEVENT          AsyncIoDrainEvent;  /* NotificationEvent: signaled when both InflightAsync == 0 */
     PETHREAD        WorkerThreadObj;
 
     /* Portable C11 cache & CoW engine (owned exclusively by the Volume Worker Thread -> zero lock contention!) */
@@ -201,6 +230,14 @@ typedef struct _IC_VOLUME_EXT {
     IC_DISK_OPS     DiskOps;
     PFILE_OBJECT    CowOwnerCtrlFileObj; /* Control device FILE_OBJECT when IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE is set */
     PFILE_OBJECT    CowBackingFileObj;   /* Kernel-referenced backing FILE_OBJECT pinning outer-track clusters */
+
+    /* Post-seal HotPack coherence tracking (owned exclusively by Volume Worker Thread!) */
+    BOOLEAN         HotPackSealed;
+    BOOLEAN         HotPackFinalizedOnDisk;
+    ULONG           HotPackExtentCount;
+    IC_COW_EXTENT   HotPackExtents[IC_MAX_COW_EXTENTS];
+    ic_u64         *HotPackPostSealDirty; /* Heap-allocated IC_HOTPACK_MAX_EXCLUDED entries */
+    ULONG           HotPackPostSealCount;
 } IC_VOLUME_EXT;
 
 /* Global driver state */
@@ -276,10 +313,12 @@ NTSTATUS  IcSendSyncIoctl(
 NTSTATUS  IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS  IcSubmitWorkerCommandSync(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd);
 NTSTATUS  IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow);
+NTSTATUS  IcShutdownVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcPauseVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes);
 void      IcFlushAllVolumesSync(BOOLEAN DestageCow);
+void      IcShutdownAllVolumesSync(void);
 void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
 NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);
 void      IcStopVolumeWorker(IC_VOLUME_EXT *Ext);

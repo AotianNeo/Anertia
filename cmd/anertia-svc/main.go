@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
+	"github.com/AotianNeo/Anertia/internal/ml"
 	"github.com/AotianNeo/Anertia/internal/peinject"
 	"github.com/AotianNeo/Anertia/internal/tuner"
 )
@@ -25,6 +27,13 @@ func cowAttachFailurePolicyRequest(volID uint32) ioctl.PolicyRequest {
 		DeferWriteMs:  0,
 		HonorAppFlush: 1,
 	}
+}
+
+// shouldSealHotPackOnCheckpoint enforces that Phase-0 Boot HotPack is ONLY sealed & armed
+// on clean service shutdown — NEVER during periodic mid-session checkpoints while Windows
+// keeps mutating NTFS MFT/files.
+func shouldSealHotPackOnCheckpoint(reason string) bool {
+	return reason == "shutdown"
 }
 
 func setupServiceLogger(osDrive string, foreground bool) *os.File {
@@ -77,14 +86,27 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 	var (
 		lockedCow     *ioctl.LockedClusterFile
 		lockedHotPack *ioctl.LockedClusterFile
+		hpMu          sync.Mutex
 		activeVolID   uint32
 		cowAttached   bool
+		mlCtrl        *ml.Controller
+		mlStopCh      chan struct{}
+		mlWG          sync.WaitGroup
 	)
 
+	stopML := func() {
+		if mlStopCh != nil {
+			close(mlStopCh)
+			mlStopCh = nil
+			mlWG.Wait()
+		}
+	}
+
 	// Deterministic LIFO-safe teardown:
-	// Normal stop detaches CoW in kernel FIRST, THEN closes lockedCow & lockedHotPack, THEN closes client.
+	// Stop ML goroutine FIRST, then detach CoW in kernel, THEN close lockedCow & lockedHotPack, THEN close client.
 	// Sudden taskkill /F triggers kernel IRP_MJ_CLEANUP on client -> destages & detaches CoW before releasing PFILE_OBJECT!
 	defer func() {
+		stopML()
 		if cowAttached {
 			if err := client.DetachCowLog(activeVolID, true); err != nil {
 				log.Printf("CoW detach on shutdown note (vol #%d): %v", activeVolID, err)
@@ -98,10 +120,12 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			_ = lockedCow.Close()
 			lockedCow = nil
 		}
+		hpMu.Lock()
 		if lockedHotPack != nil {
 			_ = lockedHotPack.Close()
 			lockedHotPack = nil
 		}
+		hpMu.Unlock()
 		_ = client.Close()
 	}()
 
@@ -127,6 +151,8 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 
 		// 2b. Check whether Boot-Start Phase-0 already preloaded HotPack in kernel ~10s before services.exe;
 		// otherwise stream any existing sealed cold-boot HotPack into L1 RAM T2 BEFORE adaptive container upgrade!
+		// Always disarm BootHotPackArmed in registry immediately after boot so a crash, power loss,
+		// Stop-Service, or live upgrade can never replay a stale mid-session HotPack on next boot.
 		loadedHotPack := false
 		if (vol.Flags & ioctl.VolFlagEarlyHotPackLoaded) != 0 {
 			loadedHotPack = true
@@ -141,22 +167,50 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 				}
 			}
 		}
+		_ = peinject.DisarmBootPhase0HotPack()
 
-		if lhp, existedValid, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
-			lockedHotPack = lhp
-			log.Printf("Pinned outer-track HotPack container on %s (%s, %.0f MiB) — %s",
-				osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
-				ioctl.FormatOuterTrackSummary(lhp.Metrics))
-			// If container was newly upgraded/created (e.g. 256 MiB -> 512/1024 MiB) and L1 RAM already has warm blocks,
-			// seal & arm BootHotPackArmed=1 immediately on the new container!
-			if !existedValid && loadedHotPack {
-				if resp, serr := tuner.SaveHotPackLocked(client, osDrive, lockedHotPack); serr == nil && resp.BlocksProcessed > 0 {
-					log.Printf("Re-sealed %d hot blocks into upgraded %.0f MiB Phase-0 HotPack container",
-						resp.BlocksProcessed, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0))
-				}
+		hpPath := filepath.Join(tuner.DataDirForDrive(osDrive), tuner.HotPackFileName)
+		hpTargetBytes := int64(tuner.AutoHotPackSizeMB(client, osDrive)) * 1024 * 1024
+		hpExistsReady := false
+		if st, serr := os.Stat(hpPath); serr == nil && st.Size() >= hpTargetBytes && (st.Size()%4096) == 0 {
+			hpExistsReady = true
+		}
+
+		initAndPinHotPack := func(trigger string) {
+			hpMu.Lock()
+			defer hpMu.Unlock()
+			if lockedHotPack != nil {
+				return
 			}
+			// Only prepare & cluster-pin the HotPack backing container mid-session;
+			// sealing & arming BootHotPackArmed=1 happens EXCLUSIVELY on clean shutdown!
+			if lhp, _, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
+				lockedHotPack = lhp
+				log.Printf("Pinned HotPack container (%s) on %s (%s, %.0f MiB) — %s",
+					trigger, osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
+					ioctl.FormatOuterTrackSummary(lhp.Metrics))
+			} else {
+				log.Printf("HotPack lock note (%s) on %s: %v", trigger, osDrive, lerr)
+			}
+		}
+
+		if hpExistsReady {
+			// Existing container: zero allocation/copy I/O, pin clusters immediately (< 2 ms).
+			initAndPinHotPack("startup")
 		} else {
-			log.Printf("HotPack lock note on %s: %v", osDrive, lerr)
+			// First-ever boot (or container upgrade): defer allocation/pinning by 45s so Windows boot reads
+			// experience zero container-creation disk contention; shutdown prepares on demand if stopped earlier.
+			log.Printf("Deferring new HotPack container preparation by 45s to keep first cold boot contention-free")
+			go func() {
+				timer := time.NewTimer(45 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-stopCh:
+					return
+				case <-timer.C:
+					initAndPinHotPack("post-boot-idle")
+				}
+			}()
 		}
 		if !loadedHotPack {
 			// Fallback: replay saved boot hotset LBA trace if HotPack isn't sealed yet
@@ -176,22 +230,50 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			_ = os.MkdirAll(filepath.Dir(marker), 0o755)
 			_ = os.WriteFile(marker, []byte("ok\n"), 0o600)
 		}
+
+		// 2d. Launch pure-Go ML Control-Plane goroutine (0 impact during first 30s of boot;
+		// drains trace ring every 500ms, drives Markov elevator prefetch, retrains Q10 GBDT every 60s).
+		mlStorePath := filepath.Join(tuner.DataDirForDrive(osDrive), ml.ModelStoreFileName)
+		mlCtrl = ml.NewController(client, ml.DefaultControllerConfig(vol.VolumeID, mlStorePath))
+		mlStopCh = make(chan struct{})
+		mlWG.Add(1)
+		go func(ctrl *ml.Controller, ch <-chan struct{}) {
+			defer mlWG.Done()
+			ctrl.Run(ch)
+		}(mlCtrl, mlStopCh)
 	}
 
-	// 3. Periodic checkpoint every 30 min (seals HotPack & boot trace so sudden power loss keeps fresh warm set)
+	// 3. Periodic checkpoint every 30 min (persists ML model & boot trace only; HotPack is sealed
+	//    and armed EXCLUSIVELY on clean shutdown to prevent stale mid-session MFT replay!)
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 
 	checkpoint := func(reason string) {
+		if mlCtrl != nil {
+			_ = mlCtrl.SaveCheckpoint(reason)
+		}
 		if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
 			activeVolID = vol.VolumeID
 			if blks, terr := client.GetBootTrace(vol.VolumeID, ioctl.MaxPrefetchBlocks); terr == nil && len(blks) > 0 {
 				tracePath := filepath.Join(tuner.DataDirForDrive(osDrive), fmt.Sprintf("boot_trace_v%d.bin", vol.VolumeID))
 				_ = tuner.SaveBootTraceFile(tracePath, blks)
 			}
-			if resp, herr := tuner.SaveHotPackLocked(client, osDrive, lockedHotPack); herr == nil {
-				log.Printf("HotPack checkpoint (%s): sealed %d blocks (%.1f MiB)",
-					reason, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+			if shouldSealHotPackOnCheckpoint(reason) {
+				hpMu.Lock()
+				if lockedHotPack == nil {
+					if lhp, _, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
+						lockedHotPack = lhp
+						log.Printf("Pinned HotPack container (%s) on %s (%s, %.0f MiB) — %s",
+							reason, osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
+							ioctl.FormatOuterTrackSummary(lhp.Metrics))
+					}
+				}
+				lhpCur := lockedHotPack
+				hpMu.Unlock()
+				if resp, herr := tuner.SaveHotPackLocked(client, osDrive, lhpCur); herr == nil {
+					log.Printf("HotPack checkpoint (%s): sealed %d blocks (%.1f MiB)",
+						reason, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+				}
 			}
 		}
 		_ = client.FlushVolume(ioctl.AllVolumesID, true)
@@ -200,6 +282,7 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 	for {
 		select {
 		case <-stopCh:
+			stopML()
 			checkpoint("shutdown")
 			return
 		case <-ticker.C:

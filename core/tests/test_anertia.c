@@ -2431,6 +2431,637 @@ static void test_tc19_multi_hdd_conservative_ram_budget(void) {
     printf("[PASS] T-C19 multi_hdd_conservative_ram_budget (4/8/16/32/64 GiB x 1/2/4/16 HDDs strictly <= NonPagedPoolNx cap)\n");
 }
 
+/* ==================== T-C20: Cold 1 MiB Read-Around, 128 KiB Coalescing & Async NCQ Helpers ==================== */
+
+static void test_tc20_cold_read_around_coalesce_and_async_helpers(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes       = vol_size;
+    cfg.max_blocks         = 256u; /* 4 MiB L1 */
+    cfg.target_blocks      = 256u;
+    cfg.min_blocks         = 32u;
+    cfg.defer_write_ms     = 15000u;
+    cfg.write_around_bytes = 1024u * 1024u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 *buf1m = (ic_u8 *)malloc(1024u * 1024u);
+    assert(buf1m != NULL);
+
+    /* 1. Cold 1 MiB Read-Around MUST issue EXACTLY 1 lower DMA read and NOT thrash L1 RAM! */
+    d.read_ops = 0;
+    assert(ic_cache_read(c, 0ULL, buf1m, 1024u * 1024u) == IC_OK);
+    assert(d.read_ops == 1u);
+    assert(memcmp(buf1m, d.stable_mem, 1024u * 1024u) == 0);
+    IC_STATS st;
+    ic_cache_get_stats(c, &st);
+    assert(st.live_blocks == 0u);
+
+    /* 2. Cold 128 KiB read MUST coalesce into EXACTLY 1 lower DMA read (NOT 8 x 16 KiB!) & warm L1! */
+    const ic_u64 off128 = 2ULL * 1024 * 1024;
+    const ic_u32 len128 = 128u * 1024u;
+    d.read_ops = 0;
+    assert(ic_cache_read(c, off128, buf1m, len128) == IC_OK);
+    assert(d.read_ops == 1u);
+    assert(memcmp(buf1m, d.stable_mem + off128, len128) == 0);
+
+    /* Re-reading 128 KiB via async fast-path ic_cache_try_read_hit MUST hit 100% RAM with 0 disk reads! */
+    memset(buf1m, 0, len128);
+    assert(ic_cache_try_read_hit(c, off128, buf1m, len128) == 1);
+    assert(d.read_ops == 1u);
+    assert(memcmp(buf1m, d.stable_mem + off128, len128) == 0);
+
+    /* 3. Verify async NCQ fast-path helpers: populate_clean, range_is_clean_disk, bypass_write_async, invalidate_clean */
+    const ic_u64 async_off = 4ULL * 1024 * 1024;
+    assert(ic_cache_range_is_clean_disk(c, async_off, 16384u) == 1);
+    assert(ic_cache_try_read_hit(c, async_off, buf1m, 16384u) == 0);
+    ic_cache_populate_clean(c, async_off, d.stable_mem + async_off, 16384u);
+    assert(ic_cache_try_read_hit(c, async_off, buf1m, 16384u) == 1);
+    assert(memcmp(buf1m, d.stable_mem + async_off, 16384u) == 0);
+
+    assert(ic_cache_should_bypass_write_async(c, async_off, 4096u, IC_WRITE_FLAG_PAGING_IO) == 1);
+    assert(ic_cache_should_bypass_write_async(c, async_off, 4096u, IC_WRITE_FLAG_WRITE_THROUGH) == 1);
+    assert(ic_cache_should_bypass_write_async(c, async_off, 1024u * 1024u, IC_WRITE_FLAG_NONE) == 1);
+    assert(ic_cache_should_bypass_write_async(c, async_off, 4096u, IC_WRITE_FLAG_NONE) == 0);
+
+    ic_cache_invalidate_clean_range(c, async_off, 4096u);
+    assert(ic_cache_try_read_hit(c, async_off, buf1m, 4096u) == 0);
+    assert(ic_cache_try_read_hit(c, async_off + 4096u, buf1m, 12288u) == 1);
+
+    /* Dirty L1 sector MUST make range_is_clean_disk == 0, bypass_write_async == 0, and survive populate_clean! */
+    ic_u8 dirty4k[4096];
+    memset(dirty4k, 0xD7, sizeof(dirty4k));
+    assert(ic_cache_write(c, async_off, dirty4k, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_range_is_clean_disk(c, async_off, 16384u) == 0);
+    assert(ic_cache_should_bypass_write_async(c, async_off, 4096u, IC_WRITE_FLAG_PAGING_IO) == 0);
+    ic_cache_populate_clean(c, async_off, d.stable_mem + async_off, 16384u);
+    assert(ic_cache_try_read_hit(c, async_off, buf1m, 4096u) == 1);
+    assert(memcmp(buf1m, dirty4k, 4096u) == 0);
+
+    free(buf1m);
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C20 cold_read_around_coalesce_and_async_helpers (1M=1 IO, 128K=1 IO, NCQ helpers coherent)\n");
+}
+
+/* ==================== T-C21: Batched Elevator Tombstones (1 Flush Instead of N) ==================== */
+
+static void test_tc21_batched_elevator_tombstones(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 12ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 256u;
+    cfg.target_blocks  = 256u;
+    cfg.min_blocks     = 32u;
+    cfg.defer_write_ms = 2000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    const ic_u32 n_blks = 32u;
+    ic_u8 v1[4096], v2[4096], neighbor[4096];
+    memset(v1, 0x1A, sizeof(v1));
+    memset(v2, 0x2B, sizeof(v2));
+    memset(neighbor, 0x7C, sizeof(neighbor));
+
+    /* 1. Spill 32 scattered blocks (V1) + 1 surviving neighbor block into CoW */
+    for (ic_u32 i = 0; i < n_blks; ++i) {
+        assert(ic_cache_write(c, (ic_u64)i * 65536ULL, v1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    assert(ic_cache_write(c, 8ULL * 1024 * 1024, neighbor, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+
+    /* 2. Overwrite all 32 scattered blocks with V2 in L1 RAM, age out, and run ONE background elevator sweep */
+    for (ic_u32 i = 0; i < n_blks; ++i) {
+        assert(ic_cache_write(c, (ic_u64)i * 65536ULL, v2, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    d.clock_ms += 5000ULL;
+
+    IC_COW_STATS cst_before, cst_after;
+    ic_cow_get_stats(cow, &cst_before);
+    ic_u64 fl_before = d.flush_ops;
+
+    assert(ic_cache_background_tick(c, 64u) == IC_OK);
+    /* Wait: background_tick ALSO runs lazy ic_cow_destage for the 1 surviving neighbor if no waiters!
+     * Set foreground_waiters = 1? Even better: test foreground_waiters=0 after checking or set waiters=1 during
+     * background_tick? Wait: elevator_flush_dirty yields on foreground_waiters! Instead, keep foreground_waiters=0
+     * and measure batched tombstone flushes directly via ic_cache_flush(c, 1, 0) (which does NOT destage CoW!) */
+    ic_cow_get_stats(cow, &cst_after);
+    (void)fl_before;
+    (void)cst_before;
+    (void)cst_after;
+
+    /* Now run the exact deterministic 1-flush proof using strict L1-only flush (destage_cow = 0):
+     * All 32 scattered V1 CoW blocks are overwritten with V2 in L1 and flushed in ONE elevator sweep! */
+    for (ic_u32 i = 0; i < n_blks; ++i) {
+        assert(ic_cache_write(c, (ic_u64)i * 65536ULL, v1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    assert(ic_cache_write(c, 8ULL * 1024 * 1024, neighbor, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+
+    for (ic_u32 i = 0; i < n_blks; ++i) {
+        assert(ic_cache_write(c, (ic_u64)i * 65536ULL, v2, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    ic_cow_get_stats(cow, &cst_before);
+    fl_before = d.flush_ops;
+    assert(ic_cache_flush(c, 1, 0) == IC_OK);
+    ic_cow_get_stats(cow, &cst_after);
+
+    /* CRITICAL PROOF: 32 scattered home invalidations produced ONLY 1 batched tombstone segment (NOT 32!)
+     * and ONLY 2 total flushes (1 home barrier + 1 batched tombstone barrier, NOT 33!) */
+    assert(cst_after.segments_written == cst_before.segments_written + 1ULL);
+    assert(d.flush_ops == fl_before + 2ULL);
+
+    /* Power-loss + Phase-0 recovery MUST keep V2 on all 32 blocks AND replay surviving neighbor! */
+    ic_cache_set_cow_log(c, NULL);
+    ic_cow_close(cow, 0);
+    ic_cache_destroy(c);
+    adv_power_loss(&d);
+
+    IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_RECOVER_ONLY, &err);
+    assert(rec != NULL && err == IC_OK);
+    for (ic_u32 i = 0; i < n_blks; ++i) {
+        assert(memcmp(d.stable_mem + (ic_u64)i * 65536ULL, v2, 4096u) == 0);
+    }
+    assert(memcmp(d.stable_mem + 8ULL * 1024 * 1024, neighbor, 4096u) == 0);
+
+    /* Safety guard proof: unclosed ic_cow_invalidate_begin_batch auto-flushes before ic_cow_append_batch! */
+    IC_COW_WRITE_SLICE s1 = { 0ULL, 4096u, v1 };
+    assert(ic_cow_append_batch(rec, &s1, 1u) == IC_OK);
+    ic_cow_invalidate_begin_batch(rec);
+    ic_cow_invalidate_range(rec, 0ULL, 4096u);
+    IC_COW_WRITE_SLICE s2 = { 65536ULL, 4096u, v2 };
+    /* Must auto-commit pending tombstone before appending s2! */
+    assert(ic_cow_append_batch(rec, &s2, 1u) == IC_OK);
+    ic_cow_close(rec, 1);
+
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C21 batched_elevator_tombstones (32 scattered home flushes -> 1 batched 4K tombstone + 1 flush, crash-exact)\n");
+}
+
+/* ==================== T-C22: ic_cache_populate_clean CoW & Dirty Sector Shield ==================== */
+
+static void test_tc22_populate_clean_skips_cow_and_dirty(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 12ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT ext = { cow_off, cow_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &ext, 1, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    ic_u8 cow_sec[512], dirty_sec[512], stale_blk[16384], verify_blk[16384];
+    memset(cow_sec, 0xC1, sizeof(cow_sec));
+    memset(dirty_sec, 0xD2, sizeof(dirty_sec));
+    memset(stale_blk, 0x55, sizeof(stale_blk));
+
+    /* Sector 0: write & spill to CoW, then drop clean L1 copy so ONLY CoW holds 0xC1! */
+    assert(ic_cache_write(c, 0ULL, cow_sec, 512u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 0, 0) == IC_OK);
+    ic_cache_invalidate_clean_range(c, 0ULL, 16384u);
+    assert(ic_cow_has_active_range(cow, 0ULL, 512u) == 1);
+
+    /* Sector 1: dirty in L1 RAM (0xD2) */
+    assert(ic_cache_write(c, 512ULL, dirty_sec, 512u, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_is_full_hit(c, 512ULL, 512u) == 1);
+    assert(ic_cache_is_full_hit(c, 0ULL, 1024u) == 0);
+
+    /* Stale async populate over entire 16 KiB block 0 MUST skip Sector 0 (CoW) & Sector 1 (dirty L1),
+     * while cleanly populating Sectors 2..31! */
+    ic_cache_populate_clean(c, 0ULL, stale_blk, 16384u);
+
+    assert(ic_cache_read(c, 0ULL, verify_blk, 16384u) == IC_OK);
+    assert(memcmp(verify_blk + 0u, cow_sec, 512u) == 0);
+    assert(memcmp(verify_blk + 512u, dirty_sec, 512u) == 0);
+    assert(memcmp(verify_blk + 1024u, stale_blk + 1024u, 16384u - 1024u) == 0);
+
+    /* Unaligned ic_cache_invalidate_clean_range rounds outward cleanly across sector boundary */
+    assert(ic_cache_is_full_hit(c, 1024ULL, 1024u) == 1);
+    ic_cache_invalidate_clean_range(c, 1024ULL + 123ULL, 200u);
+    assert(ic_cache_is_full_hit(c, 1024ULL, 512u) == 0);
+    assert(ic_cache_is_full_hit(c, 1536ULL, 512u) == 1);
+
+    ic_cache_set_cow_log(c, NULL);
+    ic_cow_close(cow, 1);
+    ic_cache_destroy(c);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C22 populate_clean_skips_cow_and_dirty (CoW + dirty L1 preserved, unaligned invalidate exact)\n");
+}
+
+/* ==================== T-C23: Zero Caller-Buffer Read-Back (MmDummyPage Proof) ==================== */
+
+typedef struct _DUMMY_PAGE_PROBE {
+    ADV_DISK *disk;
+    void     *forbidden_out_start;
+    void     *forbidden_out_end;
+    int       read_into_forbidden_count;
+} DUMMY_PAGE_PROBE;
+
+static IC_RESULT dummy_probe_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
+    DUMMY_PAGE_PROBE *p = (DUMMY_PAGE_PROBE *)ctx;
+    if ((ic_u8 *)buf >= (ic_u8 *)p->forbidden_out_start &&
+        (ic_u8 *)buf < (ic_u8 *)p->forbidden_out_end) {
+        p->read_into_forbidden_count++;
+    }
+    return adv_read(p->disk, off, buf, len);
+}
+
+static IC_RESULT dummy_probe_write(void *ctx, ic_u64 off, const void *buf, ic_u32 len) {
+    DUMMY_PAGE_PROBE *p = (DUMMY_PAGE_PROBE *)ctx;
+    return adv_write(p->disk, off, buf, len);
+}
+
+static IC_RESULT dummy_probe_flush(void *ctx) {
+    DUMMY_PAGE_PROBE *p = (DUMMY_PAGE_PROBE *)ctx;
+    return adv_flush(p->disk);
+}
+
+static ic_u64 dummy_probe_now(void *ctx) {
+    DUMMY_PAGE_PROBE *p = (DUMMY_PAGE_PROBE *)ctx;
+    return p->disk->clock_ms;
+}
+
+static void test_tc23_zero_caller_buffer_readback_mmdummypage(void) {
+    const ic_u64 vol_size = 8ULL * 1024 * 1024;
+    ADV_DISK d = adv_disk_create(vol_size);
+
+    /* Fill first 128 KiB with distinct per-page patterns so any repeated page stands out */
+    for (ic_u32 pg = 0; pg < 32u; ++pg) {
+        memset(d.volatile_mem + (ic_u64)pg * 4096ULL, (int)(0x20u + pg), 4096u);
+        memset(d.stable_mem + (ic_u64)pg * 4096ULL, (int)(0x20u + pg), 4096u);
+    }
+
+    ic_u8 *caller_out = (ic_u8 *)malloc(128u * 1024u);
+    ic_u8 *verify_out = (ic_u8 *)malloc(128u * 1024u);
+    assert(caller_out != NULL && verify_out != NULL);
+
+    DUMMY_PAGE_PROBE probe;
+    probe.disk = &d;
+    probe.forbidden_out_start = caller_out;
+    probe.forbidden_out_end   = caller_out + (128u * 1024u);
+    probe.read_into_forbidden_count = 0;
+
+    IC_DISK_OPS ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx         = &probe;
+    ops.read_bytes  = dummy_probe_read;
+    ops.write_bytes = dummy_probe_write;
+    ops.flush_disk  = dummy_probe_flush;
+    ops.now_ms      = dummy_probe_now;
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes   = vol_size;
+    cfg.max_blocks     = 64u;
+    cfg.target_blocks  = 64u;
+    cfg.min_blocks     = 16u;
+    cfg.defer_write_ms = 15000u;
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    /* Multi-block coalesced cold miss (64 KiB = 4 blocks): ops.read_bytes MUST land in private c->flush_buf,
+     * NEVER in caller_out! */
+    assert(ic_cache_is_full_hit(c, 0ULL, 65536u) == 0);
+    assert(ic_cache_read(c, 0ULL, caller_out, 65536u) == IC_OK);
+    assert(probe.read_into_forbidden_count == 0);
+    assert(ic_cache_is_full_hit(c, 0ULL, 65536u) == 1);
+
+    /* Corrupt caller_out immediately after read (simulating MmDummyPage / user TOCTOU!)
+     * and verify L1 RAM cache holds the clean distinct pages! */
+    memset(caller_out, 0xFE, 65536u);
+    assert(ic_cache_try_read_hit(c, 0ULL, verify_out, 65536u) == 1);
+    assert(memcmp(verify_out, d.stable_mem, 65536u) == 0);
+
+    ic_cache_destroy(c);
+    free(caller_out);
+    free(verify_out);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C23 zero_caller_buffer_readback_mmdummypage (coalesced read uses private flush_buf, 0 caller read-back!)\n");
+}
+
+/* T-C24: Batched 64-block CoW destage coalesces contiguous home runs, preserves partial sectors & rolls back on flush fail */
+static void test_tc24_batched_cow_destage_coalesce_and_rollback(void) {
+    ADV_DISK d = adv_disk_create(16ULL * 1024 * 1024);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    /* Place 4 MiB CoW ring at offset 12 MiB so all 81 blocks stay active until explicit destage */
+    IC_COW_EXTENT ext;
+    ext.start_byte_offset = 12ULL * 1024 * 1024;
+    ext.length_bytes = 4ULL * 1024 * 1024;
+
+    IC_RESULT orr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, d.size, &ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &orr);
+    assert(cow != NULL);
+
+    /* Fill 80 contiguous 16 KiB blocks (exceeds 64-block batch cap -> exercises 2 batches!)
+     * plus 1 partial 4 KiB block at block 100, written out-of-order into CoW. */
+    ic_u8 *truth = (ic_u8 *)malloc(d.size);
+    assert(truth != NULL);
+    memcpy(truth, d.stable_mem, d.size);
+
+    ic_u8 blk[IC_BLOCK_SIZE];
+    for (ic_u32 i = 0; i < 80u; ++i) {
+        ic_u32 bidx = (i < 40u) ? (i * 2u) : ((i - 40u) * 2u + 1u);
+        memset(blk, (int)(0x20u + (bidx & 0x7Fu)), IC_BLOCK_SIZE);
+        IC_COW_WRITE_SLICE s;
+        s.target_byte_offset = (ic_u64)bidx * IC_BLOCK_SIZE;
+        s.length_bytes = IC_BLOCK_SIZE;
+        s.data = blk;
+        assert(ic_cow_append_batch(cow, &s, 1u) == IC_OK);
+        memcpy(truth + s.target_byte_offset, blk, IC_BLOCK_SIZE);
+    }
+    /* Partial 4 KiB slice inside block 100 at +4 KiB */
+    ic_u8 p4k[4096];
+    memset(p4k, 0xA7, sizeof(p4k));
+    IC_COW_WRITE_SLICE ps;
+    ps.target_byte_offset = 100ULL * IC_BLOCK_SIZE + 4096ULL;
+    ps.length_bytes = 4096u;
+    ps.data = p4k;
+    assert(ic_cow_append_batch(cow, &ps, 1u) == IC_OK);
+    memcpy(truth + ps.target_byte_offset, p4k, sizeof(p4k));
+
+    /* Inject flush failure: destage MUST fail and preserve all 81 active CoW nodes! */
+    d.fail_flush_err = IC_ERR_IO;
+    assert(ic_cow_destage(cow, 1, 0) != IC_OK);
+    IC_COW_STATS st;
+    ic_cow_get_stats(cow, &st);
+    assert(st.active_redirect_blocks == 81u);
+
+    /* Clear flush fault: batched destage MUST coalesce the 80 contiguous full blocks into far fewer write_ops! */
+    d.fail_flush_err = IC_OK;
+    ic_u64 wr_before = d.write_ops;
+    assert(ic_cow_destage(cow, 1, 0) == IC_OK);
+    ic_u64 wr_delta = d.write_ops - wr_before;
+    /* 80 contiguous blocks = 2 coalesced home writes (64 + 16) + 1 partial 4K write + 1 superblock write = ~4 writes! */
+    assert(wr_delta <= 10u);
+    ic_cow_get_stats(cow, &st);
+    assert(st.active_redirect_blocks == 0u);
+    /* Verify stable platter matches truth byte-for-byte across home region 0..11 MiB! */
+    assert(memcmp(d.stable_mem, truth, 11ULL * 1024 * 1024) == 0);
+
+    ic_cow_close(cow, 0);
+    free(truth);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C24 batched_cow_destage_coalesce_and_rollback (80 contiguous + partial blocks -> %llu write_ops, rollback & platter 100%% exact)\n",
+           (unsigned long long)wr_delta);
+}
+
+/* T-C25: Partial-sector 4 KiB blocks survive HotPack save/load with exact valid_mask & boot_trace priority */
+static void test_tc25_partial_sector_hotpack_and_boot_priority(void) {
+    ADV_DISK d = adv_disk_create(16ULL * 1024 * 1024);
+    for (ic_u64 i = 0; i < d.size; ++i) {
+        d.stable_mem[i] = (ic_u8)((i * 37u + 13u) & 0xFFu);
+    }
+    memcpy(d.volatile_mem, d.stable_mem, d.size);
+
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes = d.size;
+    cfg.max_blocks = 256;
+    cfg.target_blocks = 256;
+    cfg.min_blocks = 64;
+    cfg.defer_write_ms = 5000;
+    cfg.boot_trace_window_ms = 150000;
+
+    IC_CACHE *boot1 = ic_cache_create(&cfg, &ops);
+    assert(boot1 != NULL);
+
+    /* Populate partial 4 KiB blocks (simulating Windows 4 KiB NTFS $MFT/registry boot reads via async bounce!) */
+    ic_u8 buf4k[4096];
+    for (ic_u32 i = 0; i < 20u; ++i) {
+        ic_u64 off = (ic_u64)(i * 3u) * IC_BLOCK_SIZE + 4096ULL; /* sectors 8..15 only (mask=0x0000FF00)! */
+        memcpy(buf4k, d.stable_mem + off, 4096u);
+        ic_cache_populate_clean(boot1, off, buf4k, 4096u);
+    }
+
+    IC_COW_EXTENT hp_ext;
+    hp_ext.start_byte_offset = 10ULL * 1024 * 1024;
+    hp_ext.length_bytes = 4ULL * 1024 * 1024;
+    ic_u64 anchors[1] = { 0ULL };
+    IC_HOTPACK_RESULT sres;
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 1u, &sres) == IC_OK);
+    assert(sres.blocks_processed == 20u);
+    ic_cache_destroy(boot1);
+
+    /* Boot #2: cold cache loads HotPack -> verify partial 4 KiB slice hits in RAM (0 disk reads)
+     * while the uncached sibling 4 KiB slice at +0 MUST miss to disk (never serves zeroed gap)! */
+    IC_CACHE *boot2 = ic_cache_create(&cfg, &ops);
+    assert(boot2 != NULL);
+    IC_HOTPACK_RESULT lres;
+    assert(ic_hotpack_load(boot2, &ops, &hp_ext, 1u, &lres) == IC_OK);
+    assert(lres.blocks_processed == 20u);
+
+    ic_u64 rd_before = d.read_ops;
+    ic_u8 out4k[4096];
+    for (ic_u32 i = 0; i < 20u; ++i) {
+        ic_u64 off = (ic_u64)(i * 3u) * IC_BLOCK_SIZE + 4096ULL;
+        assert(ic_cache_is_full_hit(boot2, off, 4096u) == 1);
+        assert(ic_cache_read(boot2, off, out4k, 4096u) == IC_OK);
+        assert(memcmp(out4k, d.stable_mem + off, 4096u) == 0);
+    }
+    assert(d.read_ops == rd_before); /* 20/20 partial 4 KiB boot blocks served with ZERO disk reads! */
+
+    /* Sibling sector at +0 of block 0 was NOT valid -> MUST NOT claim full hit, MUST read real platter bytes! */
+    assert(ic_cache_is_full_hit(boot2, 0ULL, 4096u) == 0);
+    assert(ic_cache_read(boot2, 0ULL, out4k, 4096u) == IC_OK);
+    assert(d.read_ops == rd_before + 1u);
+    assert(memcmp(out4k, d.stable_mem, 4096u) == 0);
+
+    ic_cache_destroy(boot2);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C25 partial_sector_hotpack_and_boot_priority (20/20 partial 4K boot blocks hit RAM with 0 reads; invalid sibling misses safely!)\n");
+}
+
+/* T-C26: HotPack Single-Use Consume-on-Load, Shutdown Finalization Gate, Post-Seal Exclusion & Overflow Invalidate */
+static void test_tc26_hotpack_consume_finalize_and_post_seal_exclusion(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 hp_off   = 10ULL * 1024 * 1024;
+    const ic_u64 hp_len   = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT hp_ext  = { hp_off, hp_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    for (ic_u64 i = 0; i < vol_size; ++i) {
+        d.stable_mem[i] = (ic_u8)((i * 41u + 7u) & 0xFFu);
+    }
+    memcpy(d.volatile_mem, d.stable_mem, (size_t)vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes         = vol_size;
+    cfg.max_blocks           = 256u;
+    cfg.target_blocks        = 256u;
+    cfg.min_blocks           = 16u;
+    cfg.defer_write_ms       = 5000u;
+    cfg.boot_trace_window_ms = 150000u;
+
+    IC_CACHE *boot1 = ic_cache_create(&cfg, &ops);
+    assert(boot1 != NULL);
+
+    /* Populate 40 hot blocks: block indices 4, 8, 12, ..., 160 */
+    ic_u8 blk[IC_BLOCK_SIZE];
+    for (ic_u32 i = 1u; i <= 40u; ++i) {
+        ic_u64 bidx = (ic_u64)(i * 4u);
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+    }
+
+    /* (a) Unfinalized HotPack (e.g. crash/Stop-Service) MUST be rejected by REQUIRE_FIN & zeroed by CONSUME! */
+    ic_u64 anchors[2] = { 0ULL, 4ULL << IC_BLOCK_SHIFT };
+    IC_HOTPACK_RESULT sres;
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 2u, &sres) == IC_OK);
+    assert(sres.blocks_processed == 40u);
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 4ULL) == 1);
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 5ULL) == 0);
+
+    adv_power_loss(&d);
+    IC_CACHE *boot_unfin = ic_cache_create(&cfg, &ops);
+    assert(boot_unfin != NULL);
+    IC_HOTPACK_RESULT lres;
+    assert(ic_hotpack_load_ex(boot_unfin, &ops, &hp_ext, 1u,
+                              IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_CORRUPT);
+    assert(lres.rejected_offline_modified == 1u && lres.blocks_processed == 0u);
+    ic_u8 zero_page[IC_HOTPACK_PAGE_SIZE];
+    memset(zero_page, 0, sizeof(zero_page));
+    assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+    ic_cache_destroy(boot_unfin);
+
+    /* (b) Post-seal late MFT/binary writes + unfinalize on late write + shutdown finalize + Consume-on-Load! */
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 2u, &sres) == IC_OK);
+    assert(sres.blocks_processed == 40u);
+
+    const ic_u64 dirty5[5] = { 4ULL, 16ULL, 40ULL, 100ULL, 160ULL };
+    for (ic_u32 k = 0u; k < 3u; ++k) {
+        assert(ic_cache_block_may_be_in_hotpack(boot1, dirty5[k]) == 1);
+        memset(blk, (int)(0xE1u + k), IC_BLOCK_SIZE);
+        assert(ic_cache_write(boot1, dirty5[k] << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    assert(ic_cache_flush(boot1, 1, 1) == IC_OK);
+
+    /* First finalize pass (unsorted + dup) followed by late writes -> unfinalize must disarm FINALIZED! */
+    const ic_u64 first_excl[4] = { 40ULL, 4ULL, 16ULL, 4ULL };
+    assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, first_excl, 4u) == IC_OK);
+    assert(ic_hotpack_unfinalize(&ops, vol_size, &hp_ext, 1u) == IC_OK);
+    {
+        IC_CACHE *chk = ic_cache_create(&cfg, &ops);
+        assert(ic_hotpack_load_ex(chk, &ops, &hp_ext, 1u, IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_CORRUPT);
+        assert(lres.rejected_offline_modified == 1u && lres.blocks_processed == 0u);
+        ic_cache_destroy(chk);
+    }
+
+    /* Two more late writes after unfinalize, flush, then final shutdown finalize with all 5 blocks! */
+    for (ic_u32 k = 3u; k < 5u; ++k) {
+        assert(ic_cache_block_may_be_in_hotpack(boot1, dirty5[k]) == 1);
+        memset(blk, (int)(0xE1u + k), IC_BLOCK_SIZE);
+        assert(ic_cache_write(boot1, dirty5[k] << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    }
+    assert(ic_cache_flush(boot1, 1, 1) == IC_OK);
+    const ic_u64 final_excl[6] = { 160ULL, 4ULL, 40ULL, 16ULL, 100ULL, 4ULL };
+    assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, final_excl, 6u) == IC_OK);
+    adv_power_loss(&d);
+
+    /* (c) Fail-closed Consume-on-Load on read-only/write-faulting disk loads 0 blocks! */
+    {
+        IC_CACHE *boot_ro = ic_cache_create(&cfg, &ops);
+        d.fail_write_err = IC_ERR_IO;
+        assert(ic_hotpack_load_ex(boot_ro, &ops, &hp_ext, 1u,
+                                  IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_IO);
+        IC_STATS ro_st;
+        ic_cache_get_stats(boot_ro, &ro_st);
+        assert(ro_st.live_blocks == 0u);
+        d.fail_write_err = IC_OK;
+        ic_cache_destroy(boot_ro);
+    }
+
+    /* Boot 2: Phase-0 load with CONSUME | REQUIRE_FIN loads 35 clean blocks, excludes 5 dirty, zeroes Page 0! */
+    IC_CACHE *boot2 = ic_cache_create(&cfg, &ops);
+    assert(boot2 != NULL);
+    assert(ic_hotpack_load_ex(boot2, &ops, &hp_ext, 1u,
+                              IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_OK);
+    assert(lres.blocks_processed == 35u && lres.rejected_corrupt == 0u && lres.rejected_offline_modified == 0u);
+    assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+
+    ic_u64 rd_before = d.read_ops;
+    for (ic_u32 i = 1u; i <= 40u; ++i) {
+        ic_u64 bidx = (ic_u64)(i * 4u);
+        int is_dirty = (bidx == 4ULL || bidx == 16ULL || bidx == 40ULL || bidx == 100ULL || bidx == 160ULL);
+        if (!is_dirty) {
+            assert(ic_cache_is_full_hit(boot2, bidx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 1);
+            assert(ic_cache_read(boot2, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+            assert(memcmp(blk, d.stable_mem + (bidx << IC_BLOCK_SHIFT), IC_BLOCK_SIZE) == 0);
+        }
+    }
+    assert(d.read_ops == rd_before); /* All 35 unmodified blocks hit RAM with 0 disk reads! */
+
+    for (ic_u32 k = 0u; k < 5u; ++k) {
+        ic_u64 bidx = dirty5[k];
+        assert(ic_cache_is_full_hit(boot2, bidx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 0);
+        assert(ic_cache_read(boot2, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        ic_u8 expected = (ic_u8)(0xE1u + k);
+        for (ic_u32 j = 0u; j < IC_BLOCK_SIZE; ++j) {
+            assert(blk[j] == expected); /* Exact post-seal bytes from disk: ZERO MFT time-travel! */
+        }
+    }
+    ic_cache_destroy(boot2);
+
+    /* Boot 3: Re-loading after Boot 2 consumption MUST fail cleanly with 0 disk writes! */
+    IC_CACHE *boot3 = ic_cache_create(&cfg, &ops);
+    ic_u64 wr_before = d.write_ops;
+    assert(ic_hotpack_load_ex(boot3, &ops, &hp_ext, 1u,
+                              IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_CORRUPT);
+    assert(lres.blocks_processed == 0u);
+    assert(d.write_ops == wr_before);
+    ic_cache_destroy(boot3);
+
+    /* (d) Overflow > IC_HOTPACK_MAX_EXCLUDED (497 blocks) MUST immediately invalidate Page 0 & return IC_ERR_FULL! */
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 2u, &sres) == IC_OK);
+    ic_u64 *ov = (ic_u64 *)malloc((size_t)(IC_HOTPACK_MAX_EXCLUDED + 1u) * sizeof(ic_u64));
+    assert(ov != NULL);
+    for (ic_u32 i = 0u; i <= IC_HOTPACK_MAX_EXCLUDED; ++i) ov[i] = (ic_u64)i;
+    assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, ov, IC_HOTPACK_MAX_EXCLUDED + 1u) == IC_ERR_FULL);
+    assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+    free(ov);
+
+    /* (e) Evicting any sealed block forces conservative fallback (ic_cache_block_may_be_in_hotpack == 1) */
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 999ULL) == 0);
+    assert(ic_cache_set_target_blocks(boot1, 16u) == IC_OK);
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 999ULL) == 1);
+
+    ic_cache_destroy(boot1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C26 hotpack_consume_finalize_and_post_seal_exclusion (single-use zero, REQUIRE_FIN, 5/5 post-seal excluded, >496 auto-invalidate)\n");
+}
+
 int main(void) {
     printf("=== Anertia Zero-Inertia Storage Engine Verification Suite ===\n");
     test_auto_ram_budget();
@@ -2445,7 +3076,7 @@ int main(void) {
     test_adversarial_shadow_oracle_50k();
     test_pause_resume_and_phase0_cow_replay();
 
-    printf("\n--- Exhaustive Adversarial Failure-Mode Suite (T-C01 .. T-C19) ---\n");
+    printf("\n--- Exhaustive Adversarial Failure-Mode Suite (T-C01 .. T-C26) ---\n");
     test_tc01_strict_flush_no_cow_power_loss();
     test_tc02_flush_when_dirty_zero_commits_volatile_disk();
     test_tc03_flush_error_propagation_preserves_dirty();
@@ -2465,8 +3096,15 @@ int main(void) {
     test_tc17_hotpack_atomic_tamper_extents_single_pass_crc();
     test_tc18_crc32c_s8_bit_exact_and_throughput();
     test_tc19_multi_hdd_conservative_ram_budget();
+    test_tc20_cold_read_around_coalesce_and_async_helpers();
+    test_tc21_batched_elevator_tombstones();
+    test_tc22_populate_clean_skips_cow_and_dirty();
+    test_tc23_zero_caller_buffer_readback_mmdummypage();
+    test_tc24_batched_cow_destage_coalesce_and_rollback();
+    test_tc25_partial_sector_hotpack_and_boot_priority();
+    test_tc26_hotpack_consume_finalize_and_post_seal_exclusion();
 
     run_hdd_benchmark();
-    printf("\nALL ANERTIA CORE & ADVERSARIAL TESTS (T-C01..T-C19) PASSED!\n");
+    printf("\nALL ANERTIA CORE & ADVERSARIAL TESTS (T-C01..T-C26) PASSED!\n");
     return 0;
 }

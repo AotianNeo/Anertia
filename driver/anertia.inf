@@ -8,7 +8,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Volume
 ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
 Provider    = %ProviderName%
-DriverVer   = 12/09/2026,1.1.1.0
+DriverVer   = 12/10/2026,1.2.0.0
 CatalogFile = anertia.cat
 PnpLockdown = 1
 

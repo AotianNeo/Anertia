@@ -114,7 +114,8 @@ IC_RESULT IcLowerDiskFlush(void *ctx) {
 int IcHasForegroundWaiters(void *ctx) {
     IC_VOLUME_EXT *Ext = (IC_VOLUME_EXT *)ctx;
     if (Ext == NULL) return 0;
-    if (InterlockedCompareExchange(&Ext->PendingReads, 0, 0) > 0) {
+    if (InterlockedCompareExchange(&Ext->PendingReads, 0, 0) > 0 ||
+        InterlockedCompareExchange(&Ext->InflightAsyncReads, 0, 0) > 0) {
         return 1;
     }
     /* Cross-partition actuator preemption: yield immediately if ANY sibling partition
@@ -202,6 +203,420 @@ NTSTATUS IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return STATUS_PENDING;
 }
 
+/* ==================== Chained-MDL & Zero-Readback Safety Helpers ==================== */
+
+static BOOLEAN IcIrpHasSingleContiguousMdl(PIRP Irp, ULONG Len) {
+    if (Irp->MdlAddress == NULL) {
+        return (Irp->AssociatedIrp.SystemBuffer != NULL) ? TRUE : FALSE;
+    }
+    PMDL m = Irp->MdlAddress;
+    if (m->Next != NULL) {
+        return FALSE;
+    }
+    return (MmGetMdlByteCount(m) >= Len) ? TRUE : FALSE;
+}
+
+static BOOLEAN IcCopyToIrpBufferAt(PIRP Irp, ULONG IrpOffset, const void *Src, ULONG Len, ULONG Priority) {
+    if (Len == 0u) return TRUE;
+    if (Irp->MdlAddress == NULL) {
+        if (Irp->AssociatedIrp.SystemBuffer == NULL) return FALSE;
+        RtlCopyMemory((UCHAR *)Irp->AssociatedIrp.SystemBuffer + IrpOffset, Src, Len);
+        return TRUE;
+    }
+    const UCHAR *s = (const UCHAR *)Src;
+    ULONG skip = IrpOffset;
+    ULONG rem = Len;
+    for (PMDL m = Irp->MdlAddress; m != NULL && rem > 0u; m = m->Next) {
+        ULONG mLen = MmGetMdlByteCount(m);
+        if (mLen == 0u) continue;
+        if (skip >= mLen) {
+            skip -= mLen;
+            continue;
+        }
+        ULONG avail = mLen - skip;
+        ULONG chunk = (rem < avail) ? rem : avail;
+        PVOID dst = MmGetSystemAddressForMdlSafe(m, Priority | MdlMappingNoExecute);
+        if (dst == NULL) return FALSE;
+        RtlCopyMemory((UCHAR *)dst + skip, s, chunk);
+        s += chunk;
+        rem -= chunk;
+        skip = 0u;
+    }
+    return (rem == 0u) ? TRUE : FALSE;
+}
+
+static BOOLEAN IcCopyToIrpBuffer(PIRP Irp, const void *Src, ULONG Len, ULONG Priority) {
+    return IcCopyToIrpBufferAt(Irp, 0u, Src, Len, Priority);
+}
+
+static BOOLEAN IcCopyFromIrpBufferAt(PIRP Irp, ULONG IrpOffset, void *Dst, ULONG Len, ULONG Priority) {
+    if (Len == 0u) return TRUE;
+    if (Irp->MdlAddress == NULL) {
+        if (Irp->AssociatedIrp.SystemBuffer == NULL) return FALSE;
+        RtlCopyMemory(Dst, (const UCHAR *)Irp->AssociatedIrp.SystemBuffer + IrpOffset, Len);
+        return TRUE;
+    }
+    UCHAR *d = (UCHAR *)Dst;
+    ULONG skip = IrpOffset;
+    ULONG rem = Len;
+    for (PMDL m = Irp->MdlAddress; m != NULL && rem > 0u; m = m->Next) {
+        ULONG mLen = MmGetMdlByteCount(m);
+        if (mLen == 0u) continue;
+        if (skip >= mLen) {
+            skip -= mLen;
+            continue;
+        }
+        ULONG avail = mLen - skip;
+        ULONG chunk = (rem < avail) ? rem : avail;
+        PVOID src = MmGetSystemAddressForMdlSafe(m, Priority | MdlMappingNoExecute);
+        if (src == NULL) return FALSE;
+        RtlCopyMemory(d, (const UCHAR *)src + skip, chunk);
+        d += chunk;
+        rem -= chunk;
+        skip = 0u;
+    }
+    return (rem == 0u) ? TRUE : FALSE;
+}
+
+static BOOLEAN IcCopyFromIrpBuffer(PIRP Irp, void *Dst, ULONG Len, ULONG Priority) {
+    return IcCopyFromIrpBufferAt(Irp, 0u, Dst, Len, Priority);
+}
+
+/* Zero-allocation synchronous pass-through of ORIGINAL IRP (emergency OOM / huge bypass fallback) */
+static NTSTATUS IcForwardSyncPassThroughCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_DISK_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS IcForwardSyncPassThrough(IC_VOLUME_EXT *Ext, PIRP Irp, ULONG_PTR *OutInfo) {
+    KEVENT evt;
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, IcForwardSyncPassThroughCompletion, &evt, TRUE, TRUE, TRUE);
+    NTSTATUS st = IoCallDriver(Ext->LowerDeviceObject, Irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        st = Irp->IoStatus.Status;
+    }
+    *OutInfo = Irp->IoStatus.Information;
+    return st;
+}
+
+/* ==================== Async NCQ (QD=32) Pass-Through & Private-Bounce Populate ==================== */
+
+typedef struct _IC_ASYNC_IO_CTX {
+    IC_VOLUME_EXT *Ext;
+    LONG           WriteSlot; /* -1 for async read; 0..(IC_MAX_INFLIGHT_ASYNC_WRITES-1) for async write */
+    BOOLEAN        IsWrite;
+} IC_ASYNC_IO_CTX;
+
+typedef struct _IC_POPULATE_ITEM {
+    LIST_ENTRY ListEntry;
+    ULONGLONG  Offset;
+    ULONG      Length;
+    LONG64     WriteGen;
+    UCHAR      Data[1]; /* Variable-length Length bytes */
+} IC_POPULATE_ITEM;
+
+typedef struct _IC_BOUNCE_READ_CTX {
+    IC_VOLUME_EXT    *Ext;
+    PIRP              OrigIrp;
+    PMDL              ChildMdl;
+    IC_POPULATE_ITEM *Item;     /* Private NonPagedPoolNx DMA buffer: 100% immune to MmDummyPage & TOCTOU! */
+    ULONGLONG         Offset;
+    ULONG             Length;
+    LONG64            WriteGen;
+} IC_BOUNCE_READ_CTX;
+
+static void IcDrainAsyncIo(IC_VOLUME_EXT *Ext) {
+    while (InterlockedCompareExchange(&Ext->InflightAsyncReads, 0, 0) != 0 ||
+           InterlockedCompareExchange(&Ext->InflightAsyncWrites, 0, 0) != 0) {
+        KeWaitForSingleObject(&Ext->AsyncIoDrainEvent, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
+static void IcDrainPopulateQueue(IC_VOLUME_EXT *Ext, BOOLEAN ApplyToCache) {
+    for (;;) {
+        IC_POPULATE_ITEM *item = NULL;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        if (!IsListEmpty(&Ext->PopulateQueue)) {
+            PLIST_ENTRY e = RemoveHeadList(&Ext->PopulateQueue);
+            item = CONTAINING_RECORD(e, IC_POPULATE_ITEM, ListEntry);
+            InterlockedDecrement(&Ext->PopulateQueued);
+        }
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+        if (item == NULL) break;
+
+        if (ApplyToCache && Ext->Cache != NULL &&
+            item->WriteGen == InterlockedCompareExchange64(&Ext->WriteGen, 0, 0)) {
+            ic_cache_populate_clean(Ext->Cache, item->Offset, item->Data, item->Length);
+        }
+        ic_free(item, IC_DRV_POOL_TAG);
+    }
+}
+
+/*
+ * Acquire a non-overlapping active slot for an async bypass write [Offset, Offset + Length).
+ * If ANY in-flight async write overlaps this byte range (WAW reordering hazard!) or all 64 slots
+ * are occupied, drains in-flight async I/Os first before claiming a slot.
+ */
+static LONG IcAcquireAsyncWriteSlot(IC_VOLUME_EXT *Ext, ULONGLONG Offset, ULONG Length) {
+    ULONGLONG end = (Offset > (~0ULL) - (ULONGLONG)Length) ? (~0ULL) : (Offset + (ULONGLONG)Length);
+    for (;;) {
+        LONG freeIdx = -1;
+        BOOLEAN overlap = FALSE;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        for (ULONG i = 0u; i < IC_MAX_INFLIGHT_ASYNC_WRITES; ++i) {
+            if (Ext->AsyncWriteSlots[i].Active) {
+                if (Ext->AsyncWriteSlots[i].Offset < end && Offset < Ext->AsyncWriteSlots[i].End) {
+                    overlap = TRUE;
+                    break;
+                }
+            } else if (freeIdx < 0) {
+                freeIdx = (LONG)i;
+            }
+        }
+        if (!overlap && freeIdx >= 0) {
+            Ext->AsyncWriteSlots[freeIdx].Offset = Offset;
+            Ext->AsyncWriteSlots[freeIdx].End    = end;
+            Ext->AsyncWriteSlots[freeIdx].Active = TRUE;
+            InterlockedIncrement(&Ext->InflightAsyncWrites);
+            KeClearEvent(&Ext->AsyncIoDrainEvent);
+            KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+            return freeIdx;
+        }
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+        IcDrainAsyncIo(Ext);
+    }
+}
+
+/*
+ * Pure Async NCQ Pass-Through Completion:
+ * NEVER touches Irp->MdlAddress (ZERO read-back, ZERO PTE mapping, ZERO MmDummyPage / TOCTOU risk!).
+ */
+static NTSTATUS IcAsyncIoCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    IC_ASYNC_IO_CTX *ctx = (IC_ASYNC_IO_CTX *)Context;
+    IC_VOLUME_EXT *Ext = ctx->Ext;
+
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        if (ctx->IsWrite) {
+            if (ctx->WriteSlot >= 0 && ctx->WriteSlot < (LONG)IC_MAX_INFLIGHT_ASYNC_WRITES) {
+                Ext->AsyncWriteSlots[ctx->WriteSlot].Active = FALSE;
+            }
+            InterlockedDecrement(&Ext->InflightAsyncWrites);
+        } else {
+            InterlockedDecrement(&Ext->InflightAsyncReads);
+        }
+        if (Ext->InflightAsyncReads == 0 && Ext->InflightAsyncWrites == 0) {
+            KeSetEvent(&Ext->AsyncIoDrainEvent, IO_DISK_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+    }
+
+    ic_free(ctx, IC_DRV_POOL_TAG);
+
+    /* Driver Verifier I/O Verification rule: propagate PendingReturned before releasing RemoveLock */
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+    IoReleaseRemoveLock(&Ext->RemoveLock, Irp);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN IcForwardAsyncPassThrough(
+    IC_VOLUME_EXT *Ext,
+    PIRP Irp,
+    ULONGLONG Offset,
+    ULONG Length,
+    BOOLEAN IsWrite
+) {
+    IC_ASYNC_IO_CTX *ctx = (IC_ASYNC_IO_CTX *)ic_alloc_uninit(sizeof(IC_ASYNC_IO_CTX), IC_DRV_POOL_TAG);
+    if (ctx == NULL) {
+        return FALSE;
+    }
+
+    LONG writeSlot = -1;
+    if (IsWrite) {
+        writeSlot = IcAcquireAsyncWriteSlot(Ext, Offset, Length);
+    } else {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        InterlockedIncrement(&Ext->InflightAsyncReads);
+        KeClearEvent(&Ext->AsyncIoDrainEvent);
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+    }
+
+    ctx->Ext       = Ext;
+    ctx->WriteSlot = writeSlot;
+    ctx->IsWrite   = IsWrite;
+
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, IcAsyncIoCompletion, ctx, TRUE, TRUE, TRUE);
+    (void)IoCallDriver(Ext->LowerDeviceObject, Irp);
+    return TRUE;
+}
+
+/*
+ * Async Private-Bounce Read Completion for ALL clean cold misses <= 128 KiB (paging & non-paging!):
+ *   - Lower DMA landed strictly in our private NonPagedPoolNx `item->Data` (ZERO MmDummyPage / TOCTOU!).
+ *   - One-way copy `item->Data` -> `origIrp` (writing to MmDummyPage slots is harmless).
+ *   - Tears down ChildMdl + ChildIrp + ctx BEFORE handing off or freeing `item` (Driver Verifier Special Pool safe!).
+ *   - Enqueues `item` directly onto PopulateQueue (zero extra alloc/copy) if WriteGen is unchanged.
+ */
+static NTSTATUS IcAsyncBounceCompletion(PDEVICE_OBJECT DeviceObject, PIRP ChildIrp, PVOID Context) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    IC_BOUNCE_READ_CTX *ctx = (IC_BOUNCE_READ_CTX *)Context;
+    IC_VOLUME_EXT *Ext      = ctx->Ext;
+    PIRP origIrp            = ctx->OrigIrp;
+    PMDL childMdl           = ctx->ChildMdl;
+    IC_POPULATE_ITEM *item  = ctx->Item;
+    ULONG expectedLen       = ctx->Length;
+    LONG64 snapGen          = ctx->WriteGen;
+
+    NTSTATUS finalStatus = ChildIrp->IoStatus.Status;
+    ULONG_PTR finalInfo  = ChildIrp->IoStatus.Information;
+    BOOLEAN shouldPopulate = FALSE;
+
+    if (NT_SUCCESS(finalStatus) && finalInfo > 0u) {
+        ULONG copyLen = (finalInfo <= (ULONG_PTR)expectedLen) ? (ULONG)finalInfo : expectedLen;
+        if (!IcCopyToIrpBuffer(origIrp, item->Data, copyLen, LowPagePriority) &&
+            !IcCopyToIrpBuffer(origIrp, item->Data, copyLen, NormalPagePriority)) {
+            finalStatus = STATUS_INSUFFICIENT_RESOURCES;
+            finalInfo   = 0;
+        } else if (finalInfo == (ULONG_PTR)expectedLen &&
+                   InterlockedCompareExchange64(&Ext->WriteGen, 0, 0) == snapGen &&
+                   InterlockedCompareExchange(&Ext->StopWorker, 0, 0) == 0 &&
+                   InterlockedCompareExchange(&Ext->PopulateQueued, 0, 0) < IC_MAX_POPULATE_QUEUED) {
+            shouldPopulate = TRUE;
+        }
+    }
+
+    /* Tear down child MDL, child IRP, and ctx BEFORE handing off or freeing `item`! */
+    IoFreeMdl(childMdl);
+    ChildIrp->MdlAddress = NULL;
+    IoFreeIrp(ChildIrp);
+    ic_free(ctx, IC_DRV_POOL_TAG);
+
+    /* Hand off clean `item` to worker PopulateQueue (zero extra copy!) or free it */
+    BOOLEAN queued = FALSE;
+    if (shouldPopulate) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        if (InterlockedCompareExchange(&Ext->StopWorker, 0, 0) == 0 &&
+            InterlockedCompareExchange(&Ext->PopulateQueued, 0, 0) < IC_MAX_POPULATE_QUEUED &&
+            InterlockedCompareExchange64(&Ext->WriteGen, 0, 0) == snapGen) {
+            InsertTailList(&Ext->PopulateQueue, &item->ListEntry);
+            InterlockedIncrement(&Ext->PopulateQueued);
+            KeSetEvent(&Ext->WorkEvent, IO_DISK_INCREMENT, FALSE);
+            queued = TRUE;
+        }
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+    }
+    if (!queued) {
+        ic_free(item, IC_DRV_POOL_TAG);
+    }
+
+    /* Complete original IRP back to Memory Manager / caller */
+    origIrp->IoStatus.Status      = finalStatus;
+    origIrp->IoStatus.Information = finalInfo;
+    IoCompleteRequest(origIrp, IO_DISK_INCREMENT);
+
+    /* Decrement InflightAsyncReads & signal drain barrier when all async NCQ I/Os finish */
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+        InterlockedDecrement(&Ext->InflightAsyncReads);
+        if (Ext->InflightAsyncReads == 0 && Ext->InflightAsyncWrites == 0) {
+            KeSetEvent(&Ext->AsyncIoDrainEvent, IO_DISK_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+    }
+
+    IoReleaseRemoveLock(&Ext->RemoveLock, origIrp);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static BOOLEAN IcForwardAsyncBounceRead(
+    IC_VOLUME_EXT *Ext,
+    PIRP OrigIrp,
+    ULONGLONG Offset,
+    ULONG Length,
+    LONG64 WriteGen
+) {
+    if (Length == 0u || Length > (128u * 1024u) ||
+        !IcIrpHasSingleContiguousMdl(OrigIrp, Length) ||
+        InterlockedCompareExchange(&Ext->StopWorker, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Ext->PopulateQueued, 0, 0) >= IC_MAX_POPULATE_QUEUED) {
+        return FALSE;
+    }
+
+    IC_BOUNCE_READ_CTX *ctx = (IC_BOUNCE_READ_CTX *)ic_alloc_uninit(sizeof(IC_BOUNCE_READ_CTX), IC_DRV_POOL_TAG);
+    if (ctx == NULL) return FALSE;
+
+    SIZE_T itemBytes = (SIZE_T)FIELD_OFFSET(IC_POPULATE_ITEM, Data) + (SIZE_T)Length;
+    IC_POPULATE_ITEM *item = (IC_POPULATE_ITEM *)ic_alloc_uninit(itemBytes, IC_DRV_POOL_TAG);
+    if (item == NULL) {
+        ic_free(ctx, IC_DRV_POOL_TAG);
+        return FALSE;
+    }
+
+    PMDL childMdl = IoAllocateMdl(item->Data, Length, FALSE, FALSE, NULL);
+    if (childMdl == NULL) {
+        ic_free(item, IC_DRV_POOL_TAG);
+        ic_free(ctx, IC_DRV_POOL_TAG);
+        return FALSE;
+    }
+    MmBuildMdlForNonPagedPool(childMdl);
+
+    PIRP childIrp = IoAllocateIrp(Ext->LowerDeviceObject->StackSize, FALSE);
+    if (childIrp == NULL) {
+        IoFreeMdl(childMdl);
+        ic_free(item, IC_DRV_POOL_TAG);
+        ic_free(ctx, IC_DRV_POOL_TAG);
+        return FALSE;
+    }
+
+    item->Offset   = Offset;
+    item->Length   = Length;
+    item->WriteGen = WriteGen;
+
+    ctx->Ext      = Ext;
+    ctx->OrigIrp  = OrigIrp;
+    ctx->ChildMdl = childMdl;
+    ctx->Item     = item;
+    ctx->Offset   = Offset;
+    ctx->Length   = Length;
+    ctx->WriteGen = WriteGen;
+
+    childIrp->MdlAddress          = childMdl;
+    childIrp->Flags               = IRP_NOCACHE;
+    childIrp->Tail.Overlay.Thread = PsGetCurrentThread();
+
+    PIO_STACK_LOCATION origSp = IoGetCurrentIrpStackLocation(OrigIrp);
+    PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(childIrp);
+    nextSp->MajorFunction                       = IRP_MJ_READ;
+    nextSp->Flags                               = origSp->Flags & SL_OVERRIDE_VERIFY_VOLUME;
+    nextSp->Parameters.Read.Length              = Length;
+    nextSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)Offset;
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
+    InterlockedIncrement(&Ext->InflightAsyncReads);
+    KeClearEvent(&Ext->AsyncIoDrainEvent);
+    KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
+
+    IoSetCompletionRoutine(childIrp, IcAsyncBounceCompletion, ctx, TRUE, TRUE, TRUE);
+    (void)IoCallDriver(Ext->LowerDeviceObject, childIrp);
+    return TRUE;
+}
+
 /* ==================== PASSIVE_LEVEL Per-Volume Worker Execution ==================== */
 
 static void IcMaybeRefreshVolumeLengthInWorker(IC_VOLUME_EXT *Ext) {
@@ -220,12 +635,98 @@ static void IcMaybeRefreshVolumeLengthInWorker(IC_VOLUME_EXT *Ext) {
     }
 }
 
+static void IcInvalidateSealedHotPackInWorker(IC_VOLUME_EXT *Ext) {
+    if (!Ext) return;
+    BOOLEAN hadSealed = (Ext->HotPackSealed || Ext->HotPackFinalizedOnDisk) ? TRUE : FALSE;
+    ULONG extCnt = Ext->HotPackExtentCount;
+    Ext->HotPackSealed          = FALSE;
+    Ext->HotPackFinalizedOnDisk = FALSE;
+    Ext->HotPackPostSealCount   = 0u;
+    if (hadSealed && extCnt > 0u && extCnt <= IC_MAX_COW_EXTENTS) {
+        (void)ic_hotpack_invalidate(&Ext->DiskOps, Ext->VolumeBytes, Ext->HotPackExtents, extCnt);
+    }
+}
+
+static BOOLEAN IcRangeOverlapsHotPackExtents(const IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG Len) {
+    if (!Ext || Len == 0u || Ext->HotPackExtentCount == 0u) return FALSE;
+    if (Off > (~0ULL) - (ULONGLONG)Len) return TRUE;
+    ULONGLONG end = Off + (ULONGLONG)Len;
+    for (ULONG i = 0u; i < Ext->HotPackExtentCount && i < IC_MAX_COW_EXTENTS; ++i) {
+        ULONGLONG es = Ext->HotPackExtents[i].start_byte_offset;
+        ULONGLONG ee = es + Ext->HotPackExtents[i].length_bytes;
+        if (Off < ee && end > es) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void IcHotPackTrackPostSealWrite(IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG Len) {
+    if (!Ext || !Ext->HotPackSealed || Len == 0u) return;
+    if (Off > (~0ULL) - (ULONGLONG)Len) {
+        IcDrainAsyncIo(Ext);
+        IcInvalidateSealedHotPackInWorker(Ext);
+        return;
+    }
+
+    /* If NTFS/OS writes into the HotPack container extents themselves (e.g. file deletion/rewrite),
+     * immediately invalidate & disarm sealed state BEFORE the write executes so shutdown never
+     * touches reassigned clusters! */
+    if (IcRangeOverlapsHotPackExtents(Ext, Off, Len)) {
+        IcDrainAsyncIo(Ext);
+        IcInvalidateSealedHotPackInWorker(Ext);
+        return;
+    }
+
+    /* If a late write arrives AFTER an earlier shutdown finalize pass, immediately clear
+     * IC_HOTPACK_FLAG_FINALIZED on disk before executing the write so no power-cut window
+     * can leave Page 0 marked FINALIZED while missing this late write! */
+    if (Ext->HotPackFinalizedOnDisk) {
+        IcDrainAsyncIo(Ext);
+        IC_RESULT ur = ic_hotpack_unfinalize(
+            &Ext->DiskOps, Ext->VolumeBytes, Ext->HotPackExtents, Ext->HotPackExtentCount);
+        if (ur != IC_OK) {
+            IcInvalidateSealedHotPackInWorker(Ext);
+            return;
+        }
+        Ext->HotPackFinalizedOnDisk = FALSE;
+    }
+
+    ic_u64 startBlk = Off >> IC_BLOCK_SHIFT;
+    ic_u64 endBlk   = (Off + (ULONGLONG)Len - 1ULL) >> IC_BLOCK_SHIFT;
+    for (ic_u64 bidx = startBlk; bidx <= endBlk; ++bidx) {
+        if (!ic_cache_block_may_be_in_hotpack(Ext->Cache, bidx)) {
+            continue;
+        }
+        BOOLEAN dup = FALSE;
+        if (Ext->HotPackPostSealDirty != NULL) {
+            for (ULONG i = 0u; i < Ext->HotPackPostSealCount; ++i) {
+                if (Ext->HotPackPostSealDirty[i] == bidx) {
+                    dup = TRUE;
+                    break;
+                }
+            }
+        }
+        if (dup) continue;
+
+        if (Ext->HotPackPostSealDirty != NULL && Ext->HotPackPostSealCount < IC_HOTPACK_MAX_EXCLUDED) {
+            Ext->HotPackPostSealDirty[Ext->HotPackPostSealCount++] = bidx;
+        } else {
+            /* Overflow (> 496 unique HotPack blocks modified post-seal): invalidate on disk immediately! */
+            IcDrainAsyncIo(Ext);
+            IcInvalidateSealedHotPackInWorker(Ext);
+            return;
+        }
+    }
+}
+
 static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR info = 0;
 
     if (sp->MajorFunction == IRP_MJ_FLUSH_BUFFERS) {
+        IcDrainAsyncIo(Ext);
         IC_RESULT r = ic_cache_flush(Ext->Cache, 0, 0);
         status = IcResultToNtStatus(r);
         info = 0;
@@ -236,20 +737,128 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             status = STATUS_SUCCESS;
             info = 0;
         } else {
-            PVOID buf = (Irp->MdlAddress != NULL)
-                        ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
-                        : Irp->AssociatedIrp.SystemBuffer;
-            if (buf == NULL) {
-                status = STATUS_INSUFFICIENT_RESOURCES;
-            } else {
-                ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
-                if (off > volBytes || (ULONGLONG)len > volBytes - off) {
-                    /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
-                    IcMaybeRefreshVolumeLengthInWorker(Ext);
+            BOOLEAN singleContig = IcIrpHasSingleContiguousMdl(Irp, len);
+
+            /* Strict read-after-write linearizability: wait if any async bypass write is in flight */
+            if (InterlockedCompareExchange(&Ext->InflightAsyncWrites, 0, 0) > 0) {
+                IcDrainAsyncIo(Ext);
+            }
+
+            ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
+            if (off > volBytes || (ULONGLONG)len > volBytes - off) {
+                /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
+                IcDrainAsyncIo(Ext);
+                IcMaybeRefreshVolumeLengthInWorker(Ext);
+            }
+
+            /* Track every post-seal write across ALL write paths (async bypass, paging, WT, deferred, OOM) */
+            if (Ext->HotPackSealed) {
+                IcHotPackTrackPostSealWrite(Ext, off, len);
+            }
+
+            /* 1. Fast Large Sequential Read-Around (>= 256 KiB, clean disk):
+             *    Forward ORIGINAL IRP asynchronously at full QD=32 NCQ (zero copy, zero PTE map, zero read-back!) */
+            if (len >= (256u * 1024u) && ic_cache_range_is_clean_disk(Ext->Cache, off, len)) {
+                if (IcForwardAsyncPassThrough(Ext, Irp, off, len, FALSE)) {
+                    ic_cache_record_async_read_bypass(Ext->Cache, off, len, 0);
+                    return; /* IcAsyncIoCompletion completes IRP & releases RemoveLock */
                 }
-                IC_RESULT r = ic_cache_read(Ext->Cache, off, buf, len);
-                status = IcResultToNtStatus(r);
-                info = NT_SUCCESS(status) ? len : 0;
+            }
+
+            /* 2. Fast 100% L1 RAM Hit (~0.5 us!):
+             *    Check ic_cache_is_full_hit FIRST so cold misses NEVER pay system PTE mapping cost! */
+            if (ic_cache_is_full_hit(Ext->Cache, off, len)) {
+                if (singleContig) {
+                    PVOID flatBuf = (Irp->MdlAddress != NULL)
+                                    ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
+                                    : Irp->AssociatedIrp.SystemBuffer;
+                    if (flatBuf != NULL && ic_cache_try_read_hit(Ext->Cache, off, flatBuf, len)) {
+                        status = STATUS_SUCCESS;
+                        info = len;
+                        goto complete_irp;
+                    }
+                } else {
+                    UCHAR *hitBounce = (UCHAR *)ic_alloc_uninit(len, IC_DRV_POOL_TAG);
+                    if (hitBounce != NULL) {
+                        if (ic_cache_try_read_hit(Ext->Cache, off, hitBounce, len)) {
+                            BOOLEAN copied = IcCopyToIrpBuffer(Irp, hitBounce, len, NormalPagePriority);
+                            ic_free(hitBounce, IC_DRV_POOL_TAG);
+                            status = copied ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+                            info = copied ? len : 0;
+                            goto complete_irp;
+                        }
+                        ic_free(hitBounce, IC_DRV_POOL_TAG);
+                    }
+                }
+            }
+
+            /* 3. Clean Cold Miss -> Async NCQ QD=32:
+             *    - Single-MDL <= 128 KiB (ALL paging & non-paging reads!):
+             *      Check ML GBDT admission pre-filter FIRST: if ML predicts one-shot scan bypass,
+             *      skip NonPagedPoolNx bounce alloc/copy & forward zero-copy pass-through + B1 shadow!
+             *      Otherwise, private NonPagedPoolNx bounce read (ZERO MmDummyPage / TOCTOU!).
+             *    - > 128 KiB OR chained MDL: zero-copy uncached pass-through (ZERO read-back, ZERO PTE map!). */
+            if (ic_cache_range_is_clean_disk(Ext->Cache, off, len)) {
+                if (len <= (128u * 1024u) && singleContig) {
+                    if (ic_cache_predict_bypass_read_async(Ext->Cache, off, len)) {
+                        if (IcForwardAsyncPassThrough(Ext, Irp, off, len, FALSE)) {
+                            ic_cache_record_async_read_bypass(Ext->Cache, off, len, 1);
+                            return; /* Pure zero-copy ML scan bypass (B1 shadow tracked!) */
+                        }
+                    } else {
+                        LONG64 snapGen = InterlockedCompareExchange64(&Ext->WriteGen, 0, 0);
+                        if (IcForwardAsyncBounceRead(Ext, Irp, off, len, snapGen)) {
+                            return; /* IcAsyncBounceCompletion completes OrigIrp & releases RemoveLock */
+                        }
+                    }
+                }
+                if (IcForwardAsyncPassThrough(Ext, Irp, off, len, FALSE)) {
+                    return; /* Pure uncached pass-through: NEVER reads OrigIrp->MdlAddress! */
+                }
+            }
+
+            /* 4. Sync Fallback (partial dirty L1 hit / active CoW redirect / unaligned read / OOM):
+             *    ALWAYS DMA into private NonPagedPoolNx bounce (100% immune to MmDummyPage, user TOCTOU,
+             *    chained MDLs, and Driver Verifier MmBuildMdlForNonPagedPool rules!). */
+            IcDrainAsyncIo(Ext);
+            {
+                ULONG secMask = (Ext->SectorSize > 0u) ? (Ext->SectorSize - 1u) : (IC_SECTOR_SIZE - 1u);
+                BOOLEAN aligned = (((off & (ULONGLONG)secMask) == 0ULL) && ((len & secMask) == 0u)) ? TRUE : FALSE;
+                ULONG bufCap = (len <= (256u * 1024u)) ? len : (aligned ? (256u * 1024u) : len);
+                UCHAR *bounce = (UCHAR *)ic_alloc_uninit(bufCap, IC_DRV_POOL_TAG);
+                if (bounce == NULL && aligned && bufCap > (16u * 1024u)) {
+                    bufCap = 16u * 1024u;
+                    bounce = (UCHAR *)ic_alloc_uninit(bufCap, IC_DRV_POOL_TAG);
+                }
+                if (bounce != NULL) {
+                    ULONG done = 0u;
+                    status = STATUS_SUCCESS;
+                    while (done < len) {
+                        ULONG chunk = len - done;
+                        if (chunk > bufCap) chunk = bufCap;
+                        IC_RESULT r = ic_cache_read(Ext->Cache, off + (ULONGLONG)done, bounce, chunk);
+                        if (r != IC_OK) {
+                            status = IcResultToNtStatus(r);
+                            break;
+                        }
+                        if (!IcCopyToIrpBufferAt(Irp, done, bounce, chunk, NormalPagePriority)) {
+                            status = STATUS_INSUFFICIENT_RESOURCES;
+                            break;
+                        }
+                        done += chunk;
+                    }
+                    ic_free(bounce, IC_DRV_POOL_TAG);
+                    info = NT_SUCCESS(status) ? len : 0;
+                } else {
+                    /* Extreme OOM fallback: flush dirty L1 + CoW using pre-allocated flush_buf, then pass through */
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                    if (fr != IC_OK) {
+                        status = IcResultToNtStatus(fr);
+                        info = 0;
+                    } else {
+                        status = IcForwardSyncPassThrough(Ext, Irp, &info);
+                    }
+                }
             }
         }
     } else if (sp->MajorFunction == IRP_MJ_WRITE) {
@@ -259,31 +868,140 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             status = STATUS_SUCCESS;
             info = 0;
         } else {
-            PVOID buf = (Irp->MdlAddress != NULL)
-                        ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
-                        : Irp->AssociatedIrp.SystemBuffer;
-            if (buf == NULL) {
-                status = STATUS_INSUFFICIENT_RESOURCES;
+            /* Bump WriteGen immediately so any in-flight async read NEVER populates stale bytes into L1 */
+            InterlockedIncrement64(&Ext->WriteGen);
+
+            /* Writes NEVER overtake in-flight async reads! */
+            if (InterlockedCompareExchange(&Ext->InflightAsyncReads, 0, 0) > 0) {
+                IcDrainAsyncIo(Ext);
+            }
+
+            ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
+            if (off > volBytes || (ULONGLONG)len > volBytes - off) {
+                /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
+                IcDrainAsyncIo(Ext);
+                IcMaybeRefreshVolumeLengthInWorker(Ext);
+            }
+
+            /* Track every post-seal write across ALL write paths (async bypass, paging, WT, deferred, OOM) */
+            if (Ext->HotPackSealed) {
+                IcHotPackTrackPostSealWrite(Ext, off, len);
+            }
+
+            ic_u32 wflags = IC_WRITE_FLAG_NONE;
+            if ((Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) != 0) {
+                wflags |= IC_WRITE_FLAG_PAGING_IO;
+            }
+            if ((sp->Flags & SL_WRITE_THROUGH) != 0) {
+                wflags |= IC_WRITE_FLAG_WRITE_THROUGH;
+            }
+
+            /* 1. Fast Async NCQ Bypass Write (Write-Through / PagingIO / Write-Around >= 1 MiB on clean disk):
+             *    Invalidates clean L1 range & forwards ORIGINAL IRP asynchronously at full QD=32 NCQ
+             *    with active range-slot WAW tracking (drains overlapping writes automatically!). */
+            if (ic_cache_should_bypass_write_async(Ext->Cache, off, len, wflags)) {
+                ic_cache_invalidate_clean_range(Ext->Cache, off, len);
+                if (IcForwardAsyncPassThrough(Ext, Irp, off, len, TRUE)) {
+                    return; /* IcAsyncIoCompletion completes IRP & releases RemoveLock */
+                }
+            }
+
+            /* 2. Sync Write (deferred L1 write OR dirty/CoW/unaligned overlap):
+             *    Drain all in-flight async writes first for strict WAW linearizability. */
+            if (InterlockedCompareExchange(&Ext->InflightAsyncWrites, 0, 0) > 0) {
+                IcDrainAsyncIo(Ext);
+            }
+
+            BOOLEAN isBypassWrite = ((wflags & (IC_WRITE_FLAG_PAGING_IO | IC_WRITE_FLAG_WRITE_THROUGH)) != 0u ||
+                                     Ext->DeferWriteMs == 0u ||
+                                     len >= IC_WRITE_AROUND_THRESHOLD) ? TRUE : FALSE;
+            ULONG secMask = (Ext->SectorSize > 0u) ? (Ext->SectorSize - 1u) : (IC_SECTOR_SIZE - 1u);
+            BOOLEAN aligned = (((off & (ULONGLONG)secMask) == 0ULL) && ((len & secMask) == 0u)) ? TRUE : FALSE;
+
+            if (len <= (256u * 1024u)) {
+                /* Private NonPagedPoolNx copy: chained-MDL safe, TOCTOU-free, Driver Verifier DMA-safe! */
+                UCHAR *bounce = (UCHAR *)ic_alloc_uninit(len, IC_DRV_POOL_TAG);
+                if (bounce != NULL) {
+                    if (!IcCopyFromIrpBuffer(Irp, bounce, len, NormalPagePriority)) {
+                        ic_free(bounce, IC_DRV_POOL_TAG);
+                        status = STATUS_INSUFFICIENT_RESOURCES;
+                    } else {
+                        IC_RESULT r = ic_cache_write(Ext->Cache, off, bounce, len, wflags);
+                        ic_free(bounce, IC_DRV_POOL_TAG);
+                        status = IcResultToNtStatus(r);
+                        info = NT_SUCCESS(status) ? len : 0;
+                    }
+                } else {
+                    /* Zero-alloc low-memory fallback (critical for IRP_PAGING_IO writes under memory pressure!):
+                     * flush dirty L1 + destage CoW using pre-allocated flush_buf, then pass ORIGINAL IRP through! */
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                    if (fr != IC_OK) {
+                        status = IcResultToNtStatus(fr);
+                        info = 0;
+                    } else {
+                        status = IcForwardSyncPassThrough(Ext, Irp, &info);
+                        if (NT_SUCCESS(status)) {
+                            ic_cache_invalidate_clean_range(Ext->Cache, off, len);
+                        }
+                    }
+                }
+            } else if (isBypassWrite || !aligned) {
+                /* Large bypass write (> 256 KiB, e.g., >= 1 MiB write-around overlapping dirty L1/CoW):
+                 * flush dirty L1 + CoW first, then forward ORIGINAL IRP directly (zero large alloc!). */
+                IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                if (fr != IC_OK) {
+                    status = IcResultToNtStatus(fr);
+                    info = 0;
+                } else {
+                    status = IcForwardSyncPassThrough(Ext, Irp, &info);
+                    if (NT_SUCCESS(status)) {
+                        ic_cache_invalidate_clean_range(Ext->Cache, off, len);
+                    }
+                }
             } else {
-                ULONGLONG volBytes = ic_cache_volume_bytes(Ext->Cache);
-                if (off > volBytes || (ULONGLONG)len > volBytes - off) {
-                    /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
-                    IcMaybeRefreshVolumeLengthInWorker(Ext);
+                /* Deferred aligned write in (256 KiB .. 1 MiB): chunk through 256 KiB private NonPagedPoolNx */
+                ULONG bufCap = 256u * 1024u;
+                UCHAR *bounce = (UCHAR *)ic_alloc_uninit(bufCap, IC_DRV_POOL_TAG);
+                if (bounce == NULL) {
+                    bufCap = 64u * 1024u;
+                    bounce = (UCHAR *)ic_alloc_uninit(bufCap, IC_DRV_POOL_TAG);
                 }
-                ic_u32 wflags = IC_WRITE_FLAG_NONE;
-                if ((Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) != 0) {
-                    wflags |= IC_WRITE_FLAG_PAGING_IO;
+                if (bounce != NULL) {
+                    ULONG done = 0u;
+                    status = STATUS_SUCCESS;
+                    while (done < len) {
+                        ULONG chunk = len - done;
+                        if (chunk > bufCap) chunk = bufCap;
+                        if (!IcCopyFromIrpBufferAt(Irp, done, bounce, chunk, NormalPagePriority)) {
+                            status = STATUS_INSUFFICIENT_RESOURCES;
+                            break;
+                        }
+                        IC_RESULT r = ic_cache_write(Ext->Cache, off + (ULONGLONG)done, bounce, chunk, wflags);
+                        if (r != IC_OK) {
+                            status = IcResultToNtStatus(r);
+                            break;
+                        }
+                        done += chunk;
+                    }
+                    ic_free(bounce, IC_DRV_POOL_TAG);
+                    info = NT_SUCCESS(status) ? len : 0;
+                } else {
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                    if (fr != IC_OK) {
+                        status = IcResultToNtStatus(fr);
+                        info = 0;
+                    } else {
+                        status = IcForwardSyncPassThrough(Ext, Irp, &info);
+                        if (NT_SUCCESS(status)) {
+                            ic_cache_invalidate_clean_range(Ext->Cache, off, len);
+                        }
+                    }
                 }
-                if ((sp->Flags & SL_WRITE_THROUGH) != 0) {
-                    wflags |= IC_WRITE_FLAG_WRITE_THROUGH;
-                }
-                IC_RESULT r = ic_cache_write(Ext->Cache, off, buf, len, wflags);
-                status = IcResultToNtStatus(r);
-                info = NT_SUCCESS(status) ? len : 0;
             }
         }
     }
 
+complete_irp:
     /* If lower device rejected FLUSH_BUFFERS, downgrade immediately to 0ms Write-Through outside ic_cache_* */
     if (Ext->LowerFlushUnsupported && Ext->Cache != NULL && Ext->DeferWriteMs != 0u) {
         Ext->DeferWriteMs  = 0u;
@@ -320,20 +1038,28 @@ static BOOLEAN IcPopOneQueuedIoIrp(IC_VOLUME_EXT *Ext, PIRP *OutIrp) {
 
 static void IcPauseVolumeCleanly(IC_VOLUME_EXT *Ext) {
     /*
-     * Atomically transition Caching -> Pass-Through (Paused = 1) with ZERO stale L1/CoW blocks
-     * and ZERO Write-After-Write reordering against bypassing pass-through IRPs.
+     * Atomically transition Caching -> Pass-Through (Paused = 1) with ZERO stale L1/CoW blocks,
+     * ZERO in-flight async NCQ IRPs, and ZERO Write-After-Write reordering against pass-through IRPs.
      */
+    IcDrainAsyncIo(Ext);
+    IcInvalidateSealedHotPackInWorker(Ext);
     for (ULONG round = 0; round < 32u; ++round) {
         PIRP queuedIrp = NULL;
         while (IcPopOneQueuedIoIrp(Ext, &queuedIrp)) {
             IcProcessSingleIrp(Ext, queuedIrp);
         }
+        IcDrainAsyncIo(Ext);
+        InterlockedIncrement64(&Ext->WriteGen);
+        IcDrainPopulateQueue(Ext, FALSE);
         (void)ic_cache_invalidate_clean(Ext->Cache);
 
         KIRQL oldIrql;
         BOOLEAN lockedEmpty = FALSE;
         KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
-        if (IsListEmpty(&Ext->ReadQueue) && IsListEmpty(&Ext->WriteQueue)) {
+        if (IsListEmpty(&Ext->ReadQueue) &&
+            IsListEmpty(&Ext->WriteQueue) &&
+            Ext->InflightAsyncReads == 0 &&
+            Ext->InflightAsyncWrites == 0) {
             InterlockedExchange(&Ext->Paused, 1);
             lockedEmpty = TRUE;
         }
@@ -355,10 +1081,16 @@ static void IcPauseVolumeCleanly(IC_VOLUME_EXT *Ext) {
             IcProcessSingleIrp(Ext, queuedIrp);
         }
     }
+    IcDrainAsyncIo(Ext);
+    InterlockedIncrement64(&Ext->WriteGen);
+    IcDrainPopulateQueue(Ext, FALSE);
     (void)ic_cache_invalidate_clean(Ext->Cache);
 }
 
 static void IcResumeVolumeCleanly(IC_VOLUME_EXT *Ext) {
+    IcDrainAsyncIo(Ext);
+    InterlockedIncrement64(&Ext->WriteGen);
+    IcDrainPopulateQueue(Ext, FALSE);
     (void)ic_cache_invalidate_clean(Ext->Cache);
     KIRQL oldIrql;
     KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
@@ -420,10 +1152,43 @@ static void IcApplyPowerTierInWorker(IC_VOLUME_EXT *Ext, ULONG Tier) {
 
 static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
     NTSTATUS st = STATUS_SUCCESS;
+
+    /* Drain all in-flight async NCQ reads/writes & pending populates before ANY state-mutating command! */
+    if (Cmd->Type != IC_CMD_GET_STATS &&
+        Cmd->Type != IC_CMD_GET_BOOT_TRACE &&
+        Cmd->Type != IC_CMD_READ_ML_TRACE &&
+        Cmd->Type != IC_CMD_GET_ML_STATS) {
+        IcDrainAsyncIo(Ext);
+        IcDrainPopulateQueue(Ext, TRUE);
+    }
+
     switch (Cmd->Type) {
         case IC_CMD_FLUSH:
             st = IcResultToNtStatus(ic_cache_flush(Ext->Cache, 1, Cmd->BoolArg1 ? 1 : 0));
             break;
+
+        case IC_CMD_SHUTDOWN_FLUSH: {
+            IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
+            st = IcResultToNtStatus(fr);
+            if (NT_SUCCESS(st) && Ext->HotPackSealed && !Ext->HotPackFinalizedOnDisk) {
+                IC_RESULT hfr = ic_hotpack_finalize(
+                    &Ext->DiskOps,
+                    Ext->VolumeBytes,
+                    Ext->HotPackExtents,
+                    Ext->HotPackExtentCount,
+                    Ext->HotPackPostSealDirty,
+                    Ext->HotPackPostSealCount
+                );
+                if (hfr == IC_OK) {
+                    Ext->HotPackFinalizedOnDisk = TRUE;
+                } else {
+                    IcInvalidateSealedHotPackInWorker(Ext);
+                }
+            } else if (!NT_SUCCESS(st) && Ext->HotPackSealed) {
+                IcInvalidateSealedHotPackInWorker(Ext);
+            }
+            break;
+        }
 
         case IC_CMD_SET_POLICY: {
             const IC_POLICY_REQUEST *req = (const IC_POLICY_REQUEST *)Cmd->InPtr;
@@ -551,8 +1316,35 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             const IC_HOTPACK_REQUEST *req = (const IC_HOTPACK_REQUEST *)Cmd->InPtr;
             IC_HOTPACK_RESPONSE *resp = (IC_HOTPACK_RESPONSE *)Cmd->OutPtr;
             IC_HOTPACK_RESULT hr;
+            RtlZeroMemory(&hr, sizeof(hr));
+            IcInvalidateSealedHotPackInWorker(Ext);
             IC_RESULT r = ic_hotpack_save(Ext->Cache, &Ext->DiskOps, req->extents, req->extent_count,
                                           req->anchor_offsets, req->anchor_count, &hr);
+            if (r == IC_OK && hr.blocks_processed > 0u) {
+                if (Ext->HotPackPostSealDirty == NULL) {
+                    Ext->HotPackPostSealDirty = (ic_u64 *)ic_alloc_uninit(
+                        (ic_u64)IC_HOTPACK_MAX_EXCLUDED * sizeof(ic_u64), IC_DRV_POOL_TAG);
+                }
+                if (Ext->HotPackPostSealDirty == NULL ||
+                    req->extent_count == 0u || req->extent_count > IC_MAX_COW_EXTENTS) {
+                    /* Fail closed: never leave an untracked sealed HotPack on disk! */
+                    (void)ic_hotpack_invalidate(&Ext->DiskOps, Ext->VolumeBytes, req->extents, req->extent_count);
+                    Ext->HotPackSealed          = FALSE;
+                    Ext->HotPackFinalizedOnDisk = FALSE;
+                    Ext->HotPackPostSealCount   = 0u;
+                    hr.blocks_processed         = 0u;
+                    r = IC_ERR_NO_MEMORY;
+                } else {
+                    RtlCopyMemory(Ext->HotPackExtents, req->extents,
+                                  (SIZE_T)req->extent_count * sizeof(IC_COW_EXTENT));
+                    Ext->HotPackExtentCount     = req->extent_count;
+                    Ext->HotPackPostSealCount   = 0u;
+                    Ext->HotPackSealed          = TRUE;
+                    Ext->HotPackFinalizedOnDisk = FALSE;
+                }
+            } else {
+                IcInvalidateSealedHotPackInWorker(Ext);
+            }
             if (resp) {
                 resp->blocks_processed = hr.blocks_processed;
                 resp->rejected_offline_modified = hr.rejected_offline_modified;
@@ -566,7 +1358,13 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             const IC_HOTPACK_REQUEST *req = (const IC_HOTPACK_REQUEST *)Cmd->InPtr;
             IC_HOTPACK_RESPONSE *resp = (IC_HOTPACK_RESPONSE *)Cmd->OutPtr;
             IC_HOTPACK_RESULT hr;
-            IC_RESULT r = ic_hotpack_load(Ext->Cache, &Ext->DiskOps, req->extents, req->extent_count, &hr);
+            RtlZeroMemory(&hr, sizeof(hr));
+            Ext->HotPackSealed          = FALSE;
+            Ext->HotPackFinalizedOnDisk = FALSE;
+            Ext->HotPackPostSealCount   = 0u;
+            /* Single-use Consume-on-Load: durably zeros Page 0 before returning! */
+            IC_RESULT r = ic_hotpack_load_ex(Ext->Cache, &Ext->DiskOps, req->extents, req->extent_count,
+                                             IC_HOTPACK_LOAD_CONSUME, &hr);
             if (resp) {
                 resp->blocks_processed = hr.blocks_processed;
                 resp->rejected_offline_modified = hr.rejected_offline_modified;
@@ -577,11 +1375,15 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
         }
 
         case IC_CMD_FLUSH_AND_INVALIDATE:
+            IcInvalidateSealedHotPackInWorker(Ext);
+            InterlockedIncrement64(&Ext->WriteGen);
             st = IcResultToNtStatus(ic_cache_invalidate_clean(Ext->Cache));
             break;
 
         case IC_CMD_RESIZE_VOLUME:
             if (Cmd->UlonglongArg1 >= IC_SECTOR_SIZE) {
+                IcInvalidateSealedHotPackInWorker(Ext);
+                InterlockedIncrement64(&Ext->WriteGen);
                 st = IcResultToNtStatus(ic_cache_resize_volume(Ext->Cache, Cmd->UlonglongArg1));
                 if (NT_SUCCESS(st)) {
                     Ext->VolumeBytes = Cmd->UlonglongArg1;
@@ -610,6 +1412,51 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
         case IC_CMD_PAUSE_VOLUME:
             IcPauseVolumeCleanly(Ext);
             break;
+
+        case IC_CMD_SET_ML_MODEL: {
+            const IC_ML_SET_MODEL_REQUEST *req = (const IC_ML_SET_MODEL_REQUEST *)Cmd->InPtr;
+            if (!req) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            if ((req->set_mask & IC_ML_SET_MODEL) != 0u) {
+                IC_RESULT mr = ic_cache_set_ml_model(Ext->Cache, &req->model);
+                if (mr != IC_OK) {
+                    st = IcResultToNtStatus(mr);
+                    break;
+                }
+            } else if ((req->set_mask & IC_ML_RESET_DEFAULT) != 0u) {
+                ic_cache_reset_ml_model(Ext->Cache);
+            }
+            if ((req->set_mask & IC_ML_SET_ENABLED) != 0u) {
+                int en = (req->ml_enabled != 0u) ? 1 : 0;
+                ic_cache_set_ml_enabled(Ext->Cache, en);
+                InterlockedExchange(&Ext->MlEnabled, en);
+            }
+            st = STATUS_SUCCESS;
+            break;
+        }
+
+        case IC_CMD_READ_ML_TRACE: {
+            IC_ML_TRACE_RESPONSE *meta = (IC_ML_TRACE_RESPONSE *)Cmd->PtrArg1;
+            IC_ML_TRACE_EVENT *evts = (IC_ML_TRACE_EVENT *)Cmd->OutPtr;
+            Cmd->OutCount = ic_cache_read_ml_trace(Ext->Cache, evts, Cmd->UlongArg1, meta);
+            if (meta != NULL) {
+                meta->volume_id = Ext->VolumeId;
+            }
+            st = STATUS_SUCCESS;
+            break;
+        }
+
+        case IC_CMD_GET_ML_STATS: {
+            IC_ML_STATS *out = (IC_ML_STATS *)Cmd->OutPtr;
+            ic_cache_get_ml_stats(Ext->Cache, out);
+            if (out != NULL) {
+                out->volume_id = Ext->VolumeId;
+            }
+            st = STATUS_SUCCESS;
+            break;
+        }
 
         default:
             st = STATUS_INVALID_PARAMETER;
@@ -651,14 +1498,22 @@ static void IcVolumeWorkerThread(PVOID Context) {
         }
     }
 
-    /* Boot-Start Phase-0 Early HotPack Preload: streams sealed outer-track HotPack sequentially
-     * into L1 RAM T2 ~10 seconds before services.exe / AnertiaSvc starts! */
+    /* Boot-Start Phase-0 Early HotPack Preload: streams shutdown-finalized outer-track HotPack
+     * sequentially into L1 RAM T2 ~10 seconds before services.exe / AnertiaSvc starts, using
+     * single-use Consume-on-Load + Require-Finalized so stale/crashed snapshots NEVER replay! */
     if (Ext->EarlyHotPackArmed && Ext->Cache != NULL &&
         InterlockedCompareExchange(&Ext->StopWorker, 0, 0) == 0) {
         Ext->EarlyHotPackArmed = FALSE;
         IC_HOTPACK_RESULT hpRes;
         RtlZeroMemory(&hpRes, sizeof(hpRes));
-        IC_RESULT hpr = ic_hotpack_load(Ext->Cache, &Ext->DiskOps, &Ext->EarlyHotPackExtent, 1u, &hpRes);
+        IC_RESULT hpr = ic_hotpack_load_ex(
+            Ext->Cache,
+            &Ext->DiskOps,
+            &Ext->EarlyHotPackExtent,
+            1u,
+            IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN,
+            &hpRes
+        );
         if (hpr == IC_OK && hpRes.blocks_processed > 0u) {
             InterlockedExchange(&Ext->EarlyHotPackLoaded, 1);
         }
@@ -677,6 +1532,10 @@ static void IcVolumeWorkerThread(PVOID Context) {
         ULONG writeBatchCount = 0;
 
         for (;;) {
+            if (InterlockedCompareExchange(&Ext->PopulateQueued, 0, 0) > 0) {
+                IcDrainPopulateQueue(Ext, TRUE);
+            }
+
             PIRP nextIrp = NULL;
             IC_WORKER_CMD *nextCmd = NULL;
             BOOLEAN yieldForAgedTick = FALSE;
@@ -706,7 +1565,7 @@ static void IcVolumeWorkerThread(PVOID Context) {
                     nextIrp = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
                     writeBatchCount++;
                 }
-            } else {
+            } else if (IsListEmpty(&Ext->PopulateQueue)) {
                 KeClearEvent(&Ext->WorkEvent);
             }
             KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
@@ -724,17 +1583,27 @@ static void IcVolumeWorkerThread(PVOID Context) {
                 didWork = TRUE;
                 continue;
             }
+            if (InterlockedCompareExchange(&Ext->PopulateQueued, 0, 0) > 0) {
+                IcDrainPopulateQueue(Ext, TRUE);
+                continue;
+            }
             break;
         }
 
         if (InterlockedCompareExchange(&Ext->StopWorker, 0, 0) != 0) {
-            /* Ensure queues were completely drained if StopWorker tripped mid-yield */
+            /* Drain all in-flight async NCQ I/Os & free any pending populate items before exit! */
+            IcDrainAsyncIo(Ext);
+            IcDrainPopulateQueue(Ext, FALSE);
+
             KIRQL oldIrql;
             BOOLEAN moreQueued;
             KeAcquireSpinLock(&Ext->QueueLock, &oldIrql);
             moreQueued = (!IsListEmpty(&Ext->ReadQueue) ||
                           !IsListEmpty(&Ext->CmdQueue) ||
-                          !IsListEmpty(&Ext->WriteQueue)) ? TRUE : FALSE;
+                          !IsListEmpty(&Ext->WriteQueue) ||
+                          !IsListEmpty(&Ext->PopulateQueue) ||
+                          Ext->InflightAsyncReads != 0 ||
+                          Ext->InflightAsyncWrites != 0) ? TRUE : FALSE;
             if (moreQueued) {
                 KeSetEvent(&Ext->WorkEvent, IO_DISK_INCREMENT, FALSE);
             }
@@ -747,9 +1616,13 @@ static void IcVolumeWorkerThread(PVOID Context) {
 
         /* Periodic / idle background tick:
          *   1. Runs on idle OR every >=1000 ms under continuous write load so DeferWriteMs age bound holds.
-         *   2. Skips immediately if ANY partition on this physical spindle has pending foreground reads.
+         *   2. Skips immediately if ANY partition on this physical spindle has pending foreground reads
+         *      or if this volume has active async NCQ reads/writes in flight!
          *   3. Non-blocking per-spindle lock serializes background elevator sweeps across C: + D: on Disk 0! */
-        if (Ext->Cache != NULL && InterlockedCompareExchange(&Ext->Paused, 0, 0) == 0) {
+        if (Ext->Cache != NULL &&
+            InterlockedCompareExchange(&Ext->Paused, 0, 0) == 0 &&
+            InterlockedCompareExchange(&Ext->InflightAsyncReads, 0, 0) == 0 &&
+            InterlockedCompareExchange(&Ext->InflightAsyncWrites, 0, 0) == 0) {
             ULONGLONG nowMs = ic_now_ms();
             if ((!didWork || (nowMs - lastBgTickMs) >= 1000ULL) &&
                 IcHasForegroundWaiters(Ext) == 0) {
@@ -841,6 +1714,14 @@ NTSTATUS IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow) {
     return IcSubmitWorkerCommandSync(Ext, &cmd);
 }
 
+NTSTATUS IcShutdownVolumeSync(IC_VOLUME_EXT *Ext) {
+    if (!Ext || Ext->WorkerThreadObj == NULL) return STATUS_SUCCESS;
+    IC_WORKER_CMD cmd;
+    RtlZeroMemory(&cmd, sizeof(cmd));
+    cmd.Type = IC_CMD_SHUTDOWN_FLUSH;
+    return IcSubmitWorkerCommandSync(Ext, &cmd);
+}
+
 NTSTATUS IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext) {
     if (!Ext || Ext->WorkerThreadObj == NULL) return STATUS_SUCCESS;
     IC_WORKER_CMD cmd;
@@ -883,6 +1764,27 @@ void IcFlushAllVolumesSync(BOOLEAN DestageCow) {
 
     for (ULONG i = 0; i < n; ++i) {
         (void)IcFlushVolumeSync(snapshot[i], DestageCow);
+        IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
+    }
+}
+
+void IcShutdownAllVolumesSync(void) {
+    IC_VOLUME_EXT *snapshot[IC_MAX_VOLUMES];
+    ULONG n = 0;
+
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        if (g_Ic.Volumes[i] != NULL &&
+            InterlockedCompareExchange(&g_Ic.Volumes[i]->CachingActive, 0, 0) != 0) {
+            if (NT_SUCCESS(IoAcquireRemoveLock(&g_Ic.Volumes[i]->RemoveLock, (PVOID)snapshot))) {
+                snapshot[n++] = g_Ic.Volumes[i];
+            }
+        }
+    }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+    for (ULONG i = 0; i < n; ++i) {
+        (void)IcShutdownVolumeSync(snapshot[i]);
         IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
     }
 }

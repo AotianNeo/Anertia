@@ -8,7 +8,7 @@ param(
     [string]$Arch = "x64",
     [string]$OutDir = "dist\package",
     [string]$WdkPackagesDir = "packages",
-    [string]$DriverVersion = "1.1.0.0",
+    [string]$DriverVersion = "1.2.0.0",
     [string]$PfxPath = "",
     [string]$PfxPassword = ""
 )
@@ -213,6 +213,7 @@ Write-Host "SignTool           : $signtoolExe"
 # 3. Compile portable C11 core + WDM Boot-Start driver sources (targeting Win10 1809+ & Win11 x64 / ARM64)
 $sources = @(
     (Join-Path $RootDir "core\cache_core.c"),
+    (Join-Path $RootDir "core\ml_cache.c"),
     (Join-Path $RootDir "core\cow_log.c"),
     (Join-Path $RootDir "core\hotpack.c"),
     (Join-Path $RootDir "driver\disk_probe.c"),

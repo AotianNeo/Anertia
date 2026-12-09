@@ -397,6 +397,8 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		} else {
 			_ = regSetDword(hParam, "CacheNonSystemDisks", 0)
 		}
+		// Never leave Phase-0 HotPack armed across fresh install / live upgrade / offline inject!
+		_ = regSetDword(hParam, "BootHotPackArmed", 0)
 		regFlushKey(hParam)
 		regCloseKey(hParam)
 	}
@@ -826,6 +828,10 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 			priorTSOn, priorTSKnown = en, true
 		}
 	}
+
+	// Disarm any previously armed Phase-0 HotPack BEFORE overwriting driver/service binaries so
+	// an in-place live upgrade can never replay pre-upgrade NTFS MFT/binary blocks on reboot!
+	_ = DisarmBootPhase0HotPack()
 
 	if err := copyFile(sysSrc, filepath.Join(sysRoot, "System32", "drivers", DriverFileName)); err != nil {
 		return rep, err
