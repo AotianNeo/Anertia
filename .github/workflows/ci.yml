@@ -19,6 +19,10 @@ jobs:
           go-version: '1.22'
           cache: false
 
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+
       - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite & Physics Benchmark
         run: |
           for src in core/cache_core.c core/cow_log.c core/hotpack.c; do
@@ -35,13 +39,15 @@ jobs:
           /tmp/bench_hdd_physics
           rm -f /tmp/test_anertia /tmp/bench_hdd_physics
 
-      - name: Run Go Unit Tests & Cross-Compile Check (amd64 + arm64)
+      - name: Run Go Unit Tests & Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
         working-directory: cmd
         run: |
           go vet ./...
           go test -race -count=1 ./...
-          GOOS=windows GOARCH=amd64 go vet ./...
-          GOOS=windows GOARCH=arm64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/... ./anertia-ctl/... ./anertia-svc/...
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go vet ./internal/... ./anertia-ctl/... ./anertia-svc/...
+          CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC="zig cc -target x86_64-windows-gnu" CXX="zig c++ -target x86_64-windows-gnu" go vet ./anertia-gui/...
+          CGO_ENABLED=1 GOOS=windows GOARCH=arm64 CC="zig cc -target aarch64-windows-gnu" CXX="zig c++ -target aarch64-windows-gnu" go vet ./anertia-gui/...
 
       - name: Verify Pure-English README.md
         run: |
@@ -57,7 +63,7 @@ jobs:
           PY
 
   build-wdk-windows:
-    name: Build Real WDK x64 & ARM64 Kernel Drivers, GUI Installers & WinPE Packages
+    name: Build Real WDK x64 & ARM64 Kernel Drivers, Direct2D GUI Installers & WinPE Packages
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +72,10 @@ jobs:
         with:
           go-version: '1.22'
           cache: false
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: latest
 
       - uses: NuGet/setup-nuget@v2
 
@@ -154,14 +164,16 @@ jobs:
               }
           }
 
-      - name: Build Go CLI, SCM Service & Self-Contained Signed GUI Installers (x64 & ARM64)
+      - name: Build Go CLI, SCM Service (CGO=0) & Signed Direct2D/DirectWrite GUI Installers (CGO+Zig, x64 & ARM64)
         shell: pwsh
         run: |
-          $env:CGO_ENABLED = "0"
+          zig version
           Push-Location cmd
+          $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go test -count=1 ./...
+          go test -count=1 ./internal/... ./anertia-ctl/... ./anertia-svc/...
+          if ($LASTEXITCODE -ne 0) { throw "go test (CGO=0 packages) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
           if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (x64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
@@ -172,6 +184,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (arm64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
           if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (arm64) failed" }
+
+          $env:CGO_ENABLED = "1"
+          $env:GOARCH = "amd64"
+          $env:CC = "zig cc -target x86_64-windows-gnu"
+          $env:CXX = "zig c++ -target x86_64-windows-gnu"
+          go test -count=1 ./anertia-gui/...
+          if ($LASTEXITCODE -ne 0) { throw "go test (anertia-gui CGO+Zig) failed" }
           Pop-Location
 
           $hostToolArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
@@ -186,8 +205,8 @@ jobs:
 
           $payloadDir = "cmd\anertia-gui\payload"
           $guiTargets = @(
-              @{ Arch = "x64";   GoArch = "amd64"; PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
-              @{ Arch = "arm64"; GoArch = "arm64"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+              @{ Arch = "x64";   GoArch = "amd64"; ZigTarget = "x86_64-windows-gnu";  PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
+              @{ Arch = "arm64"; GoArch = "arm64"; ZigTarget = "aarch64-windows-gnu"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
           )
           try {
               foreach ($gt in $guiTargets) {
@@ -202,9 +221,11 @@ jobs:
 
                   $setupOut = "dist\Anertia-Setup-$($gt.Arch).exe"
                   Push-Location cmd
-                  $env:CGO_ENABLED = "0"
+                  $env:CGO_ENABLED = "1"
                   $env:GOOS = "windows"
                   $env:GOARCH = $gt.GoArch
+                  $env:CC = "zig cc -target $($gt.ZigTarget)"
+                  $env:CXX = "zig c++ -target $($gt.ZigTarget)"
                   go build -ldflags "-H=windowsgui -s -w" -o "..\$setupOut" .\anertia-gui
                   $buildExit = $LASTEXITCODE
                   Pop-Location
@@ -220,10 +241,53 @@ jobs:
                   $exeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $setupOut).Path)
                   $peOff = [BitConverter]::ToInt32($exeBytes, 0x3C)
                   $machine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
-                  $subsys = [BitConverter]::ToUInt16($exeBytes, $peOff + 24 + 68)
+                  $numSecs = [BitConverter]::ToUInt16($exeBytes, $peOff + 6)
+                  $optSize = [BitConverter]::ToUInt16($exeBytes, $peOff + 20)
+                  $optOff = $peOff + 24
+                  $subsys = [BitConverter]::ToUInt16($exeBytes, $optOff + 68)
                   Write-Host ("[{0}] {1}: Machine=0x{2:X4} Subsystem={3} SignedBy={4}" -f $gt.Arch, $setupOut, $machine, $subsys, $sigSetup.SignerCertificate.Subject)
                   if ($machine -ne $gt.ExpectedMachine -or $subsys -ne 2) {
                       throw "Unexpected GUI Setup PE header on $setupOut (Machine=0x$($machine.ToString('X4')), Subsystem=$subsys)"
+                  }
+
+                  # Audit actual PE32+ Import Directory Table for zero non-Windows runtime DLLs
+                  $impRva = [BitConverter]::ToUInt32($exeBytes, $optOff + 120)
+                  $secOff = $optOff + $optSize
+                  $rvaToOff = {
+                      param([uint32]$rva)
+                      for ($si = 0; $si -lt $numSecs; $si++) {
+                          $s = $secOff + ($si * 40)
+                          $vsize = [BitConverter]::ToUInt32($exeBytes, $s + 8)
+                          $vaddr = [BitConverter]::ToUInt32($exeBytes, $s + 12)
+                          $rsize = [BitConverter]::ToUInt32($exeBytes, $s + 16)
+                          $rptr  = [BitConverter]::ToUInt32($exeBytes, $s + 20)
+                          $span  = [Math]::Max($vsize, $rsize)
+                          if ($rva -ge $vaddr -and $rva -lt ($vaddr + $span)) {
+                              return [int]($rptr + ($rva - $vaddr))
+                          }
+                      }
+                      return -1
+                  }
+                  $importedDlls = @()
+                  if ($impRva -ne 0) {
+                      $impOff = & $rvaToOff $impRva
+                      while ($impOff -ge 0) {
+                          $nameRva = [BitConverter]::ToUInt32($exeBytes, $impOff + 12)
+                          if ($nameRva -eq 0) { break }
+                          $nameOff = & $rvaToOff $nameRva
+                          if ($nameOff -ge 0) {
+                              $end = $nameOff
+                              while ($end -lt $exeBytes.Length -and $exeBytes[$end] -ne 0) { $end++ }
+                              $importedDlls += [System.Text.Encoding]::ASCII.GetString($exeBytes, $nameOff, $end - $nameOff)
+                          }
+                          $impOff += 20
+                      }
+                  }
+                  Write-Host "[$($gt.Arch)] Imported DLLs: $($importedDlls -join ', ')"
+                  foreach ($dll in $importedDlls) {
+                      if ($dll -match '^(libstdc\+\+|libgcc|libwinpthread)') {
+                          throw "Unexpected non-Windows runtime DLL imported by $setupOut`: $dll"
+                      }
                   }
 
                   Copy-Item $setupOut (Join-Path $gt.PkgDir "Anertia-Setup-$($gt.Arch).exe") -Force
