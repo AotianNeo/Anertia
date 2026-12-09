@@ -165,7 +165,7 @@ static void ml_sketch_inc_nibble(ic_u8 *row, ic_u32 slot) {
     ic_u8 val = (ic_u8)((b >> shift) & 0x0Fu);
     if (val < 15u) {
         val++;
-        b = (ic_u8)((b & (ic_u8)~(0x0Fu << shift)) | (ic_u8)(val << shift));
+        b = (ic_u8)(((ic_u32)b & (0xFFu ^ (0x0Fu << shift))) | ((ic_u32)val << shift));
         row[byte_idx] = b;
     }
 }

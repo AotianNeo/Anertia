@@ -1104,10 +1104,21 @@ static ML_TEST_NOINLINE void test_ml10_latency_microbenchmark(void) {
     sink += acc;
     double ns_max = (t3 - t2) / (double)iters;
 
-    printf("[PASS] T-ML10: ic_ml_score() latency: default(6-tree)=%.2f ns/op, worst-case(16-tree x depth-4)=%.2f ns/op (limit < 200 ns/op)\n",
-           ns_def, ns_max);
-    assert(ns_def < 200.0);
-    assert(ns_max < 200.0);
+#if defined(__SANITIZE_ADDRESS__)
+    const double limit_ns = 1000.0; /* ASan/UBSan instruments every array load (~4-5x overhead on shared CI VMs) */
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    const double limit_ns = 1000.0; /* ASan/UBSan instruments every array load (~4-5x overhead on shared CI VMs) */
+#else
+    const double limit_ns = 200.0;
+#endif
+#else
+    const double limit_ns = 200.0;
+#endif
+    printf("[PASS] T-ML10: ic_ml_score() latency: default(6-tree)=%.2f ns/op, worst-case(16-tree x depth-4)=%.2f ns/op (limit < %.0f ns/op)\n",
+           ns_def, ns_max, limit_ns);
+    assert(ns_def < limit_ns);
+    assert(ns_max < limit_ns);
 
     free(feat_bank);
     free(m_def);
@@ -1116,40 +1127,47 @@ static ML_TEST_NOINLINE void test_ml10_latency_microbenchmark(void) {
 
 /* ==================== T-ML11: Zero FP/SSE/AVX/NEON Disassembly Audit ==================== */
 
-static int token_is_fp_or_simd(const char *tok) {
+static int token_is_fp_or_simd(const char *tok, int is_arm64, int tok_idx) {
     if (!tok || !tok[0]) return 0;
 
-    /* Exact forbidden mnemonics (x86 FP/SSE/AVX + ARM64 FP/NEON) */
-    static const char *const k_bad_prefix[] = {
-        "fadd", "fsub", "fmul", "fdiv", "fmov", "fcmp", "fcvt", "fmadd", "fmsub",
-        "fnmadd", "fnmsub", "fsqrt", "fabs", "fneg", "fmin", "fmax", "scvtf", "ucvtf",
-        "movss", "movsd", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
-        "addss", "addsd", "subss", "subsd", "mulss", "mulsd", "divss", "divsd",
-        "cvtsi2", "cvtsd2", "cvtss2", "cvttsd", "cvttss", "ucomis", "comis",
-        "pxor", "por", "pand", "padd", "psub", "pmul", "pshuf", "punpck",
-        "vmov", "vadd", "vsub", "vmul", "vdiv", "vpxor", "vzeroupper",
-        "fld", "fst", "fstp", "fild", "fist", "fxch", "fucom",
-        "fcsel", "dup", "ext", "tbl", "zip1", "zip2", "uzp1", "uzp2", "ld1", "st1",
-        NULL
-    };
-    for (int i = 0; k_bad_prefix[i] != NULL; ++i) {
-        size_t n = strlen(k_bad_prefix[i]);
-        if (strncmp(tok, k_bad_prefix[i], n) == 0) {
-            return 1;
+    /* Exact forbidden mnemonics (x86 FP/SSE/AVX + ARM64 FP/NEON) checked on opcode token */
+    if (tok_idx == 0) {
+        static const char *const k_bad_prefix[] = {
+            "fadd", "fsub", "fmul", "fdiv", "fmov", "fcmp", "fcvt", "fmadd", "fmsub",
+            "fnmadd", "fnmsub", "fsqrt", "fabs", "fneg", "fmin", "fmax", "scvtf", "ucvtf",
+            "movss", "movsd", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
+            "addss", "addsd", "subss", "subsd", "mulss", "mulsd", "divss", "divsd",
+            "cvtsi2", "cvtsd2", "cvtss2", "cvttsd", "cvttss", "ucomis", "comis",
+            "pxor", "por", "pand", "padd", "psub", "pmul", "pshuf", "punpck",
+            "vmov", "vadd", "vsub", "vmul", "vdiv", "vpxor", "vzeroupper",
+            "fld", "fst", "fstp", "fild", "fist", "fxch", "fucom",
+            "fcsel", "dup", "ext", "tbl", "zip1", "zip2", "uzp1", "uzp2", "ld1", "st1",
+            NULL
+        };
+        for (int i = 0; k_bad_prefix[i] != NULL; ++i) {
+            size_t n = strlen(k_bad_prefix[i]);
+            if (strncmp(tok, k_bad_prefix[i], n) == 0) {
+                return 1;
+            }
         }
+        return 0;
     }
 
-    /* Forbidden SIMD/FP register names: xmmN, ymmN, zmmN, mmN, vN., qN, dN, sN, hN */
-    if ((strncmp(tok, "xmm", 3) == 0 || strncmp(tok, "ymm", 3) == 0 || strncmp(tok, "zmm", 3) == 0) &&
-        isdigit((unsigned char)tok[3])) {
-        return 1;
+    /* Forbidden x86 SIMD/FP register names: xmmN, ymmN, zmmN, mmN */
+    if (!is_arm64) {
+        if ((strncmp(tok, "xmm", 3) == 0 || strncmp(tok, "ymm", 3) == 0 || strncmp(tok, "zmm", 3) == 0) &&
+            isdigit((unsigned char)tok[3])) {
+            return 1;
+        }
+        if (strncmp(tok, "mm", 2) == 0 && isdigit((unsigned char)tok[2])) {
+            return 1;
+        }
+        return 0;
     }
-    if (strncmp(tok, "mm", 2) == 0 && isdigit((unsigned char)tok[2])) {
-        return 1;
-    }
+
+    /* Forbidden ARM64 FP/NEON register names: qN, dN, sN, hN, vN.* */
     if ((tok[0] == 'q' || tok[0] == 'd' || tok[0] == 's' || tok[0] == 'h') &&
         isdigit((unsigned char)tok[1])) {
-        /* Make sure rest is digits only (avoid matching labels/hex) */
         const char *p = tok + 1;
         while (isdigit((unsigned char)*p)) p++;
         if (*p == '\0') return 1;
@@ -1173,14 +1191,24 @@ static int audit_object_disasm(const char *objdump_bin, const char *obj_path) {
     char *line = scratch + 512u;
     char *copy = scratch + 1024u;
 
-    snprintf(cmd, 512u, "%s -d \"%s\" 2>/dev/null", objdump_bin, obj_path);
+    snprintf(cmd, 512u, "%s -d --no-show-raw-insn \"%s\" 2>/dev/null", objdump_bin, obj_path);
     FILE *fp = popen(cmd, "r");
     assert(fp != NULL);
 
     int insn_count = 0;
     int bad_count = 0;
+    int is_arm64 = 0;
     while (fgets(line, 512, fp) != NULL) {
-        /* Instruction lines contain ':' followed by hex bytes and '\t' then mnemonic/operands */
+        /* Detect object architecture from objdump's file format header */
+        if (strstr(line, "file format") != NULL) {
+            if (strstr(line, "arm64") != NULL || strstr(line, "aarch64") != NULL) {
+                is_arm64 = 1;
+            } else {
+                is_arm64 = 0;
+            }
+            continue;
+        }
+        /* Instruction lines contain ':' followed by '\t' then mnemonic/operands */
         char *colon = strchr(line, ':');
         if (!colon) continue;
         /* Skip symbol headers like "0000000000000000 <_ic_ml_score>:" */
@@ -1188,11 +1216,13 @@ static int audit_object_disasm(const char *objdump_bin, const char *obj_path) {
         char *tab = strchr(colon + 1, '\t');
         if (!tab) continue;
         char *asm_part = tab + 1;
-        /* Strip comments starting with ';' or '//' or '#' */
+        /* Strip comments starting with ';', '//', or ' # ' (preserving ARM64 #imm) */
         char *semi = strchr(asm_part, ';');
         if (semi) *semi = '\0';
         char *slash = strstr(asm_part, "//");
         if (slash) *slash = '\0';
+        char *hash_cmt = strstr(asm_part, " # ");
+        if (hash_cmt) *hash_cmt = '\0';
         /* Strip call/branch target symbol names in '<...>' */
         char *lt = strchr(asm_part, '<');
         if (lt) *lt = '\0';
@@ -1228,9 +1258,9 @@ static int audit_object_disasm(const char *objdump_bin, const char *obj_path) {
             }
             char saved = *p;
             *p = '\0';
-            /* Ignore hex immediates (#0x..., 0x...) and bare numbers */
+            /* Ignore hex immediates (#0x..., 0x..., $...) */
             if (start[0] != '#' && strncmp(start, "0x", 2) != 0 && start[0] != '$') {
-                if (token_is_fp_or_simd(start)) {
+                if (token_is_fp_or_simd(start, is_arm64, tok_idx)) {
                     fprintf(stderr, "  [FAIL] Forbidden FP/SIMD token '%s' in %s: %s\n",
                             start, obj_path, asm_part);
                     bad_count++;
@@ -1239,7 +1269,6 @@ static int audit_object_disasm(const char *objdump_bin, const char *obj_path) {
             *p = saved;
             tok_idx++;
         }
-        (void)tok_idx;
     }
     int rc = pclose(fp);
     (void)rc;

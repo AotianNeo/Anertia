@@ -387,7 +387,7 @@ static ic_u32 cache_in_boot_window(const IC_CACHE *c) {
 static void cache_ml_on_read_hit(IC_CACHE *c, IC_BLOCK *blk, ic_u32 io_blocks, ic_u32 sec_cnt, int is_partial) {
     if (!c->ml) return;
     if ((blk->reserved & IC_BLK_FLAG_PREFETCHED) != 0u) {
-        blk->reserved &= (ic_u16)~IC_BLK_FLAG_PREFETCHED;
+        blk->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_PREFETCHED);
         ic_ml_record_prefetch_hit(c->ml);
     }
     ic_u64 op = ic_ml_next_op(c->ml);
@@ -400,7 +400,7 @@ static void cache_ml_on_read_hit(IC_CACHE *c, IC_BLOCK *blk, ic_u32 io_blocks, i
     blk->last_io_blocks = (ic_u16)io_blocks;
     blk->last_lba_delta_log2 = (ic_u8)dlog2;
     blk->rescue_count = 0u;
-    blk->reserved &= (ic_u16)~IC_BLK_FLAG_LAST_WRITE;
+    blk->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_LAST_WRITE);
 
     ic_u32 in_boot = cache_in_boot_window(c);
     ic_u16 ev_flags = (ic_u16)(IC_ML_EVT_READ | (is_partial ? IC_ML_EVT_PARTIAL_HIT : IC_ML_EVT_HIT));
@@ -431,7 +431,7 @@ static void cache_ml_on_write_access(IC_CACHE *c, IC_BLOCK *blk, ic_u64 bidx, ic
         blk->last_io_blocks = (ic_u16)io_blocks;
         blk->last_lba_delta_log2 = (ic_u8)dlog2;
         blk->rescue_count = 0u;
-        blk->reserved &= (ic_u16)~IC_BLK_FLAG_PREFETCHED;
+        blk->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_PREFETCHED);
         blk->reserved |= IC_BLK_FLAG_LAST_WRITE;
     }
 
@@ -2311,10 +2311,10 @@ void ic_cache_hotpack_seal_begin(IC_CACHE *c) {
     if (!c) return;
     c->hotpack_sealed_evicted = 0u;
     for (IC_BLOCK *b = c->t2.head; b != NULL; b = b->lru_next) {
-        b->reserved &= (ic_u16)~IC_BLK_FLAG_HOTPACK_SEALED;
+        b->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_HOTPACK_SEALED);
     }
     for (IC_BLOCK *b = c->t1.head; b != NULL; b = b->lru_next) {
-        b->reserved &= (ic_u16)~IC_BLK_FLAG_HOTPACK_SEALED;
+        b->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_HOTPACK_SEALED);
     }
 }
 
@@ -2383,8 +2383,8 @@ ic_u32 ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BL
     }
 
     /* Deterministically clear transient visit flags before returning */
-    for (b = c->t2.head; b != NULL; b = b->lru_next) b->reserved &= (ic_u16)~IC_BLK_FLAG_HP_VISITED;
-    for (b = c->t1.head; b != NULL; b = b->lru_next) b->reserved &= (ic_u16)~IC_BLK_FLAG_HP_VISITED;
+    for (b = c->t2.head; b != NULL; b = b->lru_next) b->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_HP_VISITED);
+    for (b = c->t1.head; b != NULL; b = b->lru_next) b->reserved &= (ic_u16)(0xFFFFu ^ IC_BLK_FLAG_HP_VISITED);
     return count;
 }
 

@@ -1,15 +1,21 @@
-CC          ?= clang
+ifeq ($(origin CC), default)
+CC := cc
+endif
 CFLAGS      := -std=c11 -Wall -Wextra -Wconversion -Werror -O2
 CORE_CFLAGS := $(CFLAGS) -Wframe-larger-than=1024
 SANFLAGS    := -g -fsanitize=address,undefined
 
+CC_VERSION  := $(shell $(CC) --version 2>/dev/null)
+CC_IS_CLANG := $(findstring clang,$(CC_VERSION))
 UNAME_M     := $(shell uname -m)
 ifeq ($(UNAME_M),arm64)
 ML_NOFP_FLAGS := -mgeneral-regs-only
 else ifeq ($(UNAME_M),aarch64)
 ML_NOFP_FLAGS := -mgeneral-regs-only
-else
+else ifneq ($(CC_IS_CLANG),)
 ML_NOFP_FLAGS := -mno-sse -mno-sse2 -mno-mmx -mno-avx -mno-implicit-float
+else
+ML_NOFP_FLAGS := -mno-sse -mno-sse2 -mno-mmx -mno-avx -mno-80387 -mno-fp-ret-in-387
 endif
 
 CORE_SRCS   := core/cache_core.c core/ml_cache.c core/cow_log.c core/hotpack.c
