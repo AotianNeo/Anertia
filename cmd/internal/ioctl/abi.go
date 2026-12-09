@@ -45,6 +45,8 @@ const (
 	VolFlagHasPaging      = uint32(1 << 7)
 	VolFlagHonorAppFlush  = uint32(1 << 8)
 	VolFlagCowPinned      = uint32(1 << 9)
+	VolFlagSystemBoot     = uint32(1 << 10)
+	VolFlagSystemDisk     = uint32(1 << 11)
 
 	CowAttachAutoDetachOnClose = uint32(1 << 0)
 

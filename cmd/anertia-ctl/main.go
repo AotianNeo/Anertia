@@ -55,6 +55,12 @@ func formatFlags(f uint32) string {
 	if (f & ioctl.VolFlagHasPaging) != 0 {
 		parts = append(parts, "PAGING-SAFE")
 	}
+	if (f & ioctl.VolFlagSystemBoot) != 0 {
+		parts = append(parts, "SYSTEM_BOOT")
+	}
+	if (f & ioctl.VolFlagSystemDisk) != 0 {
+		parts = append(parts, "SYSTEM_DISK")
+	}
 	return strings.Join(parts, " | ")
 }
 
@@ -448,14 +454,16 @@ func main() {
 		pkgDir := fs.String("pkg-dir", "", "directory containing anertia.sys/.inf/.cer/.exe")
 		skipBCD := fs.Bool("skip-bcd", false, "do not patch BCD testsigning")
 		skipSvc := fs.Bool("skip-service", false, "only inject kernel driver without companion service")
-		forceAll := fs.Bool("force-all-disks", false, "accelerate even virtual/SSD disks (testing)")
+		forceAll := fs.Bool("force-all-disks", false, "bypass rotational HDD check on system disk (VM testing)")
+		nonSys := fs.Bool("cache-non-system-disks", false, "also accelerate secondary physical disks beyond the OS system disk")
 		_ = fs.Parse(args)
 		rep, err := peinject.InjectOffline(peinject.InjectOptions{
-			TargetRoot:    *target,
-			PackageDir:    *pkgDir,
-			SkipBCD:       *skipBCD,
-			SkipService:   *skipSvc,
-			ForceAllDisks: *forceAll,
+			TargetRoot:          *target,
+			PackageDir:          *pkgDir,
+			SkipBCD:             *skipBCD,
+			SkipService:         *skipSvc,
+			ForceAllDisks:       *forceAll,
+			CacheNonSystemDisks: *nonSys,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "WinPE offline inject failed: %v\n", err)
@@ -494,12 +502,14 @@ func main() {
 		fs := flag.NewFlagSet("install-live", flag.ExitOnError)
 		pkgDir := fs.String("pkg-dir", "", "directory containing anertia.sys/.cer/.exe")
 		skipBCD := fs.Bool("skip-bcd", false, "do not patch live BCD testsigning")
-		forceAll := fs.Bool("force-all-disks", false, "accelerate even SSD/VM disks (testing)")
+		forceAll := fs.Bool("force-all-disks", false, "bypass rotational HDD check on system disk (VM testing)")
+		nonSys := fs.Bool("cache-non-system-disks", false, "also accelerate secondary physical disks beyond the OS system disk")
 		_ = fs.Parse(args)
 		rep, err := peinject.InstallLive(peinject.InjectOptions{
-			PackageDir:    *pkgDir,
-			SkipBCD:       *skipBCD,
-			ForceAllDisks: *forceAll,
+			PackageDir:          *pkgDir,
+			SkipBCD:             *skipBCD,
+			ForceAllDisks:       *forceAll,
+			CacheNonSystemDisks: *nonSys,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "live install failed: %v\n", err)

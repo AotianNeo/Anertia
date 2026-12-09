@@ -2,6 +2,28 @@
 
 static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     RtlZeroMemory(Out, sizeof(*Out));
+
+    /* Refresh live partition length at PASSIVE_LEVEL so online diskpart shrink/extend via
+     * \Device\VolMgrControl immediately updates VolumeBytes and purges shrunk tail blocks! */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && Ext->LowerDeviceObject != NULL &&
+        InterlockedCompareExchange(&Ext->Removing, 0, 0) == 0) {
+        GET_LENGTH_INFORMATION lenInfo;
+        RtlZeroMemory(&lenInfo, sizeof(lenInfo));
+        ULONG_PTR ret = 0;
+        if (NT_SUCCESS(IcSendSyncIoctl(Ext->LowerDeviceObject, IOCTL_DISK_GET_LENGTH_INFO,
+                                       NULL, 0, &lenInfo, sizeof(lenInfo), &ret)) &&
+            lenInfo.Length.QuadPart > 0) {
+            ULONGLONG liveBytes = (ULONGLONG)lenInfo.Length.QuadPart;
+            if (liveBytes != Ext->VolumeBytes) {
+                if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) {
+                    (void)IcResizeVolumeSync(Ext, liveBytes);
+                } else {
+                    Ext->VolumeBytes = liveBytes;
+                }
+            }
+        }
+    }
+
     Out->volume_id        = Ext->VolumeId;
     Out->disk_number      = Ext->DiskNumber;
     Out->partition_number = Ext->PartitionNumber;
@@ -13,6 +35,7 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     Out->min_ram_mb       = Ext->MinRamMb;
 
     ic_u32 flags = 0;
+    LONG sysDisk = InterlockedCompareExchange(&g_Ic.SystemDiskNumber, 0, 0);
     if (Ext->IsRotationalHdd) flags |= IC_VOL_FLAG_ROTATIONAL;
     if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0) flags |= IC_VOL_FLAG_CACHING_ACTIVE;
     if (Ext->DeferWriteMs > 0) flags |= IC_VOL_FLAG_DEFER_WRITE;
@@ -24,6 +47,10 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     }
     if (InterlockedCompareExchange(&Ext->PagingCount, 0, 0) > 0) flags |= IC_VOL_FLAG_HAS_PAGING;
     if (Ext->HonorAppFlush) flags |= IC_VOL_FLAG_HONOR_APP_FLUSH;
+    if (Ext->IsSystemBoot) flags |= IC_VOL_FLAG_SYSTEM_BOOT;
+    if (Ext->SingleDiskExtent && sysDisk >= 0 && Ext->DiskNumber == (ULONG)sysDisk) {
+        flags |= IC_VOL_FLAG_SYSTEM_DISK;
+    }
     Out->flags = flags;
 
     if (InterlockedCompareExchange(&Ext->CachingActive, 0, 0) != 0 && Ext->WorkerThreadObj != NULL) {
@@ -85,6 +112,11 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
 
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
+        IcTryResolveAndActivateSystemVolumes();
+    }
+
     switch (code) {
         case IOCTL_ANERTIA_GET_GLOBAL_STATUS: {
             if (outLen < sizeof(IC_GLOBAL_STATUS) || buf == NULL) {
@@ -105,6 +137,7 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             ExAcquireFastMutex(&g_Ic.VolumeListLock);
             for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
                 if (g_Ic.Volumes[i] != NULL &&
+                    InterlockedCompareExchange(&g_Ic.Volumes[i]->Removing, 0, 0) == 0 &&
                     NT_SUCCESS(IoAcquireRemoveLock(&g_Ic.Volumes[i]->RemoveLock, Irp))) {
                     snap[n++] = g_Ic.Volumes[i];
                 }
@@ -142,6 +175,7 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             ExAcquireFastMutex(&g_Ic.VolumeListLock);
             for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
                 if (g_Ic.Volumes[i] != NULL &&
+                    InterlockedCompareExchange(&g_Ic.Volumes[i]->Removing, 0, 0) == 0 &&
                     NT_SUCCESS(IoAcquireRemoveLock(&g_Ic.Volumes[i]->RemoveLock, Irp))) {
                     snap[n++] = g_Ic.Volumes[i];
                 }

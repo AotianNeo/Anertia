@@ -54,14 +54,23 @@ static void IcMemoryWatcherThread(PVOID Context) {
     BOOLEAN currentlyShrunk = FALSE;
     LARGE_INTEGER interval;
     interval.QuadPart = -50000000LL; /* 5 seconds */
+    LARGE_INTEGER bootPollInterval;
+    bootPollInterval.QuadPart = -2500000LL; /* 250 ms early-boot poll until \SystemRoot resolves */
 
     for (;;) {
+        if (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
+            IcTryResolveAndActivateSystemVolumes();
+        }
+        PLARGE_INTEGER waitTimeout =
+            (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1)
+            ? &bootPollInterval : &interval;
+
         if (lowMemEvent != NULL) {
             PVOID objs[2];
             objs[0] = &g_Ic.MemWatchStopEvent;
             objs[1] = lowMemEvent;
 
-            NTSTATUS st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, &interval, NULL);
+            NTSTATUS st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, waitTimeout, NULL);
             if (st == STATUS_WAIT_0) {
                 break; /* Stop requested */
             }
@@ -90,7 +99,7 @@ static void IcMemoryWatcherThread(PVOID Context) {
                 }
             }
         } else {
-            if (KeWaitForSingleObject(&g_Ic.MemWatchStopEvent, Executive, KernelMode, FALSE, &interval) == STATUS_WAIT_0) {
+            if (KeWaitForSingleObject(&g_Ic.MemWatchStopEvent, Executive, KernelMode, FALSE, waitTimeout) == STATUS_WAIT_0) {
                 break;
             }
         }

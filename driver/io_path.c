@@ -179,6 +179,22 @@ NTSTATUS IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 /* ==================== PASSIVE_LEVEL Per-Volume Worker Execution ==================== */
 
+static void IcMaybeRefreshVolumeLengthInWorker(IC_VOLUME_EXT *Ext) {
+    if (!Ext || !Ext->Cache || !Ext->LowerDeviceObject) return;
+    GET_LENGTH_INFORMATION lenInfo;
+    RtlZeroMemory(&lenInfo, sizeof(lenInfo));
+    ULONG_PTR ret = 0;
+    if (NT_SUCCESS(IcSendSyncIoctl(Ext->LowerDeviceObject, IOCTL_DISK_GET_LENGTH_INFO,
+                                   NULL, 0, &lenInfo, sizeof(lenInfo), &ret)) &&
+        lenInfo.Length.QuadPart > 0) {
+        ULONGLONG newBytes = (ULONGLONG)lenInfo.Length.QuadPart;
+        if (newBytes != ic_cache_volume_bytes(Ext->Cache)) {
+            (void)ic_cache_resize_volume(Ext->Cache, newBytes);
+            Ext->VolumeBytes = newBytes;
+        }
+    }
+}
+
 static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_SUCCESS;
@@ -201,6 +217,10 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             if (buf == NULL) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
+                if (off + (ULONGLONG)len > ic_cache_volume_bytes(Ext->Cache)) {
+                    /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
+                    IcMaybeRefreshVolumeLengthInWorker(Ext);
+                }
                 IC_RESULT r = ic_cache_read(Ext->Cache, off, buf, len);
                 status = IcResultToNtStatus(r);
                 info = NT_SUCCESS(status) ? len : 0;
@@ -219,6 +239,10 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             if (buf == NULL) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
+                if (off + (ULONGLONG)len > ic_cache_volume_bytes(Ext->Cache)) {
+                    /* Online extend via \Device\VolMgrControl: re-query lower partition size seamlessly */
+                    IcMaybeRefreshVolumeLengthInWorker(Ext);
+                }
                 ic_u32 wflags = IC_WRITE_FLAG_NONE;
                 if ((Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) != 0) {
                     wflags |= IC_WRITE_FLAG_PAGING_IO;
@@ -266,18 +290,26 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                 ic_cache_update_defer_ms(Ext->Cache, deferMs, honor ? 1u : 0u);
             }
             if (req->set_mask & IC_POLICY_SET_MAX_RAM) {
-                ic_u32 targetBlks;
                 if (req->max_ram_mb == 0) {
+                    Ext->UserCustomMaxRam = FALSE;
+                    LONG activeCnt = InterlockedCompareExchange(&g_Ic.ActiveHddCount, 0, 0);
                     IC_RAM_BUDGET b = ic_compute_auto_ram_budget(
                         g_Ic.TotalPhysicalRamBytes,
-                        (ic_u32)(InterlockedCompareExchange(&g_Ic.ActiveHddCount, 0, 0) > 0 ? g_Ic.ActiveHddCount : 1)
+                        (ic_u32)(activeCnt > 0 ? activeCnt : 1)
                     );
-                    targetBlks = b.target_blocks;
+                    st = IcResultToNtStatus(ic_cache_set_limits(Ext->Cache, b.max_blocks, b.target_blocks, b.min_blocks));
+                    Ext->MaxRamMb = (ULONG)(((ULONGLONG)b.max_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+                    Ext->MinRamMb = (ULONG)(((ULONGLONG)b.min_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
                 } else {
-                    targetBlks = (ic_u32)(((ULONGLONG)req->max_ram_mb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
+                    Ext->UserCustomMaxRam = TRUE;
+                    ic_u32 targetBlks = (ic_u32)(((ULONGLONG)req->max_ram_mb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
+                    if (targetBlks < 32u) targetBlks = 32u;
+                    ic_u32 minBlks = (Ext->MinRamMb > 0)
+                        ? (ic_u32)(((ULONGLONG)Ext->MinRamMb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE) : 32u;
+                    if (minBlks > targetBlks) minBlks = targetBlks;
+                    st = IcResultToNtStatus(ic_cache_set_limits(Ext->Cache, targetBlks, targetBlks, minBlks));
+                    Ext->MaxRamMb = (ULONG)(((ULONGLONG)targetBlks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
                 }
-                st = IcResultToNtStatus(ic_cache_set_target_blocks(Ext->Cache, targetBlks));
-                Ext->MaxRamMb = (ULONG)(((ULONGLONG)targetBlks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
             }
             break;
         }
@@ -382,6 +414,33 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             break;
         }
 
+        case IC_CMD_FLUSH_AND_INVALIDATE:
+            st = IcResultToNtStatus(ic_cache_invalidate_clean(Ext->Cache));
+            break;
+
+        case IC_CMD_RESIZE_VOLUME:
+            if (Cmd->UlonglongArg1 >= IC_SECTOR_SIZE) {
+                st = IcResultToNtStatus(ic_cache_resize_volume(Ext->Cache, Cmd->UlonglongArg1));
+                if (NT_SUCCESS(st)) {
+                    Ext->VolumeBytes = Cmd->UlonglongArg1;
+                }
+            } else {
+                st = STATUS_INVALID_PARAMETER;
+            }
+            break;
+
+        case IC_CMD_REBALANCE_BUDGET: {
+            if (!Ext->UserCustomMaxRam && Cmd->InPtr != NULL) {
+                const IC_RAM_BUDGET *b = (const IC_RAM_BUDGET *)Cmd->InPtr;
+                ic_u32 effTarget = (InterlockedCompareExchange(&Ext->LowMemShrunk, 0, 0) != 0)
+                                   ? b->min_blocks : b->target_blocks;
+                st = IcResultToNtStatus(ic_cache_set_limits(Ext->Cache, b->max_blocks, effTarget, b->min_blocks));
+                Ext->MaxRamMb = (ULONG)(((ULONGLONG)b->max_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+                Ext->MinRamMb = (ULONG)(((ULONGLONG)b->min_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+            }
+            break;
+        }
+
         default:
             st = STATUS_INVALID_PARAMETER;
             break;
@@ -397,6 +456,7 @@ static void IcVolumeWorkerThread(PVOID Context) {
 
     LARGE_INTEGER timeout;
     timeout.QuadPart = -10000000LL; /* 1000 ms periodic elevator & CoW destage heartbeat */
+    ULONG idleTicks = 0;
 
     for (;;) {
         KeWaitForSingleObject(&Ext->WorkEvent, Executive, KernelMode, FALSE, &timeout);
@@ -443,6 +503,11 @@ static void IcVolumeWorkerThread(PVOID Context) {
 
         /* Idle / periodic background tick: flush aged dirty blocks in elevator order & destage CoW */
         if (!didWork && Ext->Cache != NULL) {
+            idleTicks++;
+            if ((idleTicks % 5u) == 0) {
+                /* Catch silent \Device\VolMgrControl online shrinks in background too */
+                IcMaybeRefreshVolumeLengthInWorker(Ext);
+            }
             (void)ic_cache_background_tick(Ext->Cache, 64u);
         }
     }
@@ -510,6 +575,23 @@ NTSTATUS IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow) {
     RtlZeroMemory(&cmd, sizeof(cmd));
     cmd.Type = IC_CMD_FLUSH;
     cmd.BoolArg1 = DestageCow;
+    return IcSubmitWorkerCommandSync(Ext, &cmd);
+}
+
+NTSTATUS IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext) {
+    if (!Ext || Ext->WorkerThreadObj == NULL) return STATUS_SUCCESS;
+    IC_WORKER_CMD cmd;
+    RtlZeroMemory(&cmd, sizeof(cmd));
+    cmd.Type = IC_CMD_FLUSH_AND_INVALIDATE;
+    return IcSubmitWorkerCommandSync(Ext, &cmd);
+}
+
+NTSTATUS IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes) {
+    if (!Ext || Ext->WorkerThreadObj == NULL || NewVolumeBytes < IC_SECTOR_SIZE) return STATUS_SUCCESS;
+    IC_WORKER_CMD cmd;
+    RtlZeroMemory(&cmd, sizeof(cmd));
+    cmd.Type = IC_CMD_RESIZE_VOLUME;
+    cmd.UlonglongArg1 = NewVolumeBytes;
     return IcSubmitWorkerCommandSync(Ext, &cmd);
 }
 

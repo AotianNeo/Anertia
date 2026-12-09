@@ -554,6 +554,148 @@ static void test_hotpack_cold_boot_and_offline_guard(void) {
     free(disk.mem);
 }
 
+/* ==================== Test 7c: Online Volume Resize (Shrink + Extend), Dismount Invalidate & Budget Rebalance ==================== */
+
+static void test_online_resize_invalidate_and_limits(void) {
+    const ic_u64 max_vol_size = 8ULL * 1024 * 1024;
+    const ic_u64 init_vol_size = 4ULL * 1024 * 1024;
+    MOCK_DISK disk = mock_disk_create(max_vol_size);
+    ic_u8 *truth = (ic_u8 *)malloc((size_t)max_vol_size);
+    assert(truth != NULL);
+    memcpy(truth, disk.mem, (size_t)max_vol_size);
+
+    IC_DISK_OPS ops = mock_ops(&disk);
+
+    /* Attach a 1 MiB CoW log near LBA 0 (offset 128 KiB..1152 KiB, safely inside shrunk boundary) */
+    IC_COW_EXTENT cow_ext = { 128ULL * 1024ULL, 1024ULL * 1024ULL };
+    IC_RESULT cerr = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, &cow_ext, 1, 1, &cerr);
+    assert(cow != NULL && cerr == IC_OK);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes = init_vol_size;
+    cfg.max_blocks = 128;
+    cfg.target_blocks = 128;
+    cfg.min_blocks = 32;
+    cfg.defer_write_ms = 15000;
+    cfg.boot_trace_window_ms = 60000;
+
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    /* 1. Populate clean + dirty blocks in head (< 2 MiB), straddling boundary (2 MiB..2 MiB+16 KiB), and tail (> 2 MiB) */
+    const ic_u64 shrink_size = 2ULL * 1024 * 1024 + 8192ULL; /* Halfway through 16 KiB block #128! */
+    ic_u8 w16k[IC_BLOCK_SIZE];
+    ic_u8 r16k[IC_BLOCK_SIZE];
+
+    /* Dirty write in kept head region (offset 0, 16 KiB) */
+    memset(w16k, 0x11, sizeof(w16k));
+    assert(ic_cache_write(c, 0, w16k, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    memcpy(truth + 0, w16k, IC_BLOCK_SIZE);
+
+    /* Commit a tail write into CoW (via app flush) at 3 MiB, PLUS a fresh L1 dirty write at 3.5 MiB */
+    memset(w16k, 0x77, sizeof(w16k));
+    assert(ic_cache_write(c, 3ULL * 1024 * 1024, w16k, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_flush(c, 0, 0) == IC_OK); /* Spills 0 and 3 MiB into CoW! */
+
+    /* Straddling block #128 (2 MiB .. 2 MiB + 16 KiB): write lower 8 KiB (kept) and upper 8 KiB (shrunk away!) */
+    ic_u8 low8k[8192], high8k[8192];
+    memset(low8k, 0x33, sizeof(low8k));
+    memset(high8k, 0x99, sizeof(high8k));
+    assert(ic_cache_write(c, 2ULL * 1024 * 1024, low8k, 8192, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_write(c, 2ULL * 1024 * 1024 + 8192ULL, high8k, 8192, IC_WRITE_FLAG_NONE) == IC_OK);
+    memcpy(truth + 2ULL * 1024 * 1024, low8k, 8192);
+
+    /* Unflushed dirty block in tail (3.5 MiB) + promoted T2 clean reads in tail */
+    memset(w16k, 0xBB, sizeof(w16k));
+    assert(ic_cache_write(c, 3584ULL * 1024ULL, w16k, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    assert(ic_cache_read(c, 3200ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(ic_cache_read(c, 3200ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
+
+    /* Snapshot disk tail bytes >= shrink_size before shrink: shrink MUST NOT write past shrink_size! */
+    ic_u8 *tail_before_shrink = (ic_u8 *)malloc((size_t)(max_vol_size - shrink_size));
+    assert(tail_before_shrink != NULL);
+    memcpy(tail_before_shrink, disk.mem + shrink_size, (size_t)(max_vol_size - shrink_size));
+
+    /* 2. Execute Online Shrink down to 2 MiB + 8 KiB */
+    assert(ic_cache_resize_volume(c, shrink_size) == IC_OK);
+    assert(ic_cache_volume_bytes(c) == shrink_size);
+    /* Verify zero writes occurred at or beyond shrink_size */
+    assert(memcmp(disk.mem + shrink_size, tail_before_shrink, (size_t)(max_vol_size - shrink_size)) == 0);
+    free(tail_before_shrink);
+
+    /* Out-of-bounds I/O at or crossing shrink_size MUST fail cleanly */
+    assert(ic_cache_read(c, shrink_size, r16k, 512) == IC_ERR_OUT_OF_RANGE);
+    assert(ic_cache_write(c, shrink_size - 512ULL, w16k, 1024, IC_WRITE_FLAG_NONE) == IC_ERR_OUT_OF_RANGE);
+
+    /* Kept lower half of straddling block #128 and head block #0 must match truth 100% */
+    ic_u8 check8k[8192];
+    assert(ic_cache_read(c, 2ULL * 1024 * 1024, check8k, 8192) == IC_OK);
+    assert(memcmp(check8k, low8k, 8192) == 0);
+    assert(ic_cache_read(c, 0, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(r16k, truth, IC_BLOCK_SIZE) == 0);
+
+    /* 3. Simulate another partition formatting/modifying [shrink_size .. 8 MiB) on disk, then Online Extend to 8 MiB! */
+    for (ic_u64 i = shrink_size; i < max_vol_size; ++i) {
+        disk.mem[i] = (ic_u8)((i * 29u + 0x5Au) & 0xFFu);
+        truth[i] = disk.mem[i];
+    }
+    assert(ic_cache_resize_volume(c, max_vol_size) == IC_OK);
+    assert(ic_cache_volume_bytes(c) == max_vol_size);
+
+    /* Reading full 16 KiB across former straddling block #128 must merge cached low 8K + fresh disk high 8K! */
+    assert(ic_cache_read(c, 2ULL * 1024 * 1024, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(r16k, truth + 2ULL * 1024 * 1024, IC_BLOCK_SIZE) == 0);
+
+    /* Reading 3 MiB and 3.5 MiB (previously in CoW/L1 before shrink!) must read fresh disk data, NOT stale pre-shrink shadows! */
+    assert(ic_cache_read(c, 3ULL * 1024 * 1024, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(r16k, truth + 3ULL * 1024 * 1024, IC_BLOCK_SIZE) == 0);
+    assert(ic_cache_read(c, 3584ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(r16k, truth + 3584ULL * 1024ULL, IC_BLOCK_SIZE) == 0);
+
+    /* Writing & reading at the newly extended 7.5 MiB tail succeeds 100% */
+    memset(w16k, 0xE7, sizeof(w16k));
+    assert(ic_cache_write(c, 7680ULL * 1024ULL, w16k, IC_BLOCK_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+    memcpy(truth + 7680ULL * 1024ULL, w16k, IC_BLOCK_SIZE);
+    assert(ic_cache_read(c, 7680ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(r16k, w16k, IC_BLOCK_SIZE) == 0);
+
+    /* 4. Multi-Volume Budget Rebalance (ic_cache_set_limits: 128 -> 32 -> 128 blocks) */
+    for (ic_u32 b = 100; b < 190; ++b) {
+        assert(ic_cache_read(c, (ic_u64)b * IC_BLOCK_SIZE, r16k, IC_BLOCK_SIZE) == IC_OK);
+    }
+    IC_STATS st;
+    ic_cache_get_stats(c, &st);
+    assert(st.live_blocks > 32u);
+    assert(ic_cache_set_limits(c, 32u, 32u, 16u) == IC_OK);
+    ic_cache_get_stats(c, &st);
+    assert(st.max_blocks == 32u && st.target_blocks == 32u && st.min_blocks == 16u);
+    assert(st.live_blocks <= 32u);
+    assert(ic_cache_set_limits(c, 128u, 128u, 32u) == IC_OK);
+    ic_cache_get_stats(c, &st);
+    assert(st.max_blocks == 128u && st.target_blocks == 128u && st.min_blocks == 32u);
+
+    /* 5. Dismount / Format Cache Invalidation (ic_cache_invalidate_clean) */
+    assert(ic_cache_invalidate_clean(c) == IC_OK);
+    ic_cache_get_stats(c, &st);
+    assert(st.live_blocks == 0 && st.dirty_blocks == 0);
+    /* Verify dirty 7.5 MiB write was persisted to disk before invalidation */
+    assert(memcmp(disk.mem + 7680ULL * 1024ULL, w16k, IC_BLOCK_SIZE) == 0);
+
+    /* Simulate quick-format writing directly to disk -> subsequent cache read MUST see formatted bytes! */
+    memset(disk.mem + 7680ULL * 1024ULL, 0x4E, IC_BLOCK_SIZE);
+    assert(ic_cache_read(c, 7680ULL * 1024ULL, r16k, IC_BLOCK_SIZE) == IC_OK);
+    assert(r16k[0] == 0x4Eu && r16k[IC_BLOCK_SIZE - 1] == 0x4Eu);
+
+    ic_cache_destroy(c);
+    ic_cow_close(cow, 1);
+    free(truth);
+    free(disk.mem);
+    printf("[PASS] test_online_resize_invalidate_and_limits (shrink+extend straddle, CoW purge, rebalance, dismount invalidate)\n");
+}
+
 /* ==================== Test 8: Realistic 7200 RPM HDD Win11 Workload Benchmark ==================== */
 
 static void run_hdd_benchmark(void) {
@@ -646,6 +788,7 @@ int main(void) {
     test_cow_crash_recovery();
     test_boot_trace_and_prefetch();
     test_hotpack_cold_boot_and_offline_guard();
+    test_online_resize_invalidate_and_limits();
     run_hdd_benchmark();
     printf("\nALL ANERTIA CORE TESTS PASSED!\n");
     return 0;

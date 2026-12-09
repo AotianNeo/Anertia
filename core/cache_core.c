@@ -1139,6 +1139,152 @@ IC_RESULT ic_cache_set_target_blocks(IC_CACHE *c, ic_u32 new_target_blocks) {
     return IC_OK;
 }
 
+static void discard_cached_block(IC_CACHE *c, IC_BLOCK *blk) {
+    if (blk->in_dirty_list) {
+        dirty_list_remove(c, blk);
+    }
+    if (blk->list_id == IC_LIST_T1) {
+        blist_remove(&c->t1, blk);
+    } else if (blk->list_id == IC_LIST_T2) {
+        blist_remove(&c->t2, blk);
+    }
+    block_hash_remove(c, blk);
+    ic_free(blk->data, IC_POOL_TAG_DATA);
+    ic_free(blk, IC_POOL_TAG_META);
+}
+
+static IC_RESULT prune_list_for_shrink(IC_CACHE *c, IC_BLOCK_LIST *lst, ic_u64 new_volume_bytes, int *out_flushed_any) {
+    IC_RESULT first_err = IC_OK;
+    IC_BLOCK *blk = lst->head;
+    while (blk != NULL) {
+        IC_BLOCK *next = blk->lru_next;
+        ic_u64 blk_start = blk->block_idx << IC_BLOCK_SHIFT;
+        if (blk_start >= new_volume_bytes) {
+            discard_cached_block(c, blk);
+        } else if (blk_start + IC_BLOCK_SIZE > new_volume_bytes) {
+            ic_u32 keep_secs = (ic_u32)((new_volume_bytes - blk_start) >> IC_SECTOR_SHIFT);
+            ic_u32 keep_mask = make_sector_mask(0, keep_secs);
+            blk->dirty_mask &= keep_mask;
+            blk->valid_mask &= keep_mask;
+            if (keep_secs < IC_SECTORS_PER_BLOCK) {
+                ic_u32 zero_off = keep_secs << IC_SECTOR_SHIFT;
+                memset(blk->data + zero_off, 0, IC_BLOCK_SIZE - zero_off);
+            }
+            if (blk->dirty_mask != 0) {
+                IC_RESULT fr = flush_single_block_home(c, blk);
+                if (fr != IC_OK && first_err == IC_OK) first_err = fr;
+                if (fr == IC_OK && out_flushed_any != NULL) *out_flushed_any = 1;
+            } else if (blk->in_dirty_list) {
+                dirty_list_remove(c, blk);
+            }
+            if (blk->valid_mask == 0) {
+                discard_cached_block(c, blk);
+            }
+        }
+        blk = next;
+    }
+    return first_err;
+}
+
+static void prune_ghosts_for_shrink(IC_CACHE *c, IC_GHOST_LIST *lst, ic_u64 new_volume_bytes) {
+    IC_GHOST *g = lst->head;
+    while (g != NULL) {
+        IC_GHOST *next = g->lru_next;
+        if ((g->block_idx << IC_BLOCK_SHIFT) >= new_volume_bytes) {
+            ghost_remove(c, g);
+        }
+        g = next;
+    }
+}
+
+IC_RESULT ic_cache_set_limits(IC_CACHE *c, ic_u32 max_blocks, ic_u32 target_blocks, ic_u32 min_blocks) {
+    if (!c || max_blocks == 0) return IC_ERR_INVALID_ARG;
+    if (min_blocks == 0) min_blocks = 1u;
+    if (min_blocks > max_blocks) min_blocks = max_blocks;
+    if (target_blocks < min_blocks) target_blocks = min_blocks;
+    if (target_blocks > max_blocks) target_blocks = max_blocks;
+
+    c->cfg.max_blocks = max_blocks;
+    c->cfg.min_blocks = min_blocks;
+    IC_RESULT r = ic_cache_set_target_blocks(c, target_blocks);
+
+    ic_u32 gcap = c->cfg.target_blocks;
+    if (gcap < 16u) gcap = 16u;
+    if (gcap > 32768u) gcap = 32768u;
+    while (c->b1.count > gcap && c->b1.tail != NULL) ghost_remove(c, c->b1.tail);
+    while (c->b2.count > gcap && c->b2.tail != NULL) ghost_remove(c, c->b2.tail);
+    return r;
+}
+
+IC_RESULT ic_cache_invalidate_clean(IC_CACHE *c) {
+    if (!c) return IC_ERR_INVALID_ARG;
+    if (c->dirty_count > 0 || c->cow != NULL) {
+        IC_RESULT fr = ic_cache_flush(c, 1, 1);
+        if (fr != IC_OK) return fr;
+    }
+    while (c->t1.head != NULL) {
+        discard_cached_block(c, c->t1.head);
+    }
+    while (c->t2.head != NULL) {
+        discard_cached_block(c, c->t2.head);
+    }
+    while (c->b1.tail != NULL) {
+        ghost_remove(c, c->b1.tail);
+    }
+    while (c->b2.tail != NULL) {
+        ghost_remove(c, c->b2.tail);
+    }
+    c->arc_p = c->cfg.target_blocks / 2u;
+    return IC_OK;
+}
+
+IC_RESULT ic_cache_resize_volume(IC_CACHE *c, ic_u64 new_volume_bytes) {
+    if (!c || new_volume_bytes < IC_SECTOR_SIZE) return IC_ERR_INVALID_ARG;
+    if (new_volume_bytes == c->cfg.volume_bytes) return IC_OK;
+
+    if (new_volume_bytes > c->cfg.volume_bytes) {
+        /* Online volume extend: existing valid/dirty sector bitmasks remain valid */
+        c->cfg.volume_bytes = new_volume_bytes;
+        return IC_OK;
+    }
+
+    /* Online volume shrink: purge CoW entries, L1 blocks, partial tail sectors & ghosts >= new_volume_bytes */
+    ic_u64 old_bytes = c->cfg.volume_bytes;
+    if (c->cow != NULL) {
+        ic_u64 inv_off = new_volume_bytes & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+        while (inv_off < old_bytes) {
+            ic_u64 rem64 = old_bytes - inv_off;
+            ic_u32 chunk = (rem64 > 0x40000000ULL) ? 0x40000000u : (ic_u32)rem64;
+            ic_cow_invalidate_range(c->cow, inv_off, chunk);
+            inv_off += chunk;
+        }
+    }
+
+    c->cfg.volume_bytes = new_volume_bytes;
+
+    int flushed_any = 0;
+    IC_RESULT r1 = prune_list_for_shrink(c, &c->t1, new_volume_bytes, &flushed_any);
+    IC_RESULT r2 = prune_list_for_shrink(c, &c->t2, new_volume_bytes, &flushed_any);
+    prune_ghosts_for_shrink(c, &c->b1, new_volume_bytes);
+    prune_ghosts_for_shrink(c, &c->b2, new_volume_bytes);
+
+    if (c->boot_trace != NULL && c->boot_trace_count > 0) {
+        ic_u32 dst = 0;
+        for (ic_u32 i = 0; i < c->boot_trace_count; ++i) {
+            if ((c->boot_trace[i] << IC_BLOCK_SHIFT) + IC_BLOCK_SIZE <= new_volume_bytes) {
+                c->boot_trace[dst++] = c->boot_trace[i];
+            }
+        }
+        c->boot_trace_count = dst;
+    }
+
+    if (flushed_any && c->ops.flush_disk) {
+        IC_RESULT fr = c->ops.flush_disk(c->ops.ctx);
+        if (fr != IC_OK && r1 == IC_OK && r2 == IC_OK) return fr;
+    }
+    return (r1 != IC_OK) ? r1 : r2;
+}
+
 IC_RESULT ic_cache_on_low_memory(IC_CACHE *c) {
     if (!c) return IC_ERR_INVALID_ARG;
     /* Cut current target in half immediately down to min_blocks floor! */

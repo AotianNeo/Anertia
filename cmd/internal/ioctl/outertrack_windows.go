@@ -232,10 +232,12 @@ func EnsureContiguousOuterTrack(driveLetter string, filePath string, maxSplits i
 	}
 	metrics := ComputeOuterTrackMetrics(filePath, curExtents, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
 
-	// Primary goal: single-extent contiguity! Skip 256 MiB relocation I/O when already 1 contiguous extent
+	// Primary goal: single-extent contiguity in the outer half (<= 50%) of the volume!
+	// Skip 256 MiB relocation I/O when already 1 contiguous extent in the outer half (also ensures
+	// MARK_HANDLE_PROTECT_CLUSTERS never pins clusters near the volume tail during online diskpart shrink!),
 	// unless --force-outer was explicitly requested.
-	if !forceOuter && len(curExtents) == 1 {
-		metrics.RelocateNote = "already 1 contiguous extent (fast-path)"
+	if !forceOuter && len(curExtents) == 1 && (metrics.VolumeBytes == 0 || metrics.OuterZonePct <= 50.0) {
+		metrics.RelocateNote = "already 1 contiguous extent in outer zone (fast-path)"
 		return metrics, nil
 	}
 

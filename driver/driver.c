@@ -185,11 +185,50 @@ static NTSTATUS AnertiaDispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP I
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
 
-    /* Flush all dirty writes cleanly before volume lock / dismount / offline! */
-    if ((code == IOCTL_VOLUME_OFFLINE || code == FSCTL_LOCK_VOLUME || code == FSCTL_DISMOUNT_VOLUME) &&
-        KeGetCurrentIrql() == PASSIVE_LEVEL &&
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
         InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
-        (void)IcFlushVolumeSync(ext, TRUE);
+        /* 1. Dismount / Lock / Offline / Format: flush dirty + destage CoW + invalidate clean blocks! */
+        if (code == IOCTL_VOLUME_OFFLINE || code == FSCTL_LOCK_VOLUME || code == FSCTL_DISMOUNT_VOLUME) {
+            (void)IcFlushAndInvalidateVolumeSync(ext);
+        }
+
+        /* 2. Partition grow / shrink: flush dirty first, forward synchronously, then sync new length */
+        if (code == IOCTL_DISK_GROW_PARTITION) {
+            (void)IcFlushVolumeSync(ext, TRUE);
+            NTSTATUS st = IcForwardIrpSync(ext->LowerDeviceObject, Irp);
+            if (NT_SUCCESS(st)) {
+                GET_LENGTH_INFORMATION lenInfo;
+                RtlZeroMemory(&lenInfo, sizeof(lenInfo));
+                ULONG_PTR ret = 0;
+                if (NT_SUCCESS(IcSendSyncIoctl(ext->LowerDeviceObject, IOCTL_DISK_GET_LENGTH_INFO,
+                                               NULL, 0, &lenInfo, sizeof(lenInfo), &ret)) &&
+                    lenInfo.Length.QuadPart > 0) {
+                    (void)IcResizeVolumeSync(ext, (ULONGLONG)lenInfo.Length.QuadPart);
+                }
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+        }
+
+        /* 3. Intercept IOCTL_DISK_GET_LENGTH_INFO so online shrinks via \Device\VolMgrControl
+         *    immediately purge out-of-range tail blocks & update ext->VolumeBytes! */
+        if (code == IOCTL_DISK_GET_LENGTH_INFO) {
+            NTSTATUS st = IcForwardIrpSync(ext->LowerDeviceObject, Irp);
+            if (NT_SUCCESS(st) &&
+                Irp->IoStatus.Information >= sizeof(GET_LENGTH_INFORMATION) &&
+                Irp->AssociatedIrp.SystemBuffer != NULL) {
+                const GET_LENGTH_INFORMATION *li =
+                    (const GET_LENGTH_INFORMATION *)Irp->AssociatedIrp.SystemBuffer;
+                if (li->Length.QuadPart > 0 &&
+                    (ULONGLONG)li->Length.QuadPart != ext->VolumeBytes) {
+                    (void)IcResizeVolumeSync(ext, (ULONGLONG)li->Length.QuadPart);
+                }
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            IoReleaseRemoveLock(&ext->RemoveLock, Irp);
+            return st;
+        }
     }
 
     NTSTATUS st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
@@ -226,6 +265,13 @@ static NTSTATUS AnertiaHandleUsageNotification(IC_VOLUME_EXT *Ext, PIRP Irp) {
         if (Ext->PagingCount == 0 && Ext->HibernationCount == 0 && Ext->DumpCount == 0 &&
             (Ext->LowerDeviceObject->Flags & DO_POWER_PAGABLE)) {
             Ext->Self->Flags |= DO_POWER_PAGABLE;
+        }
+
+        /* Early boot convergence: IopMarkBootPartition sets DO_SYSTEM_BOOT_PARTITION & \SystemRoot
+         * right before pagefile/dump usage notifications arrive at PASSIVE_LEVEL! */
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
+            IcTryResolveAndActivateSystemVolumes();
         }
     } else if (clearedPageable) {
         Ext->Self->Flags |= DO_POWER_PAGABLE;
@@ -389,7 +435,9 @@ static void AnertiaDriverUnload(PDRIVER_OBJECT DriverObject) {
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     RtlZeroMemory(&g_Ic, sizeof(g_Ic));
     g_Ic.DriverObject = DriverObject;
+    g_Ic.SystemDiskNumber = -1;
     ExInitializeFastMutex(&g_Ic.VolumeListLock);
+    KeInitializeMutex(&g_Ic.ProbeMutex, 0);
 
     if (RegistryPath != NULL && RegistryPath->Length > 0) {
         g_Ic.RegistryPath.Buffer = (PWCH)ic_alloc_zero(RegistryPath->Length + sizeof(WCHAR), IC_DRV_POOL_TAG);

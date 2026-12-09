@@ -203,6 +203,9 @@ func runCmd(name string, args ...string) (string, error) {
 func configureSystemHive(hivePrefix string, controlSet string, opts InjectOptions, add bool) ([]string, error) {
 	csBase := hivePrefix + `\` + controlSet
 
+	// Clean up any stale typo class key if present from an older pre-v1.0.1 build
+	regDeleteTree(hkeyLocalMachine, csBase+`\Control\Class\{71A27CDD-812A-11D0-BEC7-08002B2EF92F}`)
+
 	// 1. Update Volume Class UpperFilters safely preserving volsnap, fvevol, rdyboost, etc.
 	classPath := csBase + `\Control\Class\` + VolumeClassGUID
 	hClass, err := regCreateKey(hkeyLocalMachine, classPath)
@@ -252,6 +255,13 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		_ = regSetDword(hParam, "HonorAppFlush", 0)
 		if opts.ForceAllDisks {
 			_ = regSetDword(hParam, "ForceEnableOnAllDisks", 1)
+		} else {
+			_ = regSetDword(hParam, "ForceEnableOnAllDisks", 0)
+		}
+		if opts.CacheNonSystemDisks {
+			_ = regSetDword(hParam, "CacheNonSystemDisks", 1)
+		} else {
+			_ = regSetDword(hParam, "CacheNonSystemDisks", 0)
 		}
 		regCloseKey(hParam)
 	}

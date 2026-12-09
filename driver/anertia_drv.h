@@ -18,6 +18,16 @@
 #define FSCTL_DISMOUNT_VOLUME CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 8, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif
 
+/* Declared in <ntifs.h> and exported by ntoskrnl.exe across Win10/Win11 x64 & ARM64 */
+NTKERNELAPI
+NTSTATUS
+ObQueryNameString(
+    _In_ PVOID Object,
+    _Out_writes_bytes_opt_(Length) POBJECT_NAME_INFORMATION ObjectNameInfo,
+    _In_ ULONG Length,
+    _Out_ PULONG ReturnLength
+);
+
 #include "../shared/anertia_ioctl.h"
 #include "../core/cache_core.h"
 #include "../core/cow_log.h"
@@ -51,7 +61,10 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_ATTACH_COW,
     IC_CMD_DETACH_COW,
     IC_CMD_HOTPACK_SAVE,
-    IC_CMD_HOTPACK_LOAD
+    IC_CMD_HOTPACK_LOAD,
+    IC_CMD_FLUSH_AND_INVALIDATE,
+    IC_CMD_RESIZE_VOLUME,
+    IC_CMD_REBALANCE_BUDGET
 } IC_CMD_TYPE;
 
 typedef struct _IC_WORKER_CMD {
@@ -64,6 +77,7 @@ typedef struct _IC_WORKER_CMD {
     BOOLEAN     BoolArg1;
     BOOLEAN     BoolArg2;
     ULONG       UlongArg1;
+    ULONGLONG   UlonglongArg1;
     PVOID       InPtr;
     PVOID       OutPtr;
     PVOID       PtrArg1;
@@ -96,8 +110,12 @@ typedef struct _IC_VOLUME_EXT {
     ULONGLONG       VolumeBytes;
 
     /* Probe & state flags */
+    BOOLEAN         Probed;
+    BOOLEAN         IsSystemBoot;
+    BOOLEAN         SingleDiskExtent;
     BOOLEAN         IsRotationalHdd;
     BOOLEAN         IsRemovable;
+    BOOLEAN         UserCustomMaxRam;
     volatile LONG   CachingActive;      /* 1 = intercepted by worker thread, 0 = direct pass-through */
     volatile LONG   Paused;             /* 1 = user paused */
     volatile LONG   LowMemShrunk;       /* 1 = shrunk under memory pressure */
@@ -144,7 +162,10 @@ typedef struct _IC_GLOBALS {
     ULONG           RegMaxRamMb;
     ULONG           RegMinRamMb;
     ULONG           RegHonorAppFlush;
-    ULONG           RegForceAllDisks;   /* Optional debug/VM override: cache even non-rotational disks */
+    ULONG           RegForceAllDisks;        /* Debug/VM override: bypass !IsRotationalHdd SSD check only */
+    ULONG           RegCacheNonSystemDisks;  /* 0 (default) = cache ONLY partitions on SystemDiskNumber */
+    volatile LONG   SystemDiskNumber;        /* Physical DiskNumber hosting \SystemRoot (-1 until resolved) */
+    KMUTEX          ProbeMutex;              /* Serializes PASSIVE_LEVEL volume activation & system-disk discovery */
 
     FAST_MUTEX      VolumeListLock;
     IC_VOLUME_EXT  *Volumes[IC_MAX_VOLUMES];
@@ -165,6 +186,8 @@ extern IC_GLOBALS g_Ic;
 ULONGLONG IcQueryTotalPhysicalRamBytes(void);
 void      IcLoadRegistryParameters(PUNICODE_STRING RegistryPath);
 NTSTATUS  IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext);
+void      IcTryResolveAndActivateSystemVolumes(void);
+void      IcRebalanceActiveVolumeBudgets(void);
 void      IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty);
 NTSTATUS  IcSendSyncIoctl(
     PDEVICE_OBJECT TargetDevice,
@@ -180,6 +203,8 @@ NTSTATUS  IcSendSyncIoctl(
 NTSTATUS  IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS  IcSubmitWorkerCommandSync(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd);
 NTSTATUS  IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow);
+NTSTATUS  IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext);
+NTSTATUS  IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes);
 void      IcFlushAllVolumesSync(BOOLEAN DestageCow);
 void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
 NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);

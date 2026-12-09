@@ -87,6 +87,8 @@ typedef int64_t  ic_i64;
 #define IC_VOL_FLAG_HAS_PAGING       (1u << 7)  /* Volume hosts Windows pagefile/hiber/dump */
 #define IC_VOL_FLAG_HONOR_APP_FLUSH  (1u << 8)  /* Strict flush barrier mode */
 #define IC_VOL_FLAG_COW_PINNED       (1u << 9)  /* CoW backing file clusters pinned in kernel */
+#define IC_VOL_FLAG_SYSTEM_BOOT      (1u << 10) /* Windows \SystemRoot boot partition (C:) */
+#define IC_VOL_FLAG_SYSTEM_DISK      (1u << 11) /* Partition resides on the system physical disk */
 
 #define IC_MAX_VOLUMES               16u
 #define IC_MAX_COW_EXTENTS           64u

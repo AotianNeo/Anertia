@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	VolumeClassGUID  = `{71A27CDD-812A-11D0-BEC7-08002B2EF92F}`
+	VolumeClassGUID  = `{71A27CDD-812A-11D0-BEC7-08002BE2092F}`
 	DriverService    = "Anertia"
 	UserService      = "AnertiaSvc"
 	DriverFileName   = "anertia.sys"
@@ -30,9 +30,10 @@ type InjectOptions struct {
 	SkipBCD          bool   // Skip bcdedit testsigning enable (set true if commercially EV/WHQL signed)
 	SkipService      bool   // Only inject boot-start kernel driver without companion HotPack/CoW service
 	SkipDism         bool   // Skip DISM /Add-Driver step and use direct offline hive registration only
-	DeferWriteMs     uint32 // Default 15000 ms
-	ForceAllDisks    bool   // Debug/VM flag: accelerate even non-rotational virtual disks
-	DisableTestSign  bool   // Used by Uninject: also turn off testsigning in BCD
+	DeferWriteMs        uint32 // Default 15000 ms
+	ForceAllDisks       bool   // Debug/VM flag: accelerate even non-rotational virtual disks on the system disk
+	CacheNonSystemDisks bool   // Default false (0): strictly cache only partitions on SystemDiskNumber
+	DisableTestSign     bool   // Used by Uninject: also turn off testsigning in BCD
 }
 
 type InjectReport struct {

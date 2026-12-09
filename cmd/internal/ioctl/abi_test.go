@@ -36,6 +36,12 @@ func TestIoctlCodesAndABISizes(t *testing.T) {
 	if VolFlagCowPinned != (1 << 9) {
 		t.Fatalf("VolFlagCowPinned = 0x%x, want 0x%x", VolFlagCowPinned, 1<<9)
 	}
+	if VolFlagSystemBoot != (1 << 10) {
+		t.Fatalf("VolFlagSystemBoot = 0x%x, want 0x%x", VolFlagSystemBoot, 1<<10)
+	}
+	if VolFlagSystemDisk != (1 << 11) {
+		t.Fatalf("VolFlagSystemDisk = 0x%x, want 0x%x", VolFlagSystemDisk, 1<<11)
+	}
 	if CowAttachAutoDetachOnClose != (1 << 0) {
 		t.Fatalf("CowAttachAutoDetachOnClose = 0x%x, want 0x1", CowAttachAutoDetachOnClose)
 	}

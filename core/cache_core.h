@@ -106,11 +106,16 @@ IC_RESULT ic_cache_flush(IC_CACHE *c, int strict_barrier, int destage_cow);
  * and destages CoW log during idle. Yields immediately if foreground reads arrive. */
 IC_RESULT ic_cache_background_tick(IC_CACHE *c, ic_u32 max_blocks_to_flush);
 
-/* Elastic RAM control (called by LowMemoryCondition watcher or policy IOCTL) */
+/* Elastic RAM control (called by LowMemoryCondition watcher, multi-volume rebalancer, or policy IOCTL) */
 IC_RESULT ic_cache_set_target_blocks(IC_CACHE *c, ic_u32 new_target_blocks);
+IC_RESULT ic_cache_set_limits(IC_CACHE *c, ic_u32 max_blocks, ic_u32 target_blocks, ic_u32 min_blocks);
 IC_RESULT ic_cache_on_low_memory(IC_CACHE *c);
 IC_RESULT ic_cache_on_memory_recovered(IC_CACHE *c);
 void      ic_cache_update_defer_ms(IC_CACHE *c, ic_u32 defer_write_ms, ic_u32 honor_app_flush);
+
+/* Runtime online volume extend/shrink & dismount/format cache invalidation */
+IC_RESULT ic_cache_resize_volume(IC_CACHE *c, ic_u64 new_volume_bytes);
+IC_RESULT ic_cache_invalidate_clean(IC_CACHE *c);
 
 /* Boot hotset trace & sequential pre-warming */
 ic_u32    ic_cache_copy_boot_trace(const IC_CACHE *c, ic_u64 *out_blocks, ic_u32 max_entries);

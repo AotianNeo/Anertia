@@ -8,10 +8,26 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestVolumeClassGUIDMatchesWindowsAndINF(t *testing.T) {
+	const wantGUID = `{71A27CDD-812A-11D0-BEC7-08002BE2092F}`
+	if VolumeClassGUID != wantGUID {
+		t.Fatalf("VolumeClassGUID = %q, want %q (GUID_DEVCLASS_VOLUME)", VolumeClassGUID, wantGUID)
+	}
+	infPath := filepath.Join("..", "..", "..", "driver", "anertia.inf")
+	if raw, err := os.ReadFile(infPath); err == nil {
+		if !strings.Contains(strings.ToUpper(string(raw)), strings.ToUpper(VolumeClassGUID)) {
+			t.Fatalf("driver/anertia.inf does not contain ClassGuid %s", VolumeClassGUID)
+		}
+	}
+}
 
 func TestMergeUpperFilters(t *testing.T) {
 	got := MergeUpperFilters([]string{"volsnap", "rdyboost"}, "Anertia", true)
