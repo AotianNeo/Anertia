@@ -72,7 +72,7 @@
 
 Measured by running the real Anertia engine against our open-source **1 TB 7200-RPM SATA HDD physics model** (`make bench-physics`):
 
-| Windows 11 Workload | Raw 7200-RPM HDD | Anertia v1.1.0 | Platter Seeks | Speedup |
+| Windows 11 Workload | Raw 7200-RPM HDD | Anertia v1.1.1 | Platter Seeks | Speedup |
 |---|---:|---:|---:|---:|
 | **Cold Boot** (96 MiB scattered across 80 GiB) | `48.48 s` | **`0.88 s`** | `6,144` -> **`4`** (`-99.9%`) | **`55.3x`** |
 | **Desktop 4K Write + Sync Storm** (10k writes + 500 flushes) | `89.10 s` | **`3.37 s`** | `10,000` -> **`0`** (`-100%`) | **`26.4x`** |

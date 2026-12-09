@@ -426,9 +426,15 @@ build_one_arch() {
 
     local unsigned_setup="${obj_dir}/Anertia-Setup-${arch}.unsigned.exe"
     local signed_setup="${dist_dir}/Anertia-Setup-${arch}.exe"
+    local zig_target="x86_64-windows-gnu"
+    if [ "${go_arch}" = "arm64" ]; then
+      zig_target="aarch64-windows-gnu"
+    fi
     (
       cd "${ROOT_DIR}/cmd"
-      CGO_ENABLED=0 GOOS=windows GOARCH="${go_arch}" \
+      CGO_ENABLED=1 GOOS=windows GOARCH="${go_arch}" \
+        CC="zig cc -target ${zig_target}" \
+        CXX="zig c++ -target ${zig_target}" \
         go build -trimpath -ldflags="-H=windowsgui -s -w" -o "${unsigned_setup}" ./anertia-gui
     )
     clean_gui_payload
@@ -436,7 +442,7 @@ build_one_arch() {
     "${OSSLSIGNCODE}" sign \
       -pkcs12 "${CERT_PFX}" \
       -pass "${PFX_PASS}" \
-      -n "Anertia Zero-Inertia Kernel Engine Setup v1.1.0" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.1.1" \
       -h sha256 \
       -in "${unsigned_setup}" \
       -out "${signed_setup}" >/dev/null

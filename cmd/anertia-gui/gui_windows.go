@@ -20,7 +20,7 @@ import (
 	"github.com/AotianNeo/Anertia/internal/peinject"
 )
 
-const appVersion = "1.1.0"
+const appVersion = "1.1.1"
 
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
@@ -37,6 +37,7 @@ var (
 	procGlobalAlloc              = modkernel32.NewProc("GlobalAlloc")
 	procGlobalLock               = modkernel32.NewProc("GlobalLock")
 	procGlobalUnlock             = modkernel32.NewProc("GlobalUnlock")
+	procRtlMoveMemory            = modkernel32.NewProc("RtlMoveMemory")
 
 	procRegisterClassExW          = moduser32.NewProc("RegisterClassExW")
 	procCreateWindowExW           = moduser32.NewProc("CreateWindowExW")
@@ -714,8 +715,9 @@ func copyTextToClipboard(hwnd uintptr, text string) {
 	if ptr == 0 {
 		return
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
-	copy(dst, u16)
+	if len(u16) > 0 {
+		procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), nbytes)
+	}
 	procGlobalUnlock.Call(hMem)
 
 	if ok, _, _ := procOpenClipboard.Call(hwnd); ok != 0 {

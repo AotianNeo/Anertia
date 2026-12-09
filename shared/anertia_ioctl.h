@@ -38,7 +38,7 @@ typedef int64_t  ic_i64;
 #define ANERTIA_ABI_VERSION          1u
 #define ANERTIA_VERSION_MAJOR        1u
 #define ANERTIA_VERSION_MINOR        1u
-#define ANERTIA_VERSION_PATCH        0u
+#define ANERTIA_VERSION_PATCH        1u
 
 #define ANERTIA_DEVICE_TYPE          0x8055u
 #define ANERTIA_NT_DEVICE_NAME       L"\\Device\\AnertiaCtl"
