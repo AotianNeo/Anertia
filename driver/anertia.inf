@@ -1,6 +1,6 @@
 ;
-; Anertia — Automatic Mechanical HDD Accelerator (Boot-Start Volume Upper Filter)
-; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-25H2) x64
+; Anertia -- Automatic Mechanical HDD Accelerator (Boot-Start Volume Upper Filter)
+; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-26H1) x64 & ARM64
 ; Supports WinPE offline injection via DISM /Image:C:\ /Add-Driver /ForceUnsigned
 ;
 
@@ -24,9 +24,12 @@ Anertia_CopyFiles  = 12
 anertia.sys = 1,,
 
 [Manufacturer]
-%ManufacturerName% = Anertia_Models,NTamd64
+%ManufacturerName% = Anertia_Models,NTamd64,NTARM64
 
 [Anertia_Models.NTamd64]
+%Anertia.DeviceDesc% = Anertia_Install, STORAGE\Volume
+
+[Anertia_Models.NTARM64]
 %Anertia.DeviceDesc% = Anertia_Install, STORAGE\Volume
 
 [Anertia_Install.NT]

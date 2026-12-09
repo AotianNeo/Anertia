@@ -44,6 +44,9 @@ const (
 	VolFlagBootTracing    = uint32(1 << 6)
 	VolFlagHasPaging      = uint32(1 << 7)
 	VolFlagHonorAppFlush  = uint32(1 << 8)
+	VolFlagCowPinned      = uint32(1 << 9)
+
+	CowAttachAutoDetachOnClose = uint32(1 << 0)
 
 	PolicySetPaused        = uint32(1 << 0)
 	PolicySetDeferMs       = uint32(1 << 1)
@@ -144,11 +147,12 @@ type CowExtent struct {
 }
 
 type CowAttachRequest struct {
-	VolumeID    uint32
-	ExtentCount uint32
-	FormatFresh uint32
-	Reserved    uint32
-	Extents     [MaxCowExtents]CowExtent
+	VolumeID          uint32
+	ExtentCount       uint32
+	FormatFresh       uint32
+	Flags             uint32
+	BackingFileHandle uint64
+	Extents           [MaxCowExtents]CowExtent
 }
 
 type CowDetachRequest struct {
@@ -182,8 +186,8 @@ var (
 	_ [unsafe.Sizeof(PolicyRequest{}) - 32]byte
 	_ [16 - unsafe.Sizeof(CowExtent{})]byte
 	_ [unsafe.Sizeof(CowExtent{}) - 16]byte
-	_ [1040 - unsafe.Sizeof(CowAttachRequest{})]byte
-	_ [unsafe.Sizeof(CowAttachRequest{}) - 1040]byte
+	_ [1048 - unsafe.Sizeof(CowAttachRequest{})]byte
+	_ [unsafe.Sizeof(CowAttachRequest{}) - 1048]byte
 	_ [1072 - unsafe.Sizeof(HotPackRequest{})]byte
 	_ [unsafe.Sizeof(HotPackRequest{}) - 1072]byte
 	_ [16 - unsafe.Sizeof(HotPackResponse{})]byte

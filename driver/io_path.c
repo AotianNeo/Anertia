@@ -318,6 +318,10 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                 ic_cow_close(Ext->CowLog, 1);
                 Ext->CowLog = NULL;
             }
+            /* Release any previous owner & return old backing FILE_OBJECT for caller PASSIVE_LEVEL deref AFTER closing old CowLog */
+            InterlockedExchangePointer((PVOID volatile *)&Ext->CowOwnerCtrlFileObj, NULL);
+            Cmd->OutPtr = InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL);
+
             IC_RESULT cerr = IC_OK;
             IC_COW_LOG *cow = ic_cow_open(&Ext->DiskOps, req->extents, req->extent_count,
                                           req->format_fresh ? 1 : 0, &cerr);
@@ -326,18 +330,26 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             } else {
                 Ext->CowLog = cow;
                 ic_cache_set_cow_log(Ext->Cache, cow);
+                InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, Cmd->PtrArg1);
+                InterlockedExchangePointer((PVOID volatile *)&Ext->CowOwnerCtrlFileObj, Cmd->PtrArg2);
                 st = STATUS_SUCCESS;
             }
             break;
         }
 
         case IC_CMD_DETACH_COW: {
+            if (Cmd->PtrArg1 != NULL && Ext->CowOwnerCtrlFileObj != (PFILE_OBJECT)Cmd->PtrArg1) {
+                /* Conditional cleanup detach: another handle (or explicit detach) already owns/cleared CoW */
+                break;
+            }
             if (Ext->CowLog != NULL) {
                 if (Cmd->BoolArg1) (void)ic_cache_flush(Ext->Cache, 1, 1);
                 ic_cache_set_cow_log(Ext->Cache, NULL);
                 ic_cow_close(Ext->CowLog, Cmd->BoolArg1 ? 1 : 0);
                 Ext->CowLog = NULL;
             }
+            InterlockedExchangePointer((PVOID volatile *)&Ext->CowOwnerCtrlFileObj, NULL);
+            Cmd->OutPtr = InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL);
             break;
         }
 
@@ -518,6 +530,39 @@ void IcFlushAllVolumesSync(BOOLEAN DestageCow) {
 
     for (ULONG i = 0; i < n; ++i) {
         (void)IcFlushVolumeSync(snapshot[i], DestageCow);
+        IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
+    }
+}
+
+void IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj) {
+    if (CtrlFileObj == NULL) return;
+
+    IC_VOLUME_EXT *snapshot[IC_MAX_VOLUMES];
+    ULONG n = 0;
+
+    ExAcquireFastMutex(&g_Ic.VolumeListLock);
+    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
+        IC_VOLUME_EXT *v = g_Ic.Volumes[i];
+        if (v != NULL &&
+            InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0 &&
+            InterlockedCompareExchangePointer((PVOID volatile *)&v->CowOwnerCtrlFileObj, NULL, NULL) == CtrlFileObj) {
+            if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, (PVOID)snapshot))) {
+                snapshot[n++] = v;
+            }
+        }
+    }
+    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+
+    for (ULONG i = 0; i < n; ++i) {
+        IC_WORKER_CMD cmd;
+        RtlZeroMemory(&cmd, sizeof(cmd));
+        cmd.Type = IC_CMD_DETACH_COW;
+        cmd.BoolArg1 = TRUE;        /* Flush L1 + destage all CoW entries to home LBAs before closing */
+        cmd.PtrArg1  = CtrlFileObj; /* Detach only if CtrlFileObj is still the registered owner */
+        (void)IcSubmitWorkerCommandSync(snapshot[i], &cmd);
+        if (cmd.OutPtr != NULL) {
+            ObDereferenceObject(cmd.OutPtr);
+        }
         IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
     }
 }

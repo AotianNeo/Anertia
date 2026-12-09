@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache: false
 
       - name: Compile & Run C11 Core + CoW + HotPack ASan/UBSan Suite
         run: |
@@ -25,12 +26,13 @@ jobs:
             -o /tmp/test_anertia
           /tmp/test_anertia
 
-      - name: Run Go Unit Tests & Cross-Compile Check
+      - name: Run Go Unit Tests & Cross-Compile Check (amd64 + arm64)
         working-directory: cmd
         run: |
           go vet ./...
           go test -race -count=1 ./...
           GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
 
       - name: Verify Pure-English README.md
         run: |
@@ -46,7 +48,7 @@ jobs:
           PY
 
   build-wdk-windows:
-    name: Build Real WDK x64 Kernel Driver & WinPE Package
+    name: Build Real WDK x64 & ARM64 Kernel Drivers & WinPE Packages
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,62 +56,148 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache: false
 
       - uses: NuGet/setup-nuget@v2
 
-      - name: Restore Official Microsoft.Windows.WDK.x64 NuGet
+      - name: Ensure Visual Studio ARM64 C++ Build Tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio installation not found" }
+          $toolsRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          $arm64Cl = Get-ChildItem $toolsRoot -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "bin\Hostx64\arm64\cl.exe" } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -First 1
+          if ($arm64Cl) {
+              Write-Host "MSVC ARM64 cross-compiler already preinstalled: $arm64Cl"
+          } else {
+              $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+              Write-Host "Installing Microsoft.VisualStudio.Component.VC.Tools.ARM64 into $vsPath ..."
+              $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                  "modify",
+                  "--installPath", "`"$vsPath`"",
+                  "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+                  "--quiet", "--norestart", "--nocache"
+              ) -Wait -PassThru
+              if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+                  throw "vs_installer.exe failed with exit code $($proc.ExitCode)"
+              }
+          }
+
+      - name: Restore Official Microsoft.Windows.WDK & SDK NuGet (x64 + ARM64)
         shell: pwsh
         run: |
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.WDK.arm64 -OutputDirectory packages -NonInteractive
           nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -OutputDirectory packages -NonInteractive
 
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -OutDir dist\package -WdkPackagesDir packages -DriverVersion 1.0.0.0
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.0.0.0
 
-      - name: Verify Win10/11 Kernel Imports & Digital Signature
+      - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK ARM64)
         shell: pwsh
         run: |
-          $sys = "dist\package\anertia.sys"
-          $cat = "dist\package\anertia.cat"
-          if (-not (Test-Path $sys) -or -not (Test-Path $cat)) { throw "Missing signed driver output!" }
-          $sigSys = Get-AuthenticodeSignature $sys
-          $sigCat = Get-AuthenticodeSignature $cat
-          Write-Host "anertia.sys Signature Status : $($sigSys.Status) ($($sigSys.SignerCertificate.Subject))"
-          Write-Host "anertia.cat Signature Status : $($sigCat.Status) ($($sigCat.SignerCertificate.Subject))"
-          if (-not $sigSys.SignerCertificate -or -not $sigCat.SignerCertificate) {
-              throw "Driver or catalog is not signed!"
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.0.0.0
+
+      - name: Verify PE Headers (x64 & ARM64) & Digital Signatures
+        shell: pwsh
+        run: |
+          $targets = @(
+              @{ Arch = "x64";   Dir = "dist\package-x64";   ExpectedMachine = 0x8664 },
+              @{ Arch = "arm64"; Dir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+          )
+          foreach ($t in $targets) {
+              $sys = Join-Path $t.Dir "anertia.sys"
+              $cat = Join-Path $t.Dir "anertia.cat"
+              if (-not (Test-Path $sys) -or -not (Test-Path $cat)) {
+                  throw "Missing signed $($t.Arch) driver output in $($t.Dir)!"
+              }
+              $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $sys).Path)
+              $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+              $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+              $optOff = $peOff + 24
+              $magic = [BitConverter]::ToUInt16($bytes, $optOff)
+              $subsys = [BitConverter]::ToUInt16($bytes, $optOff + 68)
+              $dllChar = [BitConverter]::ToUInt16($bytes, $optOff + 70)
+              $forceIntegrity = (($dllChar -band 0x0080) -ne 0)
+
+              Write-Host ("[{0}] PE Machine=0x{1:X4} Magic=0x{2:X4} Subsystem={3} FORCE_INTEGRITY={4}" -f $t.Arch, $machine, $magic, $subsys, $forceIntegrity)
+              if ($machine -ne $t.ExpectedMachine) {
+                  throw ("[{0}] Unexpected PE Machine 0x{1:X4} (expected 0x{2:X4})" -f $t.Arch, $machine, $t.ExpectedMachine)
+              }
+              if ($magic -ne 0x020B -or $subsys -ne 1 -or (-not $forceIntegrity)) {
+                  throw ("[{0}] Invalid kernel PE header (Magic=0x{1:X4}, Subsystem={2}, FORCE_INTEGRITY={3})" -f $t.Arch, $magic, $subsys, $forceIntegrity)
+              }
+
+              $sigSys = Get-AuthenticodeSignature $sys
+              $sigCat = Get-AuthenticodeSignature $cat
+              Write-Host "[$($t.Arch)] anertia.sys Signature : $($sigSys.Status) ($($sigSys.SignerCertificate.Subject))"
+              Write-Host "[$($t.Arch)] anertia.cat Signature : $($sigCat.Status) ($($sigCat.SignerCertificate.Subject))"
+              if (-not $sigSys.SignerCertificate -or -not $sigCat.SignerCertificate) {
+                  throw "[$($t.Arch)] Driver or catalog is not signed!"
+              }
           }
 
-      - name: Build Go CLI (anertia-ctl.exe) & SCM Service (anertia-svc.exe)
+      - name: Build Go CLI (anertia-ctl.exe) & SCM Service (anertia-svc.exe) for x64 & ARM64
         shell: pwsh
         run: |
           Push-Location cmd
           $env:GOOS = "windows"
+
           $env:GOARCH = "amd64"
           go test -count=1 ./...
-          go build -ldflags="-s -w" -o ..\dist\package\anertia-ctl.exe .\anertia-ctl
-          go build -ldflags="-s -w" -o ..\dist\package\anertia-svc.exe .\anertia-svc
+          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
+          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
+
+          $env:GOARCH = "arm64"
+          go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-ctl.exe .\anertia-ctl
+          go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
+
           Pop-Location
 
-      - name: Assemble Ready-to-Use WinPE / Windows Bundle
+      - name: Assemble Ready-to-Use WinPE / Windows Bundles (x64 & ARM64)
         shell: pwsh
         run: |
-          Copy-Item scripts\*.cmd dist\package\
-          Copy-Item README.md, README.zh-CN.md, LICENSE dist\package\
-          Get-ChildItem dist\package | Format-Table Name, Length
-          Compress-Archive -Path dist\package\* -DestinationPath dist\Anertia-win64-pe.zip -Force
+          foreach ($dir in @("dist\package-x64", "dist\package-arm64")) {
+              Copy-Item scripts\*.cmd $dir\
+              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\
+              Write-Host "=== Contents of $dir ==="
+              Get-ChildItem $dir | Format-Table Name, Length
+          }
+          Compress-Archive -Path dist\package-x64\* -DestinationPath dist\Anertia-win64-pe.zip -Force
+          Compress-Archive -Path dist\package-arm64\* -DestinationPath dist\Anertia-win-arm64-pe.zip -Force
 
-      - name: Upload Signed Driver & WinPE Bundle Artifact
+      - name: Upload Signed x64 Driver & WinPE Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Anertia-win64-pe
           path: |
             dist/Anertia-win64-pe.zip
-            dist/package/anertia.sys
-            dist/package/anertia.inf
-            dist/package/anertia.cat
-            dist/package/AnertiaTest.cer
-            dist/package/anertia-ctl.exe
-            dist/package/anertia-svc.exe
+            dist/package-x64/anertia.sys
+            dist/package-x64/anertia.inf
+            dist/package-x64/anertia.cat
+            dist/package-x64/AnertiaTest.cer
+            dist/package-x64/anertia-ctl.exe
+            dist/package-x64/anertia-svc.exe
+            dist/package-x64/*.cmd
+
+      - name: Upload Signed ARM64 Driver & WinPE Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anertia-win-arm64-pe
+          path: |
+            dist/Anertia-win-arm64-pe.zip
+            dist/package-arm64/anertia.sys
+            dist/package-arm64/anertia.inf
+            dist/package-arm64/anertia.cat
+            dist/package-arm64/AnertiaTest.cer
+            dist/package-arm64/anertia-ctl.exe
+            dist/package-arm64/anertia-svc.exe
+            dist/package-arm64/*.cmd

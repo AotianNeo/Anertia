@@ -12,7 +12,10 @@ type VolumeDiskInfo struct {
 	DriveLetter     string
 	DiskNumber      uint32
 	PartitionNumber uint32
+	BytesPerSector  uint32
 	BytesPerCluster uint64
+	TotalClusters   uint64
+	VolumeBytes     uint64
 	MftByteOffset   uint64
 }
 
@@ -34,5 +37,8 @@ func (c *Client) HotPackLoad(HotPackRequest) (HotPackResponse, error) {
 }
 func QueryDriveDiskInfo(string) (VolumeDiskInfo, error) { return VolumeDiskInfo{}, errNotWindows }
 func QueryFilePhysicalExtents(string, uint64) ([]CowExtent, error) {
+	return nil, errNotWindows
+}
+func QueryHandlePhysicalExtents(uintptr, string, uint64) ([]CowExtent, error) {
 	return nil, errNotWindows
 }

@@ -43,6 +43,9 @@ func formatFlags(f uint32) string {
 	if (f & ioctl.VolFlagCowLogAttached) != 0 {
 		parts = append(parts, "SEQ-COW-LOG")
 	}
+	if (f & ioctl.VolFlagCowPinned) != 0 {
+		parts = append(parts, "COW-PINNED")
+	}
 	if (f & ioctl.VolFlagPaused) != 0 {
 		parts = append(parts, "PAUSED")
 	}
@@ -56,17 +59,21 @@ func formatFlags(f uint32) string {
 }
 
 func usage() {
-	fmt.Println(`Anertia v1.0.0 — Automatic Mechanical HDD Accelerator for Windows 10 & Windows 11
+	fmt.Println(`Anertia v1.0.1 — Automatic Mechanical HDD Accelerator for Windows 10 & Windows 11
 
 Usage:
-  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW & HotPack stats
+  anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack & outer-track stats
+  anertia-ctl outer-status [--drive C:] [--json]    Inspect physical outer-track LBA/LCN placement & cluster locks
+  anertia-ctl verify-lock [--drive C:] [--json]     Verify MARK_HANDLE_PROTECT_CLUSTERS & exclusive CoW file lock
   anertia-ctl flush [--destage]                     Flush all dirty writes in LBA elevator order
   anertia-ctl pause | resume                        Pause or resume caching cleanly
   anertia-ctl policy --max-mb <N|0> --defer-ms <N>  Adjust elastic RAM cap or defer-write latency
-  anertia-ctl cow-enable [--drive C:] [--size-mb 256]   Attach L2 Sequential CoW Write-Log
-  anertia-ctl cow-disable [--drive C:]                  Destage & detach L2 Sequential CoW Write-Log
-  anertia-ctl hotpack-save [--drive C:] [--size-mb 256] Seal outer-track HotPack for fast cold boot
-  anertia-ctl hotpack-load [--drive C:]                 Stream HotPack into L1 RAM (verifies offline guard)
+  anertia-ctl cow-enable [--drive C:] [--size-mb 256] [--force-outer] [--attach-direct]
+                                                      Preallocate contiguous extent, lock clusters & attach CoW Log
+  anertia-ctl cow-disable [--drive C:]              Destage & detach L2 Sequential CoW Write-Log
+  anertia-ctl hotpack-save [--drive C:] [--size-mb 256] [--force-outer]
+                                                      Seal contiguous HotPack for fast cold boot
+  anertia-ctl hotpack-load [--drive C:]             Stream HotPack into L1 RAM (verifies offline guard)
   anertia-ctl tune                                  Apply safe Win10/Win11 HDD background-I/O relief
   anertia-ctl inject [--target C:] [--pkg-dir .]    WinPE offline injection right after WIM apply!
   anertia-ctl uninject [--target C:]                WinPE offline clean rollback
@@ -97,10 +104,26 @@ func cmdStatus(args []string) int {
 		return 1
 	}
 
+	outerByVol := make(map[uint32]tuner.DriveOuterStatus)
+	for _, v := range vols {
+		if (v.Flags & ioctl.VolFlagCachingActive) == 0 {
+			continue
+		}
+		if dl := tuner.FindDriveForVolume(v); dl != "" {
+			if st, serr := tuner.InspectDriveOuterStatus(c, dl); serr == nil {
+				outerByVol[v.VolumeID] = st
+			}
+		}
+	}
+
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"global": gs, "volumes": vols})
+		_ = enc.Encode(map[string]any{
+			"global":       gs,
+			"volumes":      vols,
+			"outer_tracks": outerByVol,
+		})
 		return 0
 	}
 
@@ -117,8 +140,12 @@ func cmdStatus(args []string) int {
 		if totalReads > 0 {
 			hitPct = 100.0 * float64(v.ReadHits) / float64(totalReads)
 		}
-		fmt.Printf("[Vol #%d | Disk %d Part %d | %s] %s\n",
-			v.VolumeID, v.DiskNumber, v.PartitionNumber, formatBytes(v.VolumeBytes), formatFlags(v.Flags))
+		driveLabel := ""
+		if st, ok := outerByVol[v.VolumeID]; ok && st.DriveLetter != "" {
+			driveLabel = " (" + st.DriveLetter + ")"
+		}
+		fmt.Printf("[Vol #%d%s | Disk %d Part %d | %s] %s\n",
+			v.VolumeID, driveLabel, v.DiskNumber, v.PartitionNumber, formatBytes(v.VolumeBytes), formatFlags(v.Flags))
 		if (v.Flags & ioctl.VolFlagCachingActive) != 0 {
 			fmt.Printf("  L1 RAM        : %s / %s (Min %d MiB .. Max %d MiB) | Dirty: %s | Defer: %d ms\n",
 				formatBytes(v.CacheUsedBytes), formatBytes(v.CacheBudgetBytes),
@@ -132,9 +159,105 @@ func cmdStatus(args []string) int {
 				fmt.Printf("  L2 Seq CoW    : segments=%d, logged=%d, destaged=%d, read_hits=%d\n",
 					v.CowSegmentsWritten, v.CowBlocksLogged, v.CowBlocksDestaged, v.CowReadHits)
 			}
+			if st, ok := outerByVol[v.VolumeID]; ok {
+				if st.CowPresent {
+					fmt.Printf("  Outer CoW     : %s\n", ioctl.FormatOuterTrackSummary(st.CowMetrics))
+				}
+				if st.HotPackPresent {
+					fmt.Printf("  Outer HotPack : %s\n", ioctl.FormatOuterTrackSummary(st.HotPackMetrics))
+				}
+			}
 		}
 	}
 	return 0
+}
+
+func cmdOuterStatus(args []string) int {
+	fs := flag.NewFlagSet("outer-status", flag.ExitOnError)
+	drive := fs.String("drive", "C:", "target HDD drive letter")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	c, _ := ioctl.Open()
+	if c != nil {
+		defer c.Close()
+	}
+
+	st, err := tuner.InspectDriveOuterStatus(c, *drive)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "outer-status error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return 0
+	}
+
+	fmt.Printf("=== Anertia Outer-Platter Placement & Cluster Pinning (%s) ===\n", st.DriveLetter)
+	if st.VolumeFound {
+		fmt.Printf("Kernel Volume   : Vol #%d (%s)\n", st.VolumeID, formatFlags(st.VolumeFlags))
+	}
+	if st.CowPresent {
+		fmt.Printf("CoW Journal     : %s (%s)\n", st.CowMetrics.FilePath, formatBytes(st.CowMetrics.FileBytes))
+		fmt.Printf("  Placement     : %s\n", ioctl.FormatOuterTrackSummary(st.CowMetrics))
+		fmt.Printf("  Kernel Pinned : %v | User Cluster Lock: %v\n", st.CowPinned, st.CowMetrics.ClusterProtected)
+	} else {
+		fmt.Printf("CoW Journal     : not allocated yet\n")
+	}
+	if st.HotPackPresent {
+		fmt.Printf("HotPack File    : %s (%s)\n", st.HotPackMetrics.FilePath, formatBytes(st.HotPackMetrics.FileBytes))
+		fmt.Printf("  Placement     : %s\n", ioctl.FormatOuterTrackSummary(st.HotPackMetrics))
+		fmt.Printf("  Cluster Lock  : %v\n", st.HotPackMetrics.ClusterProtected)
+	} else {
+		fmt.Printf("HotPack File    : not allocated yet\n")
+	}
+	return 0
+}
+
+func cmdVerifyLock(args []string) int {
+	fs := flag.NewFlagSet("verify-lock", flag.ExitOnError)
+	drive := fs.String("drive", "C:", "target HDD drive letter")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	rep, err := tuner.VerifyDriveCowLock(*drive)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "verify-lock error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+		if rep.Verified() {
+			return 0
+		}
+		return 1
+	}
+
+	fmt.Printf("=== Anertia Hard Cluster Lock Diagnostic (%s) ===\n", rep.FilePath)
+	if rep.Metrics.ExtentCount > 0 {
+		fmt.Printf("Outer Placement         : %s\n", ioctl.FormatOuterTrackSummary(rep.Metrics))
+	}
+	fmt.Printf("1. External Read Open   : blocked=%v (%s)\n", rep.ExclusiveOpenBlocked, rep.ExclusiveOpenErr)
+	fmt.Printf("2. External Write/Del   : blocked=%v (%s)\n", rep.WriteDeleteBlocked, rep.WriteDeleteErr)
+	if rep.MoveFileAttempted {
+		fmt.Printf("3. Defrag FSCTL_MOVE    : blocked=%v (%s)\n", rep.MoveFileBlocked, rep.MoveFileErr)
+	} else {
+		fmt.Printf("3. Defrag FSCTL_MOVE    : skipped (metadata open unavailable or non-NTFS)\n")
+	}
+	fmt.Printf("4. Kernel COW-PINNED    : %v\n", rep.KernelCowPinned)
+
+	if rep.Verified() {
+		fmt.Println("[LOCK_VERIFIED] CoW clusters are exclusively locked and immovable against external open/delete/defrag!")
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "[LOCK_NOT_ACTIVE] CoW backing file is not exclusively cluster-locked (is AnertiaSvc running?)")
+	return 1
 }
 
 func main() {
@@ -148,6 +271,12 @@ func main() {
 	switch sub {
 	case "status", "stats":
 		os.Exit(cmdStatus(args))
+
+	case "outer-status":
+		os.Exit(cmdOuterStatus(args))
+
+	case "verify-lock":
+		os.Exit(cmdVerifyLock(args))
 
 	case "flush":
 		fs := flag.NewFlagSet("flush", flag.ExitOnError)
@@ -222,6 +351,8 @@ func main() {
 		drive := fs.String("drive", "C:", "target HDD drive letter")
 		sizeMB := fs.Uint("size-mb", tuner.DefaultCowSizeMB, "sequential CoW journal size in MiB")
 		fresh := fs.Bool("format", false, "force fresh CoW superblock")
+		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
+		direct := fs.Bool("attach-direct", false, "attach directly without AnertiaSvc cluster lock / auto-detach")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
 		if err != nil {
@@ -229,12 +360,17 @@ func main() {
 			os.Exit(1)
 		}
 		defer c.Close()
-		path, nExt, err := tuner.AttachCowForDrive(c, *drive, uint32(*sizeMB), *fresh)
+		metrics, pinned, err := tuner.EnableCowForDrive(c, *drive, uint32(*sizeMB), *fresh, *direct, *forceOuter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cow-enable failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("L2 Sequential CoW Write-Log attached on %s (%s, %d MiB, %d extent(s)).\n", *drive, path, *sizeMB, nExt)
+		mode := "direct standalone"
+		if pinned {
+			mode = "service-pinned (MARK_HANDLE_PROTECT_CLUSTERS + AUTO_DETACH_ON_CLOSE)"
+		}
+		fmt.Printf("L2 Sequential CoW Write-Log attached on %s (%s, %d MiB, %s).\n  %s\n",
+			*drive, metrics.FilePath, *sizeMB, mode, ioctl.FormatOuterTrackSummary(metrics))
 
 	case "cow-disable":
 		fs := flag.NewFlagSet("cow-disable", flag.ExitOnError)
@@ -261,6 +397,7 @@ func main() {
 		fs := flag.NewFlagSet("hotpack-save", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
 		sizeMB := fs.Uint("size-mb", tuner.DefaultHotPackSizeMB, "HotPack file size in MiB")
+		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
 		if err != nil {
@@ -268,13 +405,14 @@ func main() {
 			os.Exit(1)
 		}
 		defer c.Close()
-		resp, path, err := tuner.SaveHotPackForDrive(c, *drive, uint32(*sizeMB))
+		resp, metrics, err := tuner.SaveHotPackForDrive(c, *drive, uint32(*sizeMB), *forceOuter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hotpack-save failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Sealed HotPack on %s (%s): %d hot 16 KiB blocks (%.1f MiB) ready for next cold boot.\n",
-			*drive, path, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+		fmt.Printf("Sealed HotPack on %s (%s): %d hot 16 KiB blocks (%.1f MiB) ready for next cold boot.\n  %s\n",
+			*drive, metrics.FilePath, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0,
+			ioctl.FormatOuterTrackSummary(metrics))
 
 	case "hotpack-load":
 		fs := flag.NewFlagSet("hotpack-load", flag.ExitOnError)

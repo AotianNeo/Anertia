@@ -19,6 +19,9 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
     if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) flags |= IC_VOL_FLAG_PAUSED;
     if (InterlockedCompareExchange(&Ext->LowMemShrunk, 0, 0) != 0) flags |= IC_VOL_FLAG_LOW_MEM_SHRINK;
     if (Ext->CowLog != NULL) flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL, NULL) != NULL) {
+        flags |= IC_VOL_FLAG_COW_PINNED;
+    }
     if (InterlockedCompareExchange(&Ext->PagingCount, 0, 0) > 0) flags |= IC_VOL_FLAG_HAS_PAGING;
     if (Ext->HonorAppFlush) flags |= IC_VOL_FLAG_HONOR_APP_FLUSH;
     Out->flags = flags;
@@ -49,6 +52,12 @@ static void FillVolumeInfo(IC_VOLUME_EXT *Ext, IC_VOLUME_INFO *Out) {
             Out->cow_read_hits           = st.cow_read_hits;
             Out->boot_trace_count        = st.boot_trace_count;
             if (Ext->CowLog != NULL) Out->flags |= IC_VOL_FLAG_COW_LOG_ATTACHED;
+            else Out->flags &= ~IC_VOL_FLAG_COW_LOG_ATTACHED;
+            if (InterlockedCompareExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, NULL, NULL) != NULL) {
+                Out->flags |= IC_VOL_FLAG_COW_PINNED;
+            } else {
+                Out->flags &= ~IC_VOL_FLAG_COW_PINNED;
+            }
         }
     }
 }
@@ -289,11 +298,60 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 status = STATUS_NOT_FOUND;
                 break;
             }
+
+            /* Reference user-mode backing file HANDLE in caller's process context at PASSIVE_LEVEL
+             * BEFORE queuing to the System worker thread (where user handles are invalid!). */
+            PFILE_OBJECT backingFileObj = NULL;
+            if (req.backing_file_handle != 0) {
+                if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                    status = STATUS_INVALID_DEVICE_STATE;
+                    break;
+                }
+                if (req.backing_file_handle == ~(ic_u64)0) {
+                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                    status = STATUS_INVALID_HANDLE;
+                    break;
+                }
+#if !defined(_WIN64)
+                if (req.backing_file_handle > (ic_u64)(~(ULONG_PTR)0)) {
+                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                    status = STATUS_INVALID_HANDLE;
+                    break;
+                }
+#endif
+                PVOID rawFileObj = NULL;
+                status = ObReferenceObjectByHandle(
+                    (HANDLE)(ULONG_PTR)req.backing_file_handle,
+                    FILE_READ_DATA | FILE_WRITE_DATA,
+                    *IoFileObjectType,
+                    UserMode,
+                    &rawFileObj,
+                    NULL
+                );
+                if (!NT_SUCCESS(status)) {
+                    IoReleaseRemoveLock(&v->RemoveLock, Irp);
+                    break;
+                }
+                backingFileObj = (PFILE_OBJECT)rawFileObj;
+            }
+
+            PFILE_OBJECT ownerCtrlFileObj =
+                ((req.flags & IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE) != 0) ? sp->FileObject : NULL;
+
             IC_WORKER_CMD cmd;
             RtlZeroMemory(&cmd, sizeof(cmd));
-            cmd.Type = IC_CMD_ATTACH_COW;
-            cmd.InPtr = &req;
+            cmd.Type    = IC_CMD_ATTACH_COW;
+            cmd.InPtr   = &req;
+            cmd.PtrArg1 = backingFileObj;
+            cmd.PtrArg2 = ownerCtrlFileObj;
             status = IcSubmitWorkerCommandSync(v, &cmd);
+            if (cmd.OutPtr != NULL) {
+                ObDereferenceObject(cmd.OutPtr);
+            }
+            if (!NT_SUCCESS(status) && backingFileObj != NULL) {
+                ObDereferenceObject(backingFileObj);
+            }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
             break;
         }
@@ -315,6 +373,9 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             cmd.Type = IC_CMD_DETACH_COW;
             cmd.BoolArg1 = (req.flush_before_detach != 0);
             status = IcSubmitWorkerCommandSync(v, &cmd);
+            if (cmd.OutPtr != NULL) {
+                ObDereferenceObject(cmd.OutPtr);
+            }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
             break;
         }

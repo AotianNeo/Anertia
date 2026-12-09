@@ -3,16 +3,45 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
 	"github.com/AotianNeo/Anertia/internal/tuner"
 )
 
-func runServiceLoop(stopCh <-chan struct{}) {
+func setupServiceLogger(osDrive string, foreground bool) *os.File {
+	logDir := tuner.DataDirForDrive(osDrive)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return nil
+	}
+	logPath := filepath.Join(logDir, "anertia-svc.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil
+	}
+	if foreground {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	} else {
+		log.SetOutput(f)
+	}
+	return f
+}
+
+func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
+	osDrive := os.Getenv("SystemDrive")
+	if osDrive == "" {
+		osDrive = "C:"
+	}
+	if logFile := setupServiceLogger(osDrive, foreground); logFile != nil {
+		defer logFile.Close()
+	}
+
 	// 1. Wait briefly for Anertia kernel device to appear after boot
 	var client *ioctl.Client
 	for i := 0; i < 15; i++ {
@@ -31,27 +60,73 @@ func runServiceLoop(stopCh <-chan struct{}) {
 		log.Println("Anertia kernel driver not active; exiting service cleanly.")
 		return
 	}
-	defer client.Close()
+
+	var (
+		lockedCow     *ioctl.LockedClusterFile
+		lockedHotPack *ioctl.LockedClusterFile
+		activeVolID   uint32
+		cowAttached   bool
+	)
+
+	// Deterministic LIFO-safe teardown:
+	// Normal stop detaches CoW in kernel FIRST, THEN closes lockedCow & lockedHotPack, THEN closes client.
+	// Sudden taskkill /F triggers kernel IRP_MJ_CLEANUP on client -> destages & detaches CoW before releasing PFILE_OBJECT!
+	defer func() {
+		if cowAttached {
+			if err := client.DetachCowLog(activeVolID, true); err != nil {
+				log.Printf("CoW detach on shutdown note (vol #%d): %v", activeVolID, err)
+			} else {
+				log.Printf("Destaged and detached L2 Sequential CoW Write-Log on %s (vol #%d)", osDrive, activeVolID)
+			}
+			cowAttached = false
+		}
+		if lockedCow != nil {
+			_ = lockedCow.Close()
+			lockedCow = nil
+		}
+		if lockedHotPack != nil {
+			_ = lockedHotPack.Close()
+			lockedHotPack = nil
+		}
+		_ = client.Close()
+	}()
 
 	// 2. Discover active HDD OS volume (typically C:)
-	osDrive := os.Getenv("SystemDrive")
-	if osDrive == "" {
-		osDrive = "C:"
-	}
-
 	if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
-		// 2a. Attach & auto-recover L2 Sequential CoW Write-Log (crash recovery runs automatically in kernel!)
-		if cowPath, nExt, cerr := tuner.AttachCowForDrive(client, osDrive, tuner.DefaultCowSizeMB, false); cerr == nil {
-			log.Printf("Attached L2 Sequential CoW Write-Log on %s (%s, %d extent(s))", osDrive, cowPath, nExt)
+		activeVolID = vol.VolumeID
+
+		// 2a. Relocate to outermost platter LCN, hard-pin clusters (dwShareMode=0 + MARK_HANDLE_PROTECT_CLUSTERS),
+		// and attach L2 Sequential CoW Write-Log with AUTO_DETACH_ON_CLOSE + BackingFileHandle!
+		if lc, cerr := tuner.AttachLockedCowForDrive(client, osDrive, 0, false, true); cerr == nil {
+			lockedCow = lc
+			cowAttached = true
+			log.Printf("Attached & pinned L2 Sequential CoW Write-Log on %s (%s) — %s",
+				osDrive, lc.Path, ioctl.FormatOuterTrackSummary(lc.Metrics))
 		} else {
 			log.Printf("CoW log attach note on %s: %v", osDrive, cerr)
 		}
 
-		// 2b. Stream Persistent Outer-Track HotPack sequentially at ~200 MB/s into L1 RAM T2!
-		if resp, herr := tuner.LoadHotPackForDrive(client, osDrive); herr == nil && resp.BlocksProcessed > 0 {
-			log.Printf("Cold-boot HotPack preloaded %d hot 16 KiB blocks (%.1f MiB) into RAM T2",
-				resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+		// 2b. Relocate & hard-pin anertia_hotpack.bin on outermost platter LCN (preserving any sealed HotPack!),
+		// then stream cold-boot HotPack sequentially at ~200 MB/s into L1 RAM T2!
+		hadHotPack := false
+		if lhp, existed, lerr := tuner.PrepareAndLockHotPackForDrive(osDrive, tuner.DefaultHotPackSizeMB); lerr == nil {
+			lockedHotPack = lhp
+			hadHotPack = existed
+			log.Printf("Pinned outer-track HotPack container on %s (%s) — %s",
+				osDrive, lhp.Path, ioctl.FormatOuterTrackSummary(lhp.Metrics))
 		} else {
+			log.Printf("HotPack lock note on %s: %v", osDrive, lerr)
+		}
+
+		loadedHotPack := false
+		if hadHotPack {
+			if resp, herr := tuner.LoadHotPackLocked(client, osDrive, lockedHotPack); herr == nil && resp.BlocksProcessed > 0 {
+				loadedHotPack = true
+				log.Printf("Cold-boot HotPack preloaded %d hot 16 KiB blocks (%.1f MiB) into RAM T2",
+					resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
+			}
+		}
+		if !loadedHotPack {
 			// Fallback: replay saved boot hotset LBA trace if HotPack isn't sealed yet
 			tracePath := filepath.Join(tuner.DataDirForDrive(osDrive), fmt.Sprintf("boot_trace_v%d.bin", vol.VolumeID))
 			if blks, terr := tuner.LoadBootTraceFile(tracePath); terr == nil && len(blks) > 0 {
@@ -77,11 +152,12 @@ func runServiceLoop(stopCh <-chan struct{}) {
 
 	checkpoint := func(reason string) {
 		if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
+			activeVolID = vol.VolumeID
 			if blks, terr := client.GetBootTrace(vol.VolumeID, ioctl.MaxPrefetchBlocks); terr == nil && len(blks) > 0 {
 				tracePath := filepath.Join(tuner.DataDirForDrive(osDrive), fmt.Sprintf("boot_trace_v%d.bin", vol.VolumeID))
 				_ = tuner.SaveBootTraceFile(tracePath, blks)
 			}
-			if resp, _, herr := tuner.SaveHotPackForDrive(client, osDrive, tuner.DefaultHotPackSizeMB); herr == nil {
+			if resp, herr := tuner.SaveHotPackLocked(client, osDrive, lockedHotPack); herr == nil {
 				log.Printf("HotPack checkpoint (%s): sealed %d blocks (%.1f MiB)",
 					reason, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
 			}
@@ -100,19 +176,30 @@ func runServiceLoop(stopCh <-chan struct{}) {
 	}
 }
 
+func runForegroundWithSignals() {
+	stopCh := make(chan struct{})
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		close(stopCh)
+	}()
+	runServiceLoop(stopCh, true)
+}
+
 func main() {
 	fg := flag.Bool("foreground", false, "run in foreground console mode (debug)")
 	flag.Parse()
 
 	if *fg {
-		stopCh := make(chan struct{})
-		runServiceLoop(stopCh)
+		runForegroundWithSignals()
 		return
 	}
 
-	if err := runAsWindowsService("AnertiaSvc", runServiceLoop); err != nil {
+	if err := runAsWindowsService(tuner.ServiceName, func(stopCh <-chan struct{}) {
+		runServiceLoop(stopCh, false)
+	}); err != nil {
 		// Fallback to foreground if started directly from command prompt
-		stopCh := make(chan struct{})
-		runServiceLoop(stopCh)
+		runForegroundWithSignals()
 	}
 }

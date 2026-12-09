@@ -21,8 +21,23 @@ func TestIoctlCodesAndABISizes(t *testing.T) {
 	if got := unsafe.Sizeof(VolumeList{}); got != 8+16*176 {
 		t.Fatalf("sizeof(VolumeList) = %d, want %d", got, 8+16*176)
 	}
-	if got := unsafe.Sizeof(CowAttachRequest{}); got != 1040 {
-		t.Fatalf("sizeof(CowAttachRequest) = %d, want 1040", got)
+	if got := unsafe.Sizeof(CowAttachRequest{}); got != 1048 {
+		t.Fatalf("sizeof(CowAttachRequest) = %d, want 1048", got)
+	}
+	if off := unsafe.Offsetof(CowAttachRequest{}.Flags); off != 12 {
+		t.Fatalf("offsetof(CowAttachRequest.Flags) = %d, want 12", off)
+	}
+	if off := unsafe.Offsetof(CowAttachRequest{}.BackingFileHandle); off != 16 {
+		t.Fatalf("offsetof(CowAttachRequest.BackingFileHandle) = %d, want 16", off)
+	}
+	if off := unsafe.Offsetof(CowAttachRequest{}.Extents); off != 24 {
+		t.Fatalf("offsetof(CowAttachRequest.Extents) = %d, want 24", off)
+	}
+	if VolFlagCowPinned != (1 << 9) {
+		t.Fatalf("VolFlagCowPinned = 0x%x, want 0x%x", VolFlagCowPinned, 1<<9)
+	}
+	if CowAttachAutoDetachOnClose != (1 << 0) {
+		t.Fatalf("CowAttachAutoDetachOnClose = 0x%x, want 0x1", CowAttachAutoDetachOnClose)
 	}
 	if got := unsafe.Sizeof(HotPackRequest{}); got != 1072 {
 		t.Fatalf("sizeof(HotPackRequest) = %d, want 1072", got)

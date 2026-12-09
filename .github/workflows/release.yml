@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.0.1)'
         required: true
         type: string
 
@@ -23,18 +23,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache: false
       - name: Run C11 Core ASan/UBSan Suite
         run: |
           clang -std=c11 -Wall -Wextra -Wconversion -Werror -O2 -g -fsanitize=address,undefined \
             core/cache_core.c core/cow_log.c core/hotpack.c core/tests/test_anertia.c \
             -o /tmp/test_anertia
           /tmp/test_anertia
-      - name: Run Go Tests
+      - name: Run Go Tests & Windows Cross-Compile Vet
         working-directory: cmd
-        run: go test -race -count=1 ./...
+        run: |
+          go test -race -count=1 ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
 
   build-and-release:
-    name: Build WDK x64 Package & Publish GitHub Release
+    name: Build WDK x64 & ARM64 Packages & Publish GitHub Release
     needs: verify-core
     runs-on: windows-latest
     steps:
@@ -54,16 +58,47 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache: false
 
       - uses: NuGet/setup-nuget@v2
 
-      - name: Restore Official Microsoft.Windows.WDK.x64 NuGet
+      - name: Ensure Visual Studio ARM64 C++ Build Tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio installation not found" }
+          $toolsRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          $arm64Cl = Get-ChildItem $toolsRoot -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "bin\Hostx64\arm64\cl.exe" } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -First 1
+          if ($arm64Cl) {
+              Write-Host "MSVC ARM64 cross-compiler already preinstalled: $arm64Cl"
+          } else {
+              $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+              Write-Host "Installing Microsoft.VisualStudio.Component.VC.Tools.ARM64 into $vsPath ..."
+              $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                  "modify",
+                  "--installPath", "`"$vsPath`"",
+                  "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+                  "--quiet", "--norestart", "--nocache"
+              ) -Wait -PassThru
+              if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+                  throw "vs_installer.exe failed with exit code $($proc.ExitCode)"
+              }
+          }
+
+      - name: Restore Official Microsoft.Windows.WDK & SDK NuGet (x64 + ARM64)
         shell: pwsh
         run: |
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.WDK.arm64 -OutputDirectory packages -NonInteractive
           nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -OutputDirectory packages -NonInteractive
 
-      - name: Build, Catalog, Verify & Sign anertia.sys
+      - name: Build, Catalog, Verify & Sign anertia.sys (x64 & ARM64)
         shell: pwsh
         env:
           SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
@@ -75,35 +110,75 @@ jobs:
               New-Item -ItemType Directory -Force -Path build | Out-Null
               [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
           }
-          .\driver\build_wdk.ps1 -OutDir dist\package -WdkPackagesDir packages -DriverVersion "${{ steps.meta.outputs.ver }}" -PfxPath $pfxPath -PfxPassword "$env:SIGN_PFX_PASSWORD"
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion "${{ steps.meta.outputs.ver }}" -PfxPath $pfxPath -PfxPassword "$env:SIGN_PFX_PASSWORD"
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion "${{ steps.meta.outputs.ver }}" -PfxPath $pfxPath -PfxPassword "$env:SIGN_PFX_PASSWORD"
 
-      - name: Build Go CLI & SCM Service (windows/amd64)
+      - name: Build Go CLI & SCM Service (windows/amd64 & windows/arm64)
         shell: pwsh
         run: |
           Push-Location cmd
           $env:GOOS = "windows"
+
           $env:GOARCH = "amd64"
-          go build -ldflags="-s -w" -o ..\dist\package\anertia-ctl.exe .\anertia-ctl
-          go build -ldflags="-s -w" -o ..\dist\package\anertia-svc.exe .\anertia-svc
+          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
+          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
+
+          $env:GOARCH = "arm64"
+          go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-ctl.exe .\anertia-ctl
+          go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
+
           Pop-Location
 
-      - name: Package Release ZIP & Checksums
+      - name: Package Release ZIPs & Checksums (x64 & ARM64)
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          Copy-Item scripts\*.cmd dist\package\
-          Copy-Item README.md, README.zh-CN.md, LICENSE dist\package\
-          $zipName = "Anertia-$tag-win64-pe.zip"
-          Compress-Archive -Path dist\package\* -DestinationPath "dist\$zipName" -Force
-          Copy-Item "dist\$zipName" "dist\Anertia-win64-pe.zip" -Force
+          foreach ($dir in @("dist\package-x64", "dist\package-arm64")) {
+              Copy-Item scripts\*.cmd $dir\
+              Copy-Item README.md, README.zh-CN.md, LICENSE $dir\
+          }
+          $zipX64   = "Anertia-$tag-win64-pe.zip"
+          $zipArm64 = "Anertia-$tag-win-arm64-pe.zip"
+          Compress-Archive -Path dist\package-x64\* -DestinationPath "dist\$zipX64" -Force
+          Compress-Archive -Path dist\package-arm64\* -DestinationPath "dist\$zipArm64" -Force
+          Copy-Item "dist\$zipX64" "dist\Anertia-win64-pe.zip" -Force
+          Copy-Item "dist\$zipArm64" "dist\Anertia-win-arm64-pe.zip" -Force
 
           $hashes = @()
-          foreach ($f in @("dist\$zipName", "dist\package\anertia.sys", "dist\package\anertia-ctl.exe", "dist\package\anertia-svc.exe")) {
+          foreach ($f in @("dist\$zipX64", "dist\$zipArm64", "dist\Anertia-win64-pe.zip", "dist\Anertia-win-arm64-pe.zip")) {
               $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
               $hashes += "$h  $(Split-Path $f -Leaf)"
           }
           $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
           Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Signed x64 Driver & WinPE Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anertia-win64-pe
+          path: |
+            dist/Anertia-win64-pe.zip
+            dist/package-x64/anertia.sys
+            dist/package-x64/anertia.inf
+            dist/package-x64/anertia.cat
+            dist/package-x64/AnertiaTest.cer
+            dist/package-x64/anertia-ctl.exe
+            dist/package-x64/anertia-svc.exe
+            dist/package-x64/*.cmd
+
+      - name: Upload Signed ARM64 Driver & WinPE Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anertia-win-arm64-pe
+          path: |
+            dist/Anertia-win-arm64-pe.zip
+            dist/package-arm64/anertia.sys
+            dist/package-arm64/anertia.inf
+            dist/package-arm64/anertia.cat
+            dist/package-arm64/AnertiaTest.cer
+            dist/package-arm64/anertia-ctl.exe
+            dist/package-arm64/anertia-svc.exe
+            dist/package-arm64/*.cmd
 
       - name: Publish GitHub Release
         env:
@@ -111,17 +186,18 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $zip = "dist\Anertia-$tag-win64-pe.zip"
+          $zipX64   = "dist\Anertia-$tag-win64-pe.zip"
+          $zipArm64 = "dist\Anertia-$tag-win-arm64-pe.zip"
           $notes = @"
-          ## Anertia $tag — Open-Source Mechanical HDD Accelerator for Windows 10 & Windows 11
+          ## Anertia $tag — Open-Source Mechanical HDD Accelerator for Windows 10 & Windows 11 (x64 & ARM64)
 
           ### Highlights
-          - **Zero-Config Boot-Start Volume Upper Filter (`anertia.sys`)**: Automatically detects mechanical rotational HDDs (`IncursSeekPenalty`) while leaving SSDs/NVMe on zero-overhead pass-through.
+          - **Native x64 & ARM64 Boot-Start Volume Upper Filter (`anertia.sys`)**: Automatically detects mechanical rotational HDDs (`IncursSeekPenalty`) while leaving SSDs/NVMe on zero-overhead pass-through.
           - **Elastic RAM ARC Cache (16 GB RAM Optimized)**: Dynamically scales between 512 MiB and 4.5 GiB and yields immediately under Windows `LowMemoryCondition`.
-          - **Zero-RMW Defer-Write + LBA Elevator Sweeper + L2 Sequential CoW Write-Log**: Converts random 4K NTFS/SQLite/Defender bursts into sequential outer-track CoW segments with CRC32C crash recovery.
+          - **Zero-RMW Defer-Write + LBA Elevator Sweeper + Outermost-Track Pinned L2 CoW Write-Log**: Relocates & cluster-locks (`MARK_HANDLE_PROTECT_CLUSTERS`) sequential outer-track CoW segments with CRC32C crash recovery and automatic `IRP_MJ_CLEANUP` destage protection.
           - **Persistent Outer-Track HotPack Cold-Boot Cache (`ANERHOT1`)**: Packs hottest `T2` OS/app blocks sequentially on shutdown and streams them back at ~200 MB/s on cold boot (guarded by NTFS `$Boot`/`$Mft` offline-modification fingerprint).
           - **WinPE Offline Injection Ready**: Run `Anertia-PE.cmd` or `DISM /Image:C:\ /Add-Driver` immediately after applying `install.wim`!
 
           > **Note on Driver Signing**: Release builds are signed with the bundled `AnertiaTest.cer` test certificate unless an EV/WHQL certificate is supplied via repository secrets. `Anertia-PE.cmd` and `Anertia-Install.cmd` automatically install the certificate and enable `testsigning` (requires Secure Boot disabled).
           "@
-          gh release create $tag $zip "dist\Anertia-win64-pe.zip" "dist\SHA256SUMS.txt" --title "Anertia $tag" --notes $notes --latest
+          gh release create $tag $zipX64 $zipArm64 "dist\Anertia-win64-pe.zip" "dist\Anertia-win-arm64-pe.zip" "dist\SHA256SUMS.txt" --title "Anertia $tag" --notes $notes --latest

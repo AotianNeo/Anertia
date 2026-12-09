@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
-  Builds, catalogs, verifies, and test-signs anertia.sys (x64 WDM Boot-Start Volume Upper Filter)
-  using official Microsoft.Windows.WDK.x64 NuGet + MSVC cl.exe / link.exe (zero VS WDK VSIX needed).
+  Builds, catalogs, verifies, and test-signs anertia.sys (x64 or ARM64 WDM Boot-Start Volume Upper Filter)
+  using official Microsoft.Windows.WDK.{x64,arm64} NuGet + MSVC cl.exe / link.exe (zero VS WDK VSIX needed).
 #>
 param(
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     [string]$OutDir = "dist\package",
     [string]$WdkPackagesDir = "packages",
     [string]$DriverVersion = "1.0.0.0",
@@ -12,86 +14,198 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$Arch = $Arch.ToLowerInvariant()
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $OutAbs  = Join-Path $RootDir $OutDir
-$ObjDir  = Join-Path $RootDir "build\obj_x64"
+$ObjDir  = Join-Path $RootDir "build\obj_$Arch"
 New-Item -ItemType Directory -Force -Path $OutAbs, $ObjDir | Out-Null
 
-# 1. Locate MSVC x64 compiler & linker via vswhere
+# 1. Locate MSVC compiler & linker for target $Arch via vswhere (auto-installs ARM64 VC tools if absent)
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path $vswhere)) {
     throw "vswhere.exe not found; run on Windows with Visual Studio Build Tools installed."
 }
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) {
-    throw "Visual Studio C++ x64 toolset not found."
+    $vsPath = & $vswhere -latest -products * -property installationPath
 }
-$vcToolsRoot = Join-Path $vsPath "VC\Tools\MSVC"
-$vcVerDir = Get-ChildItem $vcToolsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-$clExe   = Join-Path $vcVerDir.FullName "bin\Hostx64\x64\cl.exe"
-$linkExe = Join-Path $vcVerDir.FullName "bin\Hostx64\x64\link.exe"
-$vcInc   = Join-Path $vcVerDir.FullName "include"
-$vcLib   = Join-Path $vcVerDir.FullName "lib\x64"
+if (-not $vsPath) {
+    throw "Visual Studio installation not found."
+}
 
-Write-Host "Using MSVC: $clExe"
+$hostDirOrder = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { @("Hostarm64", "Hostx64") } else { @("Hostx64") }
 
-# 2. Locate WDK Include / Lib / Tools from NuGet packages (fallback to local Windows Kits)
+function Resolve-MsvcToolset {
+    param([string]$VsRoot, [string]$TargetArch, [string[]]$HostDirs)
+    $toolsRoot = Join-Path $VsRoot "VC\Tools\MSVC"
+    if (-not (Test-Path $toolsRoot)) { return $null }
+    $verDirs = Get-ChildItem $toolsRoot -Directory | Sort-Object Name -Descending
+    foreach ($vd in $verDirs) {
+        $libDir = Join-Path $vd.FullName "lib\$TargetArch"
+        if (-not (Test-Path $libDir)) { continue }
+        foreach ($hd in $HostDirs) {
+            $clCand   = Join-Path $vd.FullName "bin\$hd\$TargetArch\cl.exe"
+            $linkCand = Join-Path $vd.FullName "bin\$hd\$TargetArch\link.exe"
+            if ((Test-Path $clCand) -and (Test-Path $linkCand)) {
+                return @{
+                    VerDir  = $vd.FullName
+                    ClExe   = $clCand
+                    LinkExe = $linkCand
+                    IncDir  = (Join-Path $vd.FullName "include")
+                    LibDir  = $libDir
+                }
+            }
+        }
+    }
+    return $null
+}
+
+$msvc = Resolve-MsvcToolset -VsRoot $vsPath -TargetArch $Arch -HostDirs $hostDirOrder
+if (-not $msvc -and $Arch -eq "arm64") {
+    $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+    if (Test-Path $vsInstaller) {
+        Write-Host "MSVC ARM64 toolset not yet installed in $vsPath; installing Microsoft.VisualStudio.Component.VC.Tools.ARM64 ..."
+        $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+            "modify",
+            "--installPath", "`"$vsPath`"",
+            "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+            "--quiet", "--norestart", "--nocache"
+        ) -Wait -PassThru
+        if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "vs_installer.exe failed installing ARM64 VC tools (exit $($proc.ExitCode))"
+        }
+        $msvc = Resolve-MsvcToolset -VsRoot $vsPath -TargetArch $Arch -HostDirs $hostDirOrder
+    }
+}
+if (-not $msvc) {
+    throw "Visual Studio C++ $Arch toolset (cl.exe / link.exe / lib\$Arch) not found under $vsPath."
+}
+
+$clExe   = $msvc.ClExe
+$linkExe = $msvc.LinkExe
+$vcInc   = $msvc.IncDir
+$vcLib   = $msvc.LibDir
+
+Write-Host "Target Arch        : $Arch"
+Write-Host "Using MSVC         : $clExe"
+
+# 2. Locate WDK Include / Lib / Host Tools from NuGet packages (fallback to local Windows Kits)
 $pkgAbs = Join-Path $RootDir $WdkPackagesDir
 $kmIncDirs = @()
 $sharedIncDirs = @()
 $crtIncDirs = @()
 $kmLibDirs = @()
+$umLibDirs = @()
 $inf2catExe = $null
 $infverifExe = $null
 $signtoolExe = $null
+$hostToolArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
 
 if (Test-Path $pkgAbs) {
     $kmIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "km" -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } | ForEach-Object { $_.FullName })
-    $sharedIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } |
+        Sort-Object @{ Expression = { if ($_.FullName -match "WDK\.$Arch\.") { 0 } else { 1 } } }, FullName |
         ForEach-Object { $_.FullName })
-    $crtIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "crt" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\km\\crt$" } | ForEach-Object { $_.FullName })
-    $kmLibDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "x64" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\km\\x64$" } | ForEach-Object { $_.FullName })
 
-    $inf2catCand = Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $sharedIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
+        Sort-Object @{ Expression = { if ($_.FullName -match "WDK\.$Arch\.") { 0 } else { 1 } } }, @{ Expression = { $_.FullName }; Descending = $true } |
+        ForEach-Object { $_.FullName })
+
+    $crtIncDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter "crt" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\km\\crt$" } |
+        Sort-Object @{ Expression = { if ($_.FullName -match "WDK\.$Arch\.") { 0 } else { 1 } } }, FullName |
+        ForEach-Object { $_.FullName })
+
+    $kmLibDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter $Arch -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.FullName -match "\\km\\$Arch$" -and
+            (Test-Path (Join-Path $_.FullName "ntoskrnl.lib"))
+        } | Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+
+    $umLibDirs = @(Get-ChildItem -Path $pkgAbs -Recurse -Directory -Filter $Arch -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\um\\$Arch$" } |
+        Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+
+    $inf2catCand = Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
     if ($inf2catCand) { $inf2catExe = $inf2catCand.FullName }
 
-    $infverifCand = Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "infverif.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    # Always pick host-runnable infverif.exe & signtool.exe (never ARM64 binary on an x64 build host!)
+    $allInfVerif = @(Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "infverif.exe" -ErrorAction SilentlyContinue)
+    $infverifCand = $allInfVerif | Where-Object { $_.FullName -match "\\$hostToolArch\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $infverifCand -and $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+        $infverifCand = $allInfVerif | Where-Object { $_.FullName -match "\\x64\\|\\x86\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+    }
     if ($infverifCand) { $infverifExe = $infverifCand.FullName }
 
-    $signCand = Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\x64\\" } | Select-Object -First 1
+    $allSignTool = @(Get-ChildItem -Path $pkgAbs -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue)
+    $signCand = $allSignTool | Where-Object { $_.FullName -match "\\$hostToolArch\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $signCand) {
+        $signCand = $allSignTool | Where-Object { $_.FullName -match "\\x64\\|\\x86\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+    }
     if ($signCand) { $signtoolExe = $signCand.FullName }
 }
 
-# Search Windows Kits for any fallback shared headers or SignTool
+# Search Windows Kits for fallback headers / libs / SignTool / Inf2Cat
 $winKits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-if ((@($sharedIncDirs | Where-Object { Test-Path (Join-Path $_ "ntdef.h") }).Count -eq 0) -and (Test-Path $winKits)) {
-    $sc = Get-ChildItem -Path (Join-Path $winKits "Include") -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "ntdef.h") } | Sort-Object FullName -Descending | Select-Object -First 1
-    if ($sc) { $sharedIncDirs += $sc.FullName }
-}
-if (-not $signtoolExe -and (Test-Path $winKits)) {
-    $st = Get-ChildItem -Path (Join-Path $winKits "bin") -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
-    if ($st) { $signtoolExe = $st.FullName }
+if (Test-Path $winKits) {
+    if ($kmIncDirs.Count -eq 0) {
+        $kc = Get-ChildItem -Path (Join-Path $winKits "Include") -Recurse -Directory -Filter "km" -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($kc) { $kmIncDirs += $kc.FullName }
+    }
+    if ((@($sharedIncDirs | Where-Object { Test-Path (Join-Path $_ "ntdef.h") }).Count -eq 0)) {
+        $sc = Get-ChildItem -Path (Join-Path $winKits "Include") -Recurse -Directory -Filter "shared" -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path (Join-Path $_.FullName "ntdef.h") } | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($sc) { $sharedIncDirs += $sc.FullName }
+    }
+    if ($kmLibDirs.Count -eq 0) {
+        $kl = Get-ChildItem -Path (Join-Path $winKits "Lib") -Recurse -Directory -Filter $Arch -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\km\\$Arch$" -and (Test-Path (Join-Path $_.FullName "ntoskrnl.lib")) } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($kl) { $kmLibDirs += $kl.FullName }
+    }
+    if ($umLibDirs.Count -eq 0) {
+        $ul = Get-ChildItem -Path (Join-Path $winKits "Lib") -Recurse -Directory -Filter $Arch -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\um\\$Arch$" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($ul) { $umLibDirs += $ul.FullName }
+    }
+    if (-not $inf2catExe) {
+        $i2c = Get-ChildItem -Path (Join-Path $winKits "bin") -Recurse -File -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($i2c) { $inf2catExe = $i2c.FullName }
+    }
+    if (-not $signtoolExe) {
+        $st = Get-ChildItem -Path (Join-Path $winKits "bin") -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\$hostToolArch\\|\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($st) { $signtoolExe = $st.FullName }
+    }
 }
 
 if ($kmIncDirs.Count -eq 0 -or $sharedIncDirs.Count -eq 0 -or $kmLibDirs.Count -eq 0) {
-    throw "WDK headers/libs not found! kmInc=$($kmIncDirs -join ';') sharedInc=$($sharedIncDirs -join ';') kmLib=$($kmLibDirs -join ';')"
+    throw "WDK headers/libs for $Arch not found! kmInc=$($kmIncDirs -join ';') sharedInc=$($sharedIncDirs -join ';') kmLib=$($kmLibDirs -join ';')"
+}
+
+foreach ($reqLib in @("ntoskrnl.lib", "hal.lib", "wdmsec.lib", "BufferOverflowFastFailK.lib")) {
+    $foundReq = @($kmLibDirs | Where-Object { Test-Path (Join-Path $_ $reqLib) })
+    if ($foundReq.Count -eq 0) {
+        throw "Required WDK $Arch kernel library '$reqLib' not found in $($kmLibDirs -join '; ')"
+    }
 }
 
 Write-Host "WDK KM Include     : $($kmIncDirs -join '; ')"
 Write-Host "WDK Shared Include : $($sharedIncDirs -join '; ')"
-Write-Host "WDK KM Lib x64     : $($kmLibDirs -join '; ')"
+Write-Host "WDK KM Lib ($Arch) : $($kmLibDirs -join '; ')"
+if ($umLibDirs.Count -gt 0) {
+    Write-Host "SDK UM Lib ($Arch) : $($umLibDirs -join '; ')"
+}
 Write-Host "Inf2Cat            : $inf2catExe"
 Write-Host "InfVerif           : $infverifExe"
 Write-Host "SignTool           : $signtoolExe"
 
-# 3. Compile portable C11 core + WDM Boot-Start driver sources (targeting Win10 1809+ & Win11 21H2-25H2!)
+# 3. Compile portable C11 core + WDM Boot-Start driver sources (targeting Win10 1809+ & Win11 x64 / ARM64)
 $sources = @(
     (Join-Path $RootDir "core\cache_core.c"),
     (Join-Path $RootDir "core\cow_log.c"),
@@ -103,11 +217,19 @@ $sources = @(
     (Join-Path $RootDir "driver\driver.c")
 )
 
+$archDefines = if ($Arch -eq "arm64") {
+    @("/D_ARM64_", "/DARM64")
+} else {
+    @("/D_AMD64_", "/DAMD64")
+}
+
 $cflags = @(
     "/nologo", "/c", "/kernel", "/W4", "/WX", "/O2", "/Oi", "/GS", "/sdl-",
-    "/Zp8", "/Gy", "/Zi", "/Zl",
-    "/D_AMD64_", "/DAMD64", "/DWINNT=1",
-    "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000006", # Win10 1809 (RS5) minimum ABI -> runs on ALL Win10 1809+ & Win11!
+    "/Zp8", "/Gy", "/Zi", "/Zl"
+) + $archDefines + @(
+    "/DWINNT=1",
+    "/D_WIN32_WINNT=0x0A00",
+    "/DNTDDI_VERSION=0x0A000006",
     "/DPOOL_NX_OPTIN=1"
 )
 foreach ($d in $kmIncDirs)     { $cflags += "/I$d" }
@@ -119,20 +241,22 @@ $objs = @()
 foreach ($src in $sources) {
     $name = [System.IO.Path]::GetFileNameWithoutExtension($src)
     $obj  = Join-Path $ObjDir "$name.obj"
-    Write-Host "Compiling $name.c ..."
+    Write-Host "Compiling [$Arch] $name.c ..."
     & $clExe @cflags "/Fo$obj" "/Fd$(Join-Path $ObjDir 'anertia.pdb')" $src
-    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed on $src (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe ($Arch) failed on $src (exit $LASTEXITCODE)" }
     $objs += $obj
 }
 
-# 4. Link genuine native x64 Windows Kernel Driver (.sys) with /INTEGRITYCHECK (mandatory for Boot-Start x64!)
+# 4. Link genuine native Windows Kernel Driver (.sys) with /INTEGRITYCHECK (mandatory for Boot-Start x64 & ARM64!)
 $sysOut = Join-Path $OutAbs "anertia.sys"
 $pdbOut = Join-Path $OutAbs "anertia.pdb"
+$machineFlag = if ($Arch -eq "arm64") { "/MACHINE:ARM64" } else { "/MACHINE:X64" }
+
 $lflags = @(
     "/nologo",
     "/DRIVER",
     "/SUBSYSTEM:NATIVE,10.00",
-    "/MACHINE:X64",
+    $machineFlag,
     "/ENTRY:GsDriverEntry",
     "/INTEGRITYCHECK",
     "/NODEFAULTLIB",
@@ -144,26 +268,36 @@ $lflags = @(
     "/OUT:$sysOut"
 )
 foreach ($d in $kmLibDirs) { $lflags += "/LIBPATH:$d" }
+$lflags += "/LIBPATH:$vcLib"
+foreach ($d in $umLibDirs) { $lflags += "/LIBPATH:$d" }
+
 $lflags += @(
-    "/LIBPATH:$vcLib",
     "ntoskrnl.lib",
     "hal.lib",
     "wdmsec.lib",
     "BufferOverflowFastFailK.lib"
 )
 
-Write-Host "Linking $sysOut ..."
-& $linkExe @lflags @objs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed (exit $LASTEXITCODE)" }
+# Official WDK WindowsDriver.arm64.props links arm64rt.lib for ARM64 kernel-mode drivers (__security_push_cookie / intrinsics)
+if ($Arch -eq "arm64") {
+    $arm64RtFound = @(@($kmLibDirs) + @($vcLib) + @($umLibDirs) | Where-Object { Test-Path (Join-Path $_ "arm64rt.lib") })
+    if ($arm64RtFound.Count -gt 0) {
+        $lflags += "arm64rt.lib"
+    }
+}
 
-# 5. Stage INF with current date/version stamp
+Write-Host "Linking [$Arch] $sysOut ..."
+& $linkExe @lflags @objs
+if ($LASTEXITCODE -ne 0) { throw "link.exe ($Arch) failed (exit $LASTEXITCODE)" }
+
+# 5. Stage INF with current UTC date/version stamp
 $infSrc = Join-Path $RootDir "driver\anertia.inf"
 $infOut = Join-Path $OutAbs "anertia.inf"
-$dateStamp = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
+$dateStamp = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
 $infText = (Get-Content -Raw -Path $infSrc) -replace 'DriverVer\s*=\s*[^\r\n]+', "DriverVer   = $dateStamp,$DriverVersion"
 Set-Content -Path $infOut -Value $infText -Encoding ASCII
 
-# 6. Validate INF with Microsoft InfVerif (when present)
+# 6. Validate INF with Microsoft InfVerif (when host-compatible binary is present)
 if ($infverifExe) {
     Write-Host "Validating INF with InfVerif ..."
     & $infverifExe /v $infOut
@@ -172,11 +306,30 @@ if ($infverifExe) {
     }
 }
 
-# 7. Generate Catalog File (anertia.cat) covering Win10 x64 & Win11 x64 via Inf2Cat
+# 7. Generate Catalog File (anertia.cat) via Inf2Cat for target architecture
 if ($inf2catExe) {
-    Write-Host "Generating anertia.cat via Inf2Cat ..."
-    & $inf2catExe "/driver:$OutAbs" "/os:10_X64" "/verbose"
-    if ($LASTEXITCODE -ne 0) { throw "Inf2Cat.exe failed (exit $LASTEXITCODE)" }
+    if ($Arch -eq "arm64") {
+        $arm64OsTokens = @("10_VB_ARM64", "10_RS3_ARM64")
+        $catGenerated = $false
+        foreach ($osTok in $arm64OsTokens) {
+            Write-Host "Generating ARM64 anertia.cat via Inf2Cat (/os:$osTok) ..."
+            & $inf2catExe "/driver:$OutAbs" "/os:$osTok" "/verbose"
+            if ($LASTEXITCODE -eq 0) {
+                $catGenerated = $true
+                break
+            }
+            Write-Warning "Inf2Cat /os:$osTok exited with code $LASTEXITCODE; trying next ARM64 OS token ..."
+        }
+        if (-not $catGenerated) {
+            Write-Host "Querying Inf2Cat /? to list supported ARM64 OS tokens:"
+            & $inf2catExe /?
+            throw "Inf2Cat.exe failed for ARM64 across tokens: $($arm64OsTokens -join ', ')"
+        }
+    } else {
+        Write-Host "Generating x64 anertia.cat via Inf2Cat (/os:10_X64) ..."
+        & $inf2catExe "/driver:$OutAbs" "/os:10_X64" "/verbose"
+        if ($LASTEXITCODE -ne 0) { throw "Inf2Cat.exe failed (exit $LASTEXITCODE)" }
+    }
 } else {
     throw "Inf2Cat.exe not found in WDK NuGet package!"
 }
@@ -184,15 +337,15 @@ if ($inf2catExe) {
 # 8. Sign anertia.sys and anertia.cat (uses provided EV/OV PFX if configured, otherwise generates self-signed Test Cert)
 $certOut = Join-Path $OutAbs "AnertiaTest.cer"
 if ($PfxPath -and (Test-Path $PfxPath)) {
-    Write-Host "Signing with provided certificate: $PfxPath"
+    Write-Host "Signing [$Arch] with provided certificate: $PfxPath"
     $signArgs = @("sign", "/v", "/fd", "SHA256", "/f", $PfxPath)
     if ($PfxPassword) { $signArgs += @("/p", $PfxPassword) }
     & $signtoolExe @signArgs $sysOut
-    if ($LASTEXITCODE -ne 0) { throw "SignTool failed on anertia.sys" }
+    if ($LASTEXITCODE -ne 0) { throw "SignTool failed on $sysOut" }
     & $signtoolExe @signArgs (Join-Path $OutAbs "anertia.cat")
     if ($LASTEXITCODE -ne 0) { throw "SignTool failed on anertia.cat" }
 } else {
-    Write-Host "Generating self-signed Test-Signing certificate (AnertiaTest.cer) ..."
+    Write-Host "Generating self-signed Test-Signing certificate ($certOut) ..."
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
         -Subject "CN=Anertia Open-Source HDD Accelerator Test Cert" `
@@ -204,13 +357,13 @@ if ($PfxPath -and (Test-Path $PfxPath)) {
 
     Export-Certificate -Cert $cert -FilePath $certOut -Type CERT | Out-Null
     $thumb = $cert.Thumbprint
-    Write-Host "Test Cert Thumbprint: $thumb"
+    Write-Host "Test Cert Thumbprint ($Arch): $thumb"
 
     & $signtoolExe sign /v /s My /sha1 $thumb /fd SHA256 $sysOut
-    if ($LASTEXITCODE -ne 0) { throw "SignTool failed on anertia.sys" }
+    if ($LASTEXITCODE -ne 0) { throw "SignTool failed on $sysOut" }
     & $signtoolExe sign /v /s My /sha1 $thumb /fd SHA256 (Join-Path $OutAbs "anertia.cat")
     if ($LASTEXITCODE -ne 0) { throw "SignTool failed on anertia.cat" }
 }
 
-Write-Host "=== WDK BUILD & SIGN COMPLETE ==="
+Write-Host "=== WDK BUILD & SIGN COMPLETE [$Arch] ==="
 Get-ChildItem $OutAbs | Format-Table Name, Length

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
 )
@@ -15,27 +16,57 @@ import (
 const (
 	DefaultCowSizeMB     = 256
 	DefaultHotPackSizeMB = 256
+	MinBackingSizeMB     = 8
 	StateSubDir          = `ProgramData\Anertia`
 	CowFileName          = "anertia_cow.bin"
 	HotPackFileName      = "anertia_hotpack.bin"
+	ServiceName          = "AnertiaSvc"
 )
 
-func DataDirForDrive(drive string) string {
+// DriveOuterStatus reports physical outer-track LBA/LCN placement and lock state for both backing files.
+type DriveOuterStatus struct {
+	DriveLetter    string                  `json:"drive_letter"`
+	VolumeID       uint32                  `json:"volume_id"`
+	VolumeFound    bool                    `json:"volume_found"`
+	VolumeFlags    uint32                  `json:"volume_flags"`
+	CowAttached    bool                    `json:"cow_attached"`
+	CowPinned      bool                    `json:"cow_pinned"`
+	CowPresent     bool                    `json:"cow_present"`
+	CowMetrics     ioctl.OuterTrackMetrics `json:"cow_metrics"`
+	HotPackPresent bool                    `json:"hotpack_present"`
+	HotPackMetrics ioctl.OuterTrackMetrics `json:"hotpack_metrics"`
+}
+
+func normalizeDrive(drive string) string {
 	d := strings.TrimRight(strings.TrimSpace(drive), `\/`)
 	if len(d) == 1 {
 		d += ":"
 	}
+	return strings.ToUpper(d)
+}
+
+func DataDirForDrive(drive string) string {
+	d := normalizeDrive(drive)
 	if strings.EqualFold(d, "C:") {
 		return filepath.Join(`C:\`, StateSubDir)
 	}
 	return filepath.Join(d+`\`, ".Anertia")
 }
 
-// EnsurePreallocatedFile creates or verifies a non-sparse, fully written backing file
+// EnsurePreallocatedFile creates or resizes a non-sparse, fully allocated backing file
 // of exact sizeMB MiB so FSCTL_GET_RETRIEVAL_POINTERS returns real physical disk extents.
+// Passing sizeMB == 0 preserves any existing 4 KiB-aligned file >= 8 MiB, or creates DefaultCowSizeMB.
 func EnsurePreallocatedFile(filePath string, sizeMB uint32) (created bool, err error) {
-	if sizeMB < 8 {
-		sizeMB = 8
+	if sizeMB == 0 {
+		if st, serr := os.Stat(filePath); serr == nil &&
+			st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
+			(st.Size()%4096) == 0 {
+			return false, nil
+		}
+		sizeMB = DefaultCowSizeMB
+	}
+	if sizeMB < MinBackingSizeMB {
+		sizeMB = MinBackingSizeMB
 	}
 	wantBytes := int64(sizeMB) * 1024 * 1024
 	if st, serr := os.Stat(filePath); serr == nil && st.Size() == wantBytes {
@@ -44,16 +75,25 @@ func EnsurePreallocatedFile(filePath string, sizeMB uint32) (created bool, err e
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
 		return false, err
 	}
+	// Clear SYSTEM|HIDDEN before O_TRUNC in case file existed from a previous run.
+	ioctl.ClearSystemHiddenAttrs(filePath)
+
 	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 
-	// Write contiguous zero chunks (1 MiB each) so NTFS allocates real clusters (not sparse!)
+	// Hint full target byte allocation upfront (SetFileInformationByHandle FileAllocationInfo)
+	// so NTFS allocates 1 single contiguous cluster extent before zero-initialization!
+	_ = ioctl.PreallocateFileAllocationSize(f.Fd(), wantBytes)
+
+	// Write contiguous zero chunks (1 MiB each) so NTFS allocates real clusters (not sparse!).
 	chunk := make([]byte, 1024*1024)
 	for i := uint32(0); i < sizeMB; i++ {
 		if _, err := f.Write(chunk); err != nil {
+			_ = f.Close()
+			ioctl.ClearSystemHiddenAttrs(filePath)
 			_ = os.Remove(filePath)
 			return false, fmt.Errorf("preallocate %s failed at %d MiB: %w", filePath, i, err)
 		}
@@ -62,6 +102,36 @@ func EnsurePreallocatedFile(filePath string, sizeMB uint32) (created bool, err e
 		return false, err
 	}
 	return true, nil
+}
+
+// EnsurePreallocatedFileAtLeast leaves an existing backing file untouched when its size is already
+// >= minSizeMB (allowing hotpack-save --size-mb 64 to operate seamlessly while AnertiaSvc holds
+// an exclusive lock on a 256 MiB outer-track anertia_hotpack.bin!).
+func EnsurePreallocatedFileAtLeast(filePath string, minSizeMB uint32) (created bool, err error) {
+	if minSizeMB < MinBackingSizeMB {
+		minSizeMB = MinBackingSizeMB
+	}
+	wantBytes := int64(minSizeMB) * 1024 * 1024
+	if st, serr := os.Stat(filePath); serr == nil && st.Size() >= wantBytes && (st.Size()%4096) == 0 {
+		return false, nil
+	}
+	return EnsurePreallocatedFile(filePath, minSizeMB)
+}
+
+// ZeroCowSuperblock overwrites the first 16 KiB (superblock slots A & B) of an unlocked CoW file
+// without truncating or disturbing its outer-track cluster allocation.
+func ZeroCowSuperblock(filePath string) error {
+	ioctl.ClearSystemHiddenAttrs(filePath)
+	f, err := os.OpenFile(filePath, os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	zeros := make([]byte, 16*1024)
+	if _, err := f.WriteAt(zeros, 0); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // MatchVolumeForDrive maps a drive letter (e.g. "C:") to its Anertia kernel VolumeID + NTFS anchor info.
@@ -82,34 +152,216 @@ func MatchVolumeForDrive(c *ioctl.Client, drive string) (ioctl.VolumeInfo, ioctl
 	return ioctl.VolumeInfo{}, dinfo, fmt.Errorf("drive %s (Disk %d Part %d) not found in Anertia volume table", dinfo.DriveLetter, dinfo.DiskNumber, dinfo.PartitionNumber)
 }
 
-func AttachCowForDrive(c *ioctl.Client, drive string, sizeMB uint32, forceFormat bool) (string, int, error) {
+// FindDriveForVolume maps a kernel VolumeInfo back to its mounted Windows drive letter ("C:".."Z:"), or "".
+func FindDriveForVolume(v ioctl.VolumeInfo) string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	for ch := 'C'; ch <= 'Z'; ch++ {
+		dl := fmt.Sprintf("%c:", ch)
+		if dinfo, err := ioctl.QueryDriveDiskInfo(dl); err == nil {
+			if dinfo.DiskNumber == v.DiskNumber && dinfo.PartitionNumber == v.PartitionNumber {
+				return dinfo.DriveLetter
+			}
+		}
+	}
+	return ""
+}
+
+// AttachLockedCowForDrive preallocates anertia_cow.bin, relocates it to the outermost contiguous
+// platter LCN, locks its clusters exclusively with FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS),
+// queries physical extents AFTER locking (TOC-TOU safe!), and attaches it to anertia.sys with
+// BackingFileHandle and optional CowAttachAutoDetachOnClose.
+func AttachLockedCowForDrive(
+	c *ioctl.Client,
+	drive string,
+	sizeMB uint32,
+	forceFormat bool,
+	autoDetachOnClose bool,
+) (*ioctl.LockedClusterFile, error) {
 	vol, dinfo, err := MatchVolumeForDrive(c, drive)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
-		return "", 0, fmt.Errorf("drive %s is not an active cached HDD volume (SSD pass-through)", dinfo.DriveLetter)
+		return nil, fmt.Errorf("drive %s is not an active cached HDD volume (SSD pass-through)", dinfo.DriveLetter)
+	}
+	if (vol.Flags & ioctl.VolFlagCowLogAttached) != 0 {
+		_ = c.DetachCowLog(vol.VolumeID, true)
+	}
+
+	cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
+	created, err := EnsurePreallocatedFile(cowPath, sizeMB)
+	if err != nil {
+		return nil, err
+	}
+	relocMetrics, err := ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, cowPath, ioctl.DefaultMaxOuterSplits, false)
+	if err != nil {
+		return nil, err
+	}
+	locked, err := ioctl.OpenAndLockFileClusters(dinfo.DriveLetter, cowPath)
+	if err != nil {
+		return nil, err
+	}
+	locked.Metrics.Relocated = relocMetrics.Relocated
+	locked.Metrics.RelocateNote = relocMetrics.RelocateNote
+
+	var req ioctl.CowAttachRequest
+	req.VolumeID = vol.VolumeID
+	req.ExtentCount = uint32(len(locked.Metrics.Extents))
+	if created || forceFormat {
+		req.FormatFresh = 1
+	}
+	if autoDetachOnClose {
+		req.Flags |= ioctl.CowAttachAutoDetachOnClose
+	}
+	req.BackingFileHandle = uint64(locked.Handle)
+	copy(req.Extents[:], locked.Metrics.Extents)
+
+	if err := c.AttachCowLog(req); err != nil {
+		_ = locked.Close()
+		return nil, err
+	}
+	return locked, nil
+}
+
+// PrepareAndLockHotPackForDrive ensures anertia_hotpack.bin exists (preserving any previously sealed
+// cold-boot HotPack without overwriting!), relocates it to the outermost contiguous LCN, and pins its
+// clusters with dwShareMode=0 + FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS).
+func PrepareAndLockHotPackForDrive(drive string, defaultSizeMB uint32) (*ioctl.LockedClusterFile, bool, error) {
+	dinfo, err := ioctl.QueryDriveDiskInfo(drive)
+	if err != nil {
+		return nil, false, err
+	}
+	if defaultSizeMB < MinBackingSizeMB {
+		defaultSizeMB = DefaultHotPackSizeMB
+	}
+	hpPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), HotPackFileName)
+
+	existedValid := false
+	if st, serr := os.Stat(hpPath); serr == nil &&
+		st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
+		(st.Size()%4096) == 0 {
+		existedValid = true
+	} else {
+		if _, err := EnsurePreallocatedFile(hpPath, defaultSizeMB); err != nil {
+			return nil, false, err
+		}
+	}
+
+	relocMetrics, err := ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, hpPath, ioctl.DefaultMaxOuterSplits, false)
+	if err != nil {
+		return nil, existedValid, err
+	}
+	locked, err := ioctl.OpenAndLockFileClusters(dinfo.DriveLetter, hpPath)
+	if err != nil {
+		return nil, existedValid, err
+	}
+	locked.Metrics.Relocated = relocMetrics.Relocated
+	locked.Metrics.RelocateNote = relocMetrics.RelocateNote
+	return locked, existedValid, nil
+}
+
+// AttachCowDirectForDrive preallocates anertia_cow.bin, ensures single-extent contiguity
+// (defragging to outermost LCN when fragmented or forceOuter is true), and attaches it directly
+// without CowAttachAutoDetachOnClose (for standalone CLI operation without AnertiaSvc).
+func AttachCowDirectForDrive(c *ioctl.Client, drive string, sizeMB uint32, forceFormat bool, forceOuter bool) (ioctl.OuterTrackMetrics, error) {
+	vol, dinfo, err := MatchVolumeForDrive(c, drive)
+	if err != nil {
+		return ioctl.OuterTrackMetrics{}, err
+	}
+	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
+		return ioctl.OuterTrackMetrics{}, fmt.Errorf("drive %s is not an active cached HDD volume (SSD pass-through)", dinfo.DriveLetter)
+	}
+	if (vol.Flags & ioctl.VolFlagCowLogAttached) != 0 {
+		_ = c.DetachCowLog(vol.VolumeID, true)
 	}
 	cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
 	created, err := EnsurePreallocatedFile(cowPath, sizeMB)
 	if err != nil {
-		return "", 0, err
+		return ioctl.OuterTrackMetrics{}, err
 	}
-	extents, err := ioctl.QueryFilePhysicalExtents(cowPath, dinfo.BytesPerCluster)
+	metrics, err := ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, cowPath, ioctl.DefaultMaxOuterSplits, forceOuter)
 	if err != nil {
-		return "", 0, err
+		return ioctl.OuterTrackMetrics{}, err
 	}
 	var req ioctl.CowAttachRequest
 	req.VolumeID = vol.VolumeID
-	req.ExtentCount = uint32(len(extents))
+	req.ExtentCount = uint32(len(metrics.Extents))
 	if created || forceFormat {
 		req.FormatFresh = 1
 	}
-	copy(req.Extents[:], extents)
+	copy(req.Extents[:], metrics.Extents)
 	if err := c.AttachCowLog(req); err != nil {
-		return "", len(extents), err
+		return metrics, err
 	}
-	return cowPath, len(extents), nil
+	return metrics, nil
+}
+
+// EnableCowForDrive preallocates anertia_cow.bin cleanly as 1 contiguous extent (defragging to the
+// outermost LCN if fragmented or forceOuter is set), and when AnertiaSvc is installed (and !attachDirect),
+// starts/restarts AnertiaSvc so the long-lived service holds MARK_HANDLE_PROTECT_CLUSTERS + CowAttachAutoDetachOnClose.
+func EnableCowForDrive(
+	c *ioctl.Client,
+	drive string,
+	sizeMB uint32,
+	forceFormat bool,
+	attachDirect bool,
+	forceOuter bool,
+) (ioctl.OuterTrackMetrics, bool, error) {
+	vol, dinfo, err := MatchVolumeForDrive(c, drive)
+	if err != nil {
+		return ioctl.OuterTrackMetrics{}, false, err
+	}
+	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
+		return ioctl.OuterTrackMetrics{}, false, fmt.Errorf("drive %s is not an active cached HDD volume (SSD pass-through)", dinfo.DriveLetter)
+	}
+
+	if !attachDirect && IsServiceInstalled(ServiceName) {
+		_ = StopServiceAndWait(ServiceName, 15*time.Second)
+		if vNow, _, merr := MatchVolumeForDrive(c, dinfo.DriveLetter); merr == nil && (vNow.Flags&ioctl.VolFlagCowLogAttached) != 0 {
+			_ = c.DetachCowLog(vNow.VolumeID, true)
+		}
+
+		cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
+		created, perr := EnsurePreallocatedFile(cowPath, sizeMB)
+		if perr != nil {
+			return ioctl.OuterTrackMetrics{}, false, perr
+		}
+		if forceFormat && !created {
+			if zerr := ZeroCowSuperblock(cowPath); zerr != nil {
+				return ioctl.OuterTrackMetrics{}, false, zerr
+			}
+		}
+		relocMetrics, rerr := ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, cowPath, ioctl.DefaultMaxOuterSplits, forceOuter)
+		if rerr != nil {
+			return ioctl.OuterTrackMetrics{}, false, rerr
+		}
+
+		if serr := StartServiceAndWait(ServiceName, 10*time.Second); serr != nil {
+			return relocMetrics, false, fmt.Errorf("prepared %s, but %s failed to start: %w", cowPath, ServiceName, serr)
+		}
+
+		// Wait up to 8s for AnertiaSvc to lock & attach CoW log in kernel
+		pinned := false
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if vNow, _, merr := MatchVolumeForDrive(c, dinfo.DriveLetter); merr == nil && (vNow.Flags&ioctl.VolFlagCowLogAttached) != 0 {
+				pinned = (vNow.Flags & ioctl.VolFlagCowPinned) != 0
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if liveMetrics, ierr := ioctl.InspectFileOuterTrack(dinfo.DriveLetter, cowPath); ierr == nil {
+			liveMetrics.Relocated = relocMetrics.Relocated
+			liveMetrics.RelocateNote = relocMetrics.RelocateNote
+			return liveMetrics, pinned, nil
+		}
+		return relocMetrics, pinned, nil
+	}
+
+	m, derr := AttachCowDirectForDrive(c, dinfo.DriveLetter, sizeMB, forceFormat, forceOuter)
+	return m, false, derr
 }
 
 func buildHotPackRequest(vol ioctl.VolumeInfo, dinfo ioctl.VolumeDiskInfo, extents []ioctl.CowExtent) ioctl.HotPackRequest {
@@ -130,25 +382,55 @@ func buildHotPackRequest(vol ioctl.VolumeInfo, dinfo ioctl.VolumeDiskInfo, exten
 	return req
 }
 
-func SaveHotPackForDrive(c *ioctl.Client, drive string, sizeMB uint32) (ioctl.HotPackResponse, string, error) {
+func SaveHotPackForDrive(c *ioctl.Client, drive string, sizeMB uint32, forceOuter bool) (ioctl.HotPackResponse, ioctl.OuterTrackMetrics, error) {
 	vol, dinfo, err := MatchVolumeForDrive(c, drive)
 	if err != nil {
-		return ioctl.HotPackResponse{}, "", err
+		return ioctl.HotPackResponse{}, ioctl.OuterTrackMetrics{}, err
 	}
 	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
-		return ioctl.HotPackResponse{}, "", fmt.Errorf("drive %s is not an active cached HDD volume", dinfo.DriveLetter)
+		return ioctl.HotPackResponse{}, ioctl.OuterTrackMetrics{}, fmt.Errorf("drive %s is not an active cached HDD volume", dinfo.DriveLetter)
+	}
+	if sizeMB < MinBackingSizeMB {
+		sizeMB = MinBackingSizeMB
 	}
 	hpPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), HotPackFileName)
-	if _, err := EnsurePreallocatedFile(hpPath, sizeMB); err != nil {
-		return ioctl.HotPackResponse{}, "", err
+
+	// Check if AnertiaSvc already holds anertia_hotpack.bin locked on a contiguous extent
+	metrics, ierr := ioctl.InspectFileOuterTrack(dinfo.DriveLetter, hpPath)
+	if ierr != nil || !metrics.ClusterProtected {
+		if _, perr := EnsurePreallocatedFileAtLeast(hpPath, sizeMB); perr != nil {
+			return ioctl.HotPackResponse{}, ioctl.OuterTrackMetrics{}, perr
+		}
+		metrics, err = ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, hpPath, ioctl.DefaultMaxOuterSplits, forceOuter)
+		if err != nil {
+			return ioctl.HotPackResponse{}, ioctl.OuterTrackMetrics{}, err
+		}
 	}
-	extents, err := ioctl.QueryFilePhysicalExtents(hpPath, dinfo.BytesPerCluster)
-	if err != nil {
-		return ioctl.HotPackResponse{}, "", err
+
+	useExtents := ioctl.TrimExtentsToBytes(metrics.Extents, uint64(sizeMB)*1024*1024)
+	if len(useExtents) == 0 {
+		useExtents = metrics.Extents
 	}
-	req := buildHotPackRequest(vol, dinfo, extents)
+	req := buildHotPackRequest(vol, dinfo, useExtents)
 	resp, err := c.HotPackSave(req)
-	return resp, hpPath, err
+	return resp, metrics, err
+}
+
+// SaveHotPackLocked seals the current L1 hot working set directly into an already-locked HotPack file.
+func SaveHotPackLocked(c *ioctl.Client, drive string, locked *ioctl.LockedClusterFile) (ioctl.HotPackResponse, error) {
+	if locked == nil || len(locked.Metrics.Extents) == 0 {
+		resp, _, err := SaveHotPackForDrive(c, drive, DefaultHotPackSizeMB, false)
+		return resp, err
+	}
+	vol, dinfo, err := MatchVolumeForDrive(c, drive)
+	if err != nil {
+		return ioctl.HotPackResponse{}, err
+	}
+	if (vol.Flags & ioctl.VolFlagCachingActive) == 0 {
+		return ioctl.HotPackResponse{}, fmt.Errorf("drive %s is not an active cached HDD volume", dinfo.DriveLetter)
+	}
+	req := buildHotPackRequest(vol, dinfo, locked.Metrics.Extents)
+	return c.HotPackSave(req)
 }
 
 func LoadHotPackForDrive(c *ioctl.Client, drive string) (ioctl.HotPackResponse, error) {
@@ -166,6 +448,63 @@ func LoadHotPackForDrive(c *ioctl.Client, drive string) (ioctl.HotPackResponse, 
 	}
 	req := buildHotPackRequest(vol, dinfo, extents)
 	return c.HotPackLoad(req)
+}
+
+// LoadHotPackLocked streams a cold-boot HotPack into L1 RAM T2 using already-locked extents.
+func LoadHotPackLocked(c *ioctl.Client, drive string, locked *ioctl.LockedClusterFile) (ioctl.HotPackResponse, error) {
+	if locked == nil || len(locked.Metrics.Extents) == 0 {
+		return LoadHotPackForDrive(c, drive)
+	}
+	vol, dinfo, err := MatchVolumeForDrive(c, drive)
+	if err != nil {
+		return ioctl.HotPackResponse{}, err
+	}
+	req := buildHotPackRequest(vol, dinfo, locked.Metrics.Extents)
+	return c.HotPackLoad(req)
+}
+
+// InspectDriveOuterStatus inspects outer-platter LBA/LCN placement and cluster-lock state on drive.
+func InspectDriveOuterStatus(c *ioctl.Client, drive string) (DriveOuterStatus, error) {
+	dl := normalizeDrive(drive)
+	out := DriveOuterStatus{DriveLetter: dl}
+	if c != nil {
+		if vol, _, err := MatchVolumeForDrive(c, dl); err == nil {
+			out.VolumeFound = true
+			out.VolumeID = vol.VolumeID
+			out.VolumeFlags = vol.Flags
+			out.CowAttached = (vol.Flags & ioctl.VolFlagCowLogAttached) != 0
+			out.CowPinned = (vol.Flags & ioctl.VolFlagCowPinned) != 0
+		}
+	}
+	dataDir := DataDirForDrive(dl)
+	cowPath := filepath.Join(dataDir, CowFileName)
+	if m, err := ioctl.InspectFileOuterTrack(dl, cowPath); err == nil {
+		out.CowPresent = true
+		out.CowMetrics = m
+	}
+	hpPath := filepath.Join(dataDir, HotPackFileName)
+	if m, err := ioctl.InspectFileOuterTrack(dl, hpPath); err == nil {
+		out.HotPackPresent = true
+		out.HotPackMetrics = m
+	}
+	return out, nil
+}
+
+// VerifyDriveCowLock runs the external open + FSCTL_MOVE_FILE lock verification suite on anertia_cow.bin.
+func VerifyDriveCowLock(drive string) (ioctl.VerifyLockReport, error) {
+	dl := normalizeDrive(drive)
+	cowPath := filepath.Join(DataDirForDrive(dl), CowFileName)
+	rep, err := ioctl.VerifyFileClusterLock(dl, cowPath)
+	if err != nil {
+		return rep, err
+	}
+	if c, cerr := ioctl.Open(); cerr == nil {
+		defer c.Close()
+		if vol, _, merr := MatchVolumeForDrive(c, dl); merr == nil {
+			rep.KernelCowPinned = (vol.Flags & ioctl.VolFlagCowPinned) != 0
+		}
+	}
+	return rep, nil
 }
 
 // SaveBootTraceFile persists the kernel's recorded boot hotset block list to disk.

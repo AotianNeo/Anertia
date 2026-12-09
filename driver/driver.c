@@ -135,6 +135,13 @@ static NTSTATUS AnertiaDispatchDefault(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
     if (common->IsControlDevice) {
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        if (sp->MajorFunction == IRP_MJ_CLEANUP &&
+            sp->FileObject != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            /* Crash-safe auto-detach: if the owning service dies (e.g. taskkill /F), flush L1 +
+             * destage all CoW entries to home LBAs + close CoW BEFORE releasing CowBackingFileObj! */
+            IcAutoDetachCowOnControlCleanup(sp->FileObject);
+        }
         NTSTATUS st = (sp->MajorFunction == IRP_MJ_CREATE ||
                        sp->MajorFunction == IRP_MJ_CLOSE ||
                        sp->MajorFunction == IRP_MJ_CLEANUP)

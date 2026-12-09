@@ -15,6 +15,10 @@ const (
 	fsctlGetRetrievalPointers = 0x00090073
 	fsctlGetNtfsVolumeData    = 0x00090064
 	ioctlStorageGetDevNumber  = 0x002D1080
+	ioctlDiskGetLengthInfo    = 0x0007405C
+
+	fileReadAttributes     = 0x00000080
+	fileFlagBackupSemantic = 0x02000000
 )
 
 type Client struct {
@@ -178,27 +182,47 @@ type VolumeDiskInfo struct {
 	DriveLetter     string
 	DiskNumber      uint32
 	PartitionNumber uint32
+	BytesPerSector  uint32
 	BytesPerCluster uint64
+	TotalClusters   uint64
+	VolumeBytes     uint64
 	MftByteOffset   uint64
 }
 
-func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
+func normalizeDriveLetter(driveLetter string) string {
 	dl := strings.TrimRight(strings.TrimSpace(driveLetter), `\/`)
 	if len(dl) == 1 {
 		dl += ":"
 	}
+	return strings.ToUpper(dl)
+}
+
+func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
+	dl := normalizeDriveLetter(driveLetter)
 	volPath := `\\.\` + dl
 	p, err := syscall.UTF16PtrFromString(volPath)
 	if err != nil {
 		return VolumeDiskInfo{}, err
 	}
-	h, err := syscall.CreateFile(p, syscall.GENERIC_READ, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, 0, 0)
+	h, err := syscall.CreateFile(
+		p,
+		syscall.GENERIC_READ,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		0,
+		0,
+	)
 	if err != nil {
 		return VolumeDiskInfo{}, err
 	}
 	defer syscall.CloseHandle(h)
 
-	info := VolumeDiskInfo{DriveLetter: strings.ToUpper(dl), BytesPerCluster: 4096}
+	info := VolumeDiskInfo{
+		DriveLetter:     dl,
+		BytesPerSector:  512,
+		BytesPerCluster: 4096,
+	}
 
 	// 1. IOCTL_STORAGE_GET_DEVICE_NUMBER -> { DeviceType(u32), DeviceNumber(u32), PartitionNumber(u32) }
 	var devNum [12]byte
@@ -208,12 +232,21 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 		info.PartitionNumber = binary.LittleEndian.Uint32(devNum[8:12])
 	}
 
-	// 2. FSCTL_GET_NTFS_VOLUME_DATA -> BytesPerCluster @ offset 44 (u32), MftStartLcn @ offset 64 (i64)
+	// 2. FSCTL_GET_NTFS_VOLUME_DATA -> TotalClusters @ 16 (i64), BytesPerSector @ 40 (u32), BytesPerCluster @ 44 (u32), MftStartLcn @ 64 (i64)
 	var ntfsBuf [128]byte
 	if err := syscall.DeviceIoControl(h, fsctlGetNtfsVolumeData, nil, 0, &ntfsBuf[0], uint32(len(ntfsBuf)), &ret, nil); err == nil && ret >= 72 {
+		totClust := int64(binary.LittleEndian.Uint64(ntfsBuf[16:24]))
+		bps := binary.LittleEndian.Uint32(ntfsBuf[40:44])
+		if bps >= 512 && bps <= 4096 {
+			info.BytesPerSector = bps
+		}
 		bpc := uint64(binary.LittleEndian.Uint32(ntfsBuf[44:48]))
 		if bpc >= 512 && bpc <= 65536 {
 			info.BytesPerCluster = bpc
+		}
+		if totClust > 0 {
+			info.TotalClusters = uint64(totClust)
+			info.VolumeBytes = uint64(totClust) * info.BytesPerCluster
 		}
 		mftLcn := binary.LittleEndian.Uint64(ntfsBuf[64:72])
 		if mftLcn > 0 {
@@ -221,21 +254,27 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 		}
 	}
 
+	// 3. Fallback volume length query via IOCTL_DISK_GET_LENGTH_INFO if non-NTFS
+	if info.VolumeBytes == 0 {
+		var lenBuf [8]byte
+		if err := syscall.DeviceIoControl(h, ioctlDiskGetLengthInfo, nil, 0, &lenBuf[0], 8, &ret, nil); err == nil && ret >= 8 {
+			info.VolumeBytes = binary.LittleEndian.Uint64(lenBuf[0:8])
+		}
+	}
+
 	return info, nil
 }
 
-// QueryFilePhysicalExtents extracts physical byte extents on the volume for a pre-allocated file
-// using FSCTL_GET_RETRIEVAL_POINTERS (required for L2 Sequential CoW Log & Outer-Track HotPack!).
-func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExtent, error) {
+// QueryHandlePhysicalExtents extracts physical byte extents on the volume directly from an already-open
+// file handle using FSCTL_GET_RETRIEVAL_POINTERS (TOC-TOU-safe when called after FSCTL_MARK_HANDLE!).
+func QueryHandlePhysicalExtents(handle uintptr, label string, bytesPerCluster uint64) ([]CowExtent, error) {
+	return queryHandlePhysicalExtents(syscall.Handle(handle), label, bytesPerCluster)
+}
+
+func queryHandlePhysicalExtents(h syscall.Handle, label string, bytesPerCluster uint64) ([]CowExtent, error) {
 	if bytesPerCluster == 0 {
 		bytesPerCluster = 4096
 	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
 	var extents []CowExtent
 	var startVcn int64 = 0
 	outBuf := make([]byte, 64*1024)
@@ -245,7 +284,7 @@ func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExt
 		binary.LittleEndian.PutUint64(inBuf[:], uint64(startVcn))
 		var ret uint32
 		err := syscall.DeviceIoControl(
-			syscall.Handle(f.Fd()),
+			h,
 			fsctlGetRetrievalPointers,
 			&inBuf[0], 8,
 			&outBuf[0], uint32(len(outBuf)),
@@ -257,7 +296,7 @@ func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExt
 			if errno, ok := err.(syscall.Errno); ok && errno == syscall.ERROR_MORE_DATA {
 				more = true
 			} else {
-				return nil, fmt.Errorf("FSCTL_GET_RETRIEVAL_POINTERS failed on %s: %w", filePath, err)
+				return nil, fmt.Errorf("FSCTL_GET_RETRIEVAL_POINTERS failed on %s: %w", label, err)
 			}
 		}
 		if ret < 16 {
@@ -274,7 +313,7 @@ func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExt
 			lcn := int64(binary.LittleEndian.Uint64(outBuf[off+8 : off+16]))
 			clusters := nextVcn - prevVcn
 			if lcn < 0 {
-				return nil, fmt.Errorf("file %s contains sparse/unallocated hole; must be fully allocated", filePath)
+				return nil, fmt.Errorf("file %s contains sparse/unallocated hole; must be fully allocated", label)
 			}
 			if clusters > 0 {
 				ext := CowExtent{
@@ -301,10 +340,39 @@ func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExt
 	}
 
 	if len(extents) == 0 {
-		return nil, fmt.Errorf("no physical extents returned for %s", filePath)
+		return nil, fmt.Errorf("no physical extents returned for %s", label)
 	}
 	if len(extents) > MaxCowExtents {
-		return nil, fmt.Errorf("file %s is too fragmented (%d extents > %d); defragment or recreate on free space", filePath, len(extents), MaxCowExtents)
+		return nil, fmt.Errorf("file %s is too fragmented (%d extents > %d); defragment or recreate on free space", label, len(extents), MaxCowExtents)
 	}
 	return extents, nil
+}
+
+// QueryFilePhysicalExtents extracts physical byte extents on the volume for a pre-allocated file
+// using FILE_READ_ATTRIBUTES + FSCTL_GET_RETRIEVAL_POINTERS (succeeds even when AnertiaSvc holds
+// an exclusive dwShareMode=0 data lock on the file!).
+func QueryFilePhysicalExtents(filePath string, bytesPerCluster uint64) ([]CowExtent, error) {
+	p, err := syscall.UTF16PtrFromString(filePath)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(
+		p,
+		fileReadAttributes,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		fileFlagBackupSemantic,
+		0,
+	)
+	if err != nil {
+		f, ferr := os.Open(filePath)
+		if ferr != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return queryHandlePhysicalExtents(syscall.Handle(f.Fd()), filePath, bytesPerCluster)
+	}
+	defer syscall.CloseHandle(h)
+	return queryHandlePhysicalExtents(h, filePath, bytesPerCluster)
 }

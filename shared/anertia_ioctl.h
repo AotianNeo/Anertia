@@ -86,6 +86,7 @@ typedef int64_t  ic_i64;
 #define IC_VOL_FLAG_BOOT_TRACING     (1u << 6)  /* Currently recording boot hotset LBAs */
 #define IC_VOL_FLAG_HAS_PAGING       (1u << 7)  /* Volume hosts Windows pagefile/hiber/dump */
 #define IC_VOL_FLAG_HONOR_APP_FLUSH  (1u << 8)  /* Strict flush barrier mode */
+#define IC_VOL_FLAG_COW_PINNED       (1u << 9)  /* CoW backing file clusters pinned in kernel */
 
 #define IC_MAX_VOLUMES               16u
 #define IC_MAX_COW_EXTENTS           64u
@@ -190,11 +191,14 @@ typedef struct _IC_COW_EXTENT {
     ic_u64 length_bytes;      /* Must be multiple of 4096 bytes */
 } IC_COW_EXTENT;
 
+#define IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE (1u << 0)
+
 typedef struct _IC_COW_ATTACH_REQUEST {
     ic_u32 volume_id;
-    ic_u32 extent_count;      /* 1..IC_MAX_COW_EXTENTS (1 = ideal single contiguous zone) */
-    ic_u32 format_fresh;      /* 1 = initialize fresh superblock, 0 = recover existing if valid */
-    ic_u32 reserved;
+    ic_u32 extent_count;        /* 1..IC_MAX_COW_EXTENTS */
+    ic_u32 format_fresh;        /* 1 = initialize fresh superblock, 0 = recover existing */
+    ic_u32 flags;               /* bit 0: IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE */
+    ic_u64 backing_file_handle; /* Optional Win32 HANDLE to open MARK_HANDLE_PROTECT_CLUSTERS file (0 if none) */
     IC_COW_EXTENT extents[IC_MAX_COW_EXTENTS];
 } IC_COW_ATTACH_REQUEST;
 

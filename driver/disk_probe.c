@@ -327,6 +327,14 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
             ic_cow_close(Ext->CowLog, FlushDirty ? 1 : 0);
             Ext->CowLog = NULL;
         }
+        InterlockedExchangePointer((PVOID volatile *)&Ext->CowOwnerCtrlFileObj, NULL);
+        {
+            PFILE_OBJECT oldBacking = (PFILE_OBJECT)InterlockedExchangePointer(
+                (PVOID volatile *)&Ext->CowBackingFileObj, NULL);
+            if (oldBacking != NULL) {
+                ObDereferenceObject(oldBacking);
+            }
+        }
         InterlockedDecrement(&g_Ic.ActiveHddCount);
     }
 }

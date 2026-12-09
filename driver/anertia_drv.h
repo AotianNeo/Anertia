@@ -23,6 +23,12 @@
 #include "../core/cow_log.h"
 #include "../core/hotpack.h"
 
+/* Compile-time ABI layout verification (identical across x64 & ARM64) */
+C_ASSERT(sizeof(IC_GLOBAL_STATUS) == 64);
+C_ASSERT(sizeof(IC_VOLUME_INFO) == 176);
+C_ASSERT(sizeof(IC_COW_ATTACH_REQUEST) == 1048);
+C_ASSERT(sizeof(IC_HOTPACK_REQUEST) == 1072);
+
 #define IC_DEV_MAGIC_CTRL   0x43544349u /* 'ICTC' */
 #define IC_DEV_MAGIC_VOL    0x564F4349u /* 'ICOV' */
 #define IC_DRV_POOL_TAG     'DCrI'
@@ -60,6 +66,8 @@ typedef struct _IC_WORKER_CMD {
     ULONG       UlongArg1;
     PVOID       InPtr;
     PVOID       OutPtr;
+    PVOID       PtrArg1;
+    PVOID       PtrArg2;
     ULONG       OutCount;
 } IC_WORKER_CMD;
 
@@ -121,6 +129,8 @@ typedef struct _IC_VOLUME_EXT {
     IC_CACHE       *Cache;
     IC_COW_LOG     *CowLog;
     IC_DISK_OPS     DiskOps;
+    PFILE_OBJECT    CowOwnerCtrlFileObj; /* Control device FILE_OBJECT when IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE is set */
+    PFILE_OBJECT    CowBackingFileObj;   /* Kernel-referenced backing FILE_OBJECT pinning outer-track clusters */
 } IC_VOLUME_EXT;
 
 /* Global driver state */
@@ -171,6 +181,7 @@ NTSTATUS  IcDispatchReadWriteFlush(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS  IcSubmitWorkerCommandSync(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd);
 NTSTATUS  IcFlushVolumeSync(IC_VOLUME_EXT *Ext, BOOLEAN DestageCow);
 void      IcFlushAllVolumesSync(BOOLEAN DestageCow);
+void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
 NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);
 void      IcStopVolumeWorker(IC_VOLUME_EXT *Ext);
 
