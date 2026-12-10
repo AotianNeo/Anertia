@@ -31,12 +31,13 @@ struct TextFmtEntry {
 };
 
 struct D2DContext {
-    ID2D1Factory        *factory;
-    IDWriteFactory      *dwrite;
-    ID2D1DCRenderTarget *rt;
-    ID2D1SolidColorBrush *brush;
-    ID2D1StrokeStyle    *round_stroke;
-    ID2D1Bitmap         *emblem_bmp;
+    ID2D1Factory          *factory;
+    IDWriteFactory        *dwrite;
+    IDWriteFontCollection *sys_fonts;
+    ID2D1DCRenderTarget   *rt;
+    ID2D1SolidColorBrush  *brush;
+    ID2D1StrokeStyle      *round_stroke;
+    ID2D1Bitmap           *emblem_bmp;
 
     /* Stored emblem pixel copy so device-lost recreate restores the bitmap cleanly */
     int      emblem_w;
@@ -63,6 +64,7 @@ struct D2DContext {
     int                 fmt_count;
     int                 fmt_next_evict;
     int                 com_inited;
+    int                 force_software;
 };
 
 static D2D1_COLOR_F color_from_rgb(uint32_t rgb, float alpha) {
@@ -125,7 +127,7 @@ static HRESULT create_rt_resources(struct D2DContext *ctx) {
     release_rt_resources(ctx);
 
     D2D1_RENDER_TARGET_PROPERTIES props;
-    props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    props.type = ctx->force_software ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT;
     props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
     props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
     props.dpiX = 96.0f;
@@ -134,6 +136,12 @@ static HRESULT create_rt_resources(struct D2DContext *ctx) {
     props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
 
     HRESULT hr = ctx->factory->CreateDCRenderTarget(&props, &ctx->rt);
+    if (FAILED(hr) && !ctx->force_software) {
+        /* Win7 SP1 / WinPE / Basic VGA fallback when WDDM 1.1 HW D2D is unavailable */
+        ctx->force_software = 1;
+        props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        hr = ctx->factory->CreateDCRenderTarget(&props, &ctx->rt);
+    }
     if (FAILED(hr)) {
         return hr;
     }
@@ -191,6 +199,58 @@ static int ensure_dib_buffer(struct D2DContext *ctx, int w, int h) {
     return 1;
 }
 
+static int font_family_exists(IDWriteFontCollection *coll, const WCHAR *name) {
+    if (!coll || !name || !name[0]) return 0;
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(coll->FindFamilyName(name, &idx, &exists)) && exists) {
+        return 1;
+    }
+    return 0;
+}
+
+static const WCHAR *resolve_font_family(struct D2DContext *ctx, const WCHAR *requested) {
+    if (!ctx || !ctx->sys_fonts || !requested || !requested[0]) {
+        return requested;
+    }
+    if (font_family_exists(ctx->sys_fonts, requested)) {
+        return requested;
+    }
+
+    static const WCHAR *const kZhCnFallbacks[] = {
+        L"Microsoft YaHei", L"SimHei", L"Segoe UI", NULL
+    };
+    static const WCHAR *const kZhTwFallbacks[] = {
+        L"Microsoft JhengHei", L"PMingLiU", L"Segoe UI", NULL
+    };
+    static const WCHAR *const kJaFallbacks[] = {
+        L"Meiryo UI", L"Meiryo", L"MS UI Gothic", L"Segoe UI", NULL
+    };
+    static const WCHAR *const kMonoFallbacks[] = {
+        L"Lucida Console", L"Courier New", L"Segoe UI", NULL
+    };
+
+    const WCHAR *const *chain = NULL;
+    if (wcscmp(requested, L"Microsoft YaHei UI") == 0) {
+        chain = kZhCnFallbacks;
+    } else if (wcscmp(requested, L"Microsoft JhengHei UI") == 0) {
+        chain = kZhTwFallbacks;
+    } else if (wcscmp(requested, L"Yu Gothic UI") == 0) {
+        chain = kJaFallbacks;
+    } else if (wcscmp(requested, L"Consolas") == 0) {
+        chain = kMonoFallbacks;
+    }
+
+    if (chain) {
+        for (int i = 0; chain[i] != NULL; i++) {
+            if (font_family_exists(ctx->sys_fonts, chain[i])) {
+                return chain[i];
+            }
+        }
+    }
+    return requested;
+}
+
 static IDWriteTextFormat *get_or_create_text_format(
     struct D2DContext *ctx,
     const uint16_t    *family_u16,
@@ -227,9 +287,11 @@ static IDWriteTextFormat *get_or_create_text_format(
         }
     }
 
+    const WCHAR *resolved_fam = resolve_font_family(ctx, fam);
+
     IDWriteTextFormat *fmt = NULL;
     HRESULT hr = ctx->dwrite->CreateTextFormat(
-        fam,
+        resolved_fam,
         NULL,
         (DWRITE_FONT_WEIGHT)weight,
         DWRITE_FONT_STYLE_NORMAL,
@@ -329,6 +391,7 @@ D2DContext *d2d_create(char *err_buf, int err_buf_len) {
         d2d_destroy(ctx);
         return NULL;
     }
+    (void)ctx->dwrite->GetSystemFontCollection(&ctx->sys_fonts, FALSE);
 
     D2D1_STROKE_STYLE_PROPERTIES sprops;
     memset(&sprops, 0, sizeof(sprops));
@@ -363,6 +426,10 @@ void d2d_destroy(D2DContext *ctx) {
     if (ctx->round_stroke) {
         ctx->round_stroke->Release();
         ctx->round_stroke = NULL;
+    }
+    if (ctx->sys_fonts) {
+        ctx->sys_fonts->Release();
+        ctx->sys_fonts = NULL;
     }
     if (ctx->dwrite) {
         ctx->dwrite->Release();
@@ -413,6 +480,7 @@ int d2d_begin_dc(D2DContext *ctx, uintptr_t target_dc_raw, int dst_x, int dst_y,
 
     HRESULT hr = ctx->rt->BindDC(ctx->mem_dc, &sub);
     if (FAILED(hr)) {
+        ctx->force_software = 1;
         if (FAILED(create_rt_resources(ctx))) return 0;
         hr = ctx->rt->BindDC(ctx->mem_dc, &sub);
         if (FAILED(hr)) return 0;

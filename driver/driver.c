@@ -2,6 +2,16 @@
 
 IC_GLOBALS g_Ic;
 
+/* Runtime NT-version-aware pool & MDL flags (default safe for Win7 SP1 / NT 6.1; upgraded in DriverEntry on NT >= 6.2) */
+ULONG g_IcNonPagedPoolType = 0u;
+ULONG g_IcMdlNoExecFlag    = 0u;
+
+C_ASSERT(NonPagedPoolExecute == 0);
+C_ASSERT(NonPagedPoolNx == 512);
+#ifdef MdlMappingNoExecute
+C_ASSERT(MdlMappingNoExecute == 0x40000000u);
+#endif
+
 /* ==================== Global Volume Registry ==================== */
 
 void IcRegisterVolume(IC_VOLUME_EXT *Ext) {
@@ -464,6 +474,22 @@ static NTSTATUS AnertiaDispatchShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 /* ==================== DriverEntry (Boot-Start PnP Volume Filter: Non-Unloadable) ==================== */
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    /* VERY FIRST action before ANY allocation, logging, or MDL mapping:
+     * detect NT >= 6.2 (Win8 / Win8.1 / Win10 / Win11 / ARM64) vs NT 6.1 (Win7 SP1). */
+    {
+        RTL_OSVERSIONINFOW osvi;
+        RtlZeroMemory(&osvi, sizeof(osvi));
+        osvi.dwOSVersionInfoSize = sizeof(osvi);
+        if (NT_SUCCESS(RtlGetVersion(&osvi)) &&
+            (osvi.dwMajorVersion > 6u || (osvi.dwMajorVersion == 6u && osvi.dwMinorVersion >= 2u))) {
+            g_IcNonPagedPoolType = 512u;        /* NonPagedPoolNx (Win8+ / NT 6.2+) */
+            g_IcMdlNoExecFlag    = 0x40000000u; /* MdlMappingNoExecute (Win8+ / NT 6.2+) */
+        } else {
+            g_IcNonPagedPoolType = 0u;          /* NonPagedPool (Win7 SP1 / NT 6.1) */
+            g_IcMdlNoExecFlag    = 0u;
+        }
+    }
+
     RtlZeroMemory(&g_Ic, sizeof(g_Ic));
     g_Ic.DriverObject = DriverObject;
     g_Ic.SystemDiskNumber = -1;

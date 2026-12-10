@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**面向 Windows 10、Windows 11 与 WinPE（x64 & ARM64）的无惯性态内核存储引擎**
+**面向 Windows 7 SP1、Windows 8.1、Windows 10、Windows 11 与 WinPE（x64 & ARM64）的无惯性态内核存储引擎**
 
 <p>
   <a href="README.md">English</a> ·
@@ -13,7 +13,7 @@
   <a href="https://github.com/AotianNeo/Anertia/actions/workflows/ci.yml"><img src="https://github.com/AotianNeo/Anertia/actions/workflows/ci.yml/badge.svg" alt="CI 状态" /></a>
   <a href="https://github.com/AotianNeo/Anertia/releases/latest"><img src="https://img.shields.io/github/v/release/AotianNeo/Anertia?style=flat-square&color=141413" alt="最新版本" /></a>
   <img src="https://img.shields.io/badge/license-MIT-141413?style=flat-square" alt="MIT 协议" />
-  <img src="https://img.shields.io/badge/windows-10%20%2F%2011%20(x64%20%26%20ARM64)-141413?style=flat-square" alt="Windows 10 与 11 x64 及 ARM64" />
+  <img src="https://img.shields.io/badge/windows-7%20SP1%20%2F%208.1%20%2F%2010%20%2F%2011%20(x64%20%26%20ARM64)-141413?style=flat-square" alt="Windows 7 SP1 / 8.1 / 10 / 11 x64 及 ARM64" />
   <img src="https://img.shields.io/badge/WinPE-单文件原生图形界面-FF4F00?style=flat-square" alt="WinPE 单文件原生图形界面" />
 </p>
 
@@ -66,13 +66,13 @@
 - **终结机械盘 100% 活动时间假死** — 在内存中吸收系统更新、浏览器和杀软产生的零碎 4K 随机写，转化为顺序 CoW 日志并以 64 块批量电梯序回刷，前台读取始终优先插队。
 - **电池 / UPS / 台式机电源感知保护** — 自动区分笔记本电池、UPS 与台式机动态调节写缓冲策略，电池电量低于 25% 时立即清空脏块并切换直写保护。
 - **弹性内存池与系统盘多分区协同** — 自动加速系统盘同一物理硬盘上的所有分区（`C:`、`D:` 等，固态盘与其它硬盘零开销直通），内存紧张时毫秒级退让给游戏与浏览器。
-- **单文件五语言 Direct2D 原生图形界面（实机 & WinPE 通用）** — 零 `.NET`、零 WebView2 依赖，200% HiDPI 锐利 DirectWrite 排版，支持 **简体中文、繁體中文、English、日本語、한국어** 瞬时切换与跨架构防误装校验。
+- **单文件五语言 Direct2D 原生图形界面（Win7 SP1 – Win11 & WinPE 通用）** — x64 版采用零 UCRT 依赖（`msvcrt.dll`）、零 `.NET`、零 WebView2 独立单文件，200% HiDPI 锐利 DirectWrite 排版并内置 Win7 软渲染回退，支持 **简体中文、繁體中文、English、日本語、한국어** 瞬时切换与跨架构防误装校验。
 
 ## 真实 7200 转机械盘实机 A/B 实测（Windows 10 x64，QEMU-AEHD 物理盘片仿真）
 
 在真实 **Windows 10 x64**（8 GB 内存，真实 NTFS + WDM `anertia.sys`，`rotation_rate=7200` + 真实 7200 转寻道/旋转/ZBR/刷盘物理引擎）下直接实测：
 
-| 真实 7200 转机械盘场景 | 裸盘 / 纯 ARC 基线 | Anertia v1.2.1（ML 开启） | 物理寻道与实测说明 | 实测提速 |
+| 真实 7200 转机械盘场景 | 裸盘 / 纯 ARC 基线 | Anertia v1.2.2（ML 开启） | 物理寻道与实测说明 | 实测提速 |
 |---|---:|---:|---|---:|
 | **冷开机到桌面与服务就绪** | `110.99 s` *（原版裸盘）* | **`28.05 s`** | 寻道 `13,593` -> **`1,351`**（`-90.1%`，开机命中 `81.2%`） | **`3.96x`** |
 | **300 MiB 冷扫盘 + 64 MiB 热 System32 并发** | `13.12 s` *（纯 ARC）* | **`8.55 s`** | 寻道 `1,144` -> **`818`**（`-28.5%`，误旁路仅 `0.36%`） | **`1.54x`** |
@@ -83,10 +83,12 @@
 
 离线 7200 转 ML vs 纯 ARC 证伪压测（`make bench-ml`）：杀软大扫盘 + 热区 **`+48.2%`（`1.93x`）**、15 应用冷启 **`+52.7%`（`2.12x`）**、多阶段漂移 **`+67.6%`（`3.09x`）**、纯随机对抗 **`-0.00%`（`1.00x`，零退化）**。
 
+同一套统一 x64 二进制在真实 **Windows 7 SP1 x64**（`6.1.7601`，KB4474419）7200 转物理盘片仿真下实测通过：冷开机 **`97.19 s` -> `63.57 s`（`-34.6%`，寻道 `-48.9%`）**、纯冷 256 MiB 128K 顺序读 **`1.43x`**、System32 **`6.98x` / `84.33x`**、随机 4K **`13.63x`**、70R/30W 混合 **`10.16x`**，**`0`** 蓝屏、**`0`** 完整性偏差。
+
 ## 快速上手
 
 1. 前往 [Releases](https://github.com/AotianNeo/Anertia/releases) 下载 **`Anertia-Setup-x64.exe`**（ARM64 设备下载 **`Anertia-Setup-arm64.exe`**）。
-2. **当前运行的 Windows 10/11**：双击运行安装器，选择电源模式，点击 **安装** 并重启电脑*（社区测试签名版需在主板 UEFI 关闭 Secure Boot）*。
+2. **当前运行的 Windows 7 SP1 / 8.1 / 10 / 11**：双击运行安装器，选择电源模式，点击 **安装** 并重启电脑*（Windows 7 SP1 需已安装 SHA-2 补丁 KB4474419；社区测试签名版需在主板 UEFI 关闭 Secure Boot）*。
 3. **WinPE 离线注入**：在 WinPE 中释放完 Windows 镜像至 `C:\` 后直接双击 **`Anertia-Setup-x64.exe`** —— 自动切换 WinPE 模式、校验架构并一键注入驱动与服务，首次开机即生效。
 
 ## 命令行参考

@@ -235,7 +235,7 @@ static BOOLEAN IcCopyToIrpBufferAt(PIRP Irp, ULONG IrpOffset, const void *Src, U
         }
         ULONG avail = mLen - skip;
         ULONG chunk = (rem < avail) ? rem : avail;
-        PVOID dst = MmGetSystemAddressForMdlSafe(m, Priority | MdlMappingNoExecute);
+        PVOID dst = MmGetSystemAddressForMdlSafe(m, Priority | g_IcMdlNoExecFlag);
         if (dst == NULL) return FALSE;
         RtlCopyMemory((UCHAR *)dst + skip, s, chunk);
         s += chunk;
@@ -268,7 +268,7 @@ static BOOLEAN IcCopyFromIrpBufferAt(PIRP Irp, ULONG IrpOffset, void *Dst, ULONG
         }
         ULONG avail = mLen - skip;
         ULONG chunk = (rem < avail) ? rem : avail;
-        PVOID src = MmGetSystemAddressForMdlSafe(m, Priority | MdlMappingNoExecute);
+        PVOID src = MmGetSystemAddressForMdlSafe(m, Priority | g_IcMdlNoExecFlag);
         if (src == NULL) return FALSE;
         RtlCopyMemory(d, (const UCHAR *)src + skip, chunk);
         d += chunk;
@@ -1319,7 +1319,7 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
             if (ic_cache_is_full_hit(Ext->Cache, off, len)) {
                 if (singleContig) {
                     PVOID flatBuf = (Irp->MdlAddress != NULL)
-                                    ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
+                                    ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | g_IcMdlNoExecFlag)
                                     : Irp->AssociatedIrp.SystemBuffer;
                     if (flatBuf != NULL && ic_cache_try_read_hit(Ext->Cache, off, flatBuf, len)) {
                         if (allowRa) {

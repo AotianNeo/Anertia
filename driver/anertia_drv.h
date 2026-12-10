@@ -307,6 +307,8 @@ typedef struct _IC_GLOBALS {
 } IC_GLOBALS;
 
 extern IC_GLOBALS g_Ic;
+extern ULONG      g_IcNonPagedPoolType;
+extern ULONG      g_IcMdlNoExecFlag;
 
 /* ==================== Cross-file Prototypes ==================== */
 

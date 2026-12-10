@@ -403,4 +403,58 @@ func TestFindAnertiaOemInfsDismWhitespaceAndTableFormats(t *testing.T) {
 	if got := FindAnertiaOemInfs(dismTable); !reflect.DeepEqual(got, []string{"oem7.inf"}) {
 		t.Fatalf("DISM table parse = %v, want [oem7.inf]", got)
 	}
+
+	// Windows 7 SP1 / Windows 8.1 English `pnputil -e` omits Original Name and prints Provider/Signer only
+	win7En := "Microsoft PnP Utility\r\n\r\n" +
+		"Published name :            oem3.inf\r\n" +
+		"Driver package provider :   Intel Corporation\r\n" +
+		"Class :                     IDE ATA/ATAPI controllers\r\n" +
+		"Driver date and version :   06/21/2006 6.1.7601.17514\r\n" +
+		"Signer name :               Microsoft Windows\r\n\r\n" +
+		"Published name :            oem14.inf\r\n" +
+		"Driver package provider :   Anertia Project\r\n" +
+		"Class :                     Storage volume\r\n" +
+		"Driver date and version :   12/10/2026 1.2.1.0\r\n" +
+		"Signer name :               Anertia Test Signing\r\n\r\n" +
+		"Published name :            oem15.inf\r\n" +
+		"Driver package provider :   Realtek\r\n" +
+		"Class :                     Network adapters\r\n"
+	if got := FindAnertiaOemInfs(win7En); !reflect.DeepEqual(got, []string{"oem14.inf"}) {
+		t.Fatalf("Win7 English pnputil -e parse = %v, want [oem14.inf]", got)
+	}
+
+	// Windows 7 SP1 / Windows 8.1 zh-CN `pnputil -e`
+	win7Zh := "Microsoft PnP 工具\r\n\r\n" +
+		"发布名称 :            oem2.inf\r\n" +
+		"驱动程序包提供程序 :   Microsoft\r\n" +
+		"类 :                  系统设备\r\n\r\n" +
+		"发布名称 :            OEM19.INF\r\n" +
+		"驱动程序包提供程序 :   Anertia Project\r\n" +
+		"类 :                  存储卷\r\n" +
+		"驱动程序日期和版本 :   12/10/2026 1.2.1.0\r\n" +
+		"签名程序名称 :         Anertia Test Signing\r\n"
+	if got := FindAnertiaOemInfs(win7Zh); !reflect.DeepEqual(got, []string{"oem19.inf"}) {
+		t.Fatalf("Win7 zh-CN pnputil -e parse = %v, want [oem19.inf]", got)
+	}
+}
+
+func TestNtfsDisableLastAccessValue(t *testing.T) {
+	cases := []struct {
+		existing uint32
+		exists   bool
+		want     uint32
+	}{
+		{0, false, 1},                 // Missing -> Win7/8.1-safe plain 1
+		{0, true, 1},                  // Win7/8.1 enabled (0) -> 1
+		{1, true, 1},                  // Win7/8.1 disabled (1) -> 1
+		{0x80000000, true, 0x80000001}, // Win10 1803+ system-managed enabled -> 0x80000001
+		{0x80000001, true, 0x80000001}, // Win10 1803+ user-managed disabled -> 0x80000001
+		{0x80000002, true, 0x80000001}, // Win10 1803+ system-managed enabled -> 0x80000001
+		{0x80000003, true, 0x80000001}, // Win10 1803+ system-managed disabled -> 0x80000001
+	}
+	for _, tc := range cases {
+		if got := NtfsDisableLastAccessValue(tc.existing, tc.exists); got != tc.want {
+			t.Errorf("NtfsDisableLastAccessValue(0x%08X, %v) = 0x%08X, want 0x%08X", tc.existing, tc.exists, got, tc.want)
+		}
+	}
 }

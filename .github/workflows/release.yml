@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.1)'
+        description: 'Release tag (e.g. v1.2.2)'
         required: true
         type: string
 
@@ -138,28 +138,178 @@ jobs:
               }
           }
 
-      - name: Build Go CLI, SCM Service (CGO=0) & Signed Direct2D/DirectWrite GUI Installers (CGO+Zig, x64 & ARM64)
+      - name: Install go-legacy-win7 (v1.27.5-1) for Win7-Compatible x64 EXEs
+        shell: pwsh
+        run: |
+          $win7Ver = "1.27.5-1"
+          $zipPath = "build\go-legacy-win7-$win7Ver.zip"
+          $extractDir = "build\go-legacy-win7"
+          New-Item -ItemType Directory -Force -Path "build" | Out-Null
+          $url = "https://github.com/thongtech/go-legacy-win7/releases/download/v$win7Ver/go-legacy-win7-$win7Ver.windows_amd64.zip"
+          Write-Host "Downloading $url ..."
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                  Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                  break
+              } catch {
+                  if ($attempt -eq 3) { throw }
+                  Write-Warning "Download attempt $attempt failed: $($_.Exception.Message); retrying ..."
+                  Start-Sleep -Seconds 3
+              }
+          }
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $goExe = (Get-ChildItem -Path $extractDir -Recurse -File -Filter "go.exe" | Select-Object -First 1).FullName
+          if (-not $goExe) { throw "go.exe not found inside $extractDir" }
+          $goWin7Root = Split-Path (Split-Path $goExe -Parent) -Parent
+          Write-Host "Installed go-legacy-win7 root: $goWin7Root"
+          $prevGoroot = $env:GOROOT
+          try {
+              $env:GOROOT = $goWin7Root
+              $env:GOTOOLCHAIN = "local"
+              & $goExe version
+              if ($LASTEXITCODE -ne 0) { throw "go-legacy-win7 version check failed" }
+          } finally {
+              $env:GOROOT = $prevGoroot
+          }
+          "GO_WIN7_ROOT=$goWin7Root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install llvm-mingw (20261202-msvcrt) for Zero-UCRT Win7 x64 GUI
+        shell: pwsh
+        run: |
+          $mingwTag = "20261202"
+          $zipPath = "build\llvm-mingw-$mingwTag-msvcrt-x86_64.zip"
+          $extractDir = "build\llvm-mingw-msvcrt"
+          New-Item -ItemType Directory -Force -Path "build" | Out-Null
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$mingwTag/llvm-mingw-$mingwTag-msvcrt-x86_64.zip"
+          Write-Host "Downloading $url ..."
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                  Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                  break
+              } catch {
+                  if ($attempt -eq 3) { throw }
+                  Write-Warning "Download attempt $attempt failed: $($_.Exception.Message); retrying ..."
+                  Start-Sleep -Seconds 3
+              }
+          }
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $clangExe = (Get-ChildItem -Path $extractDir -Recurse -File -Filter "x86_64-w64-mingw32-clang.exe" | Select-Object -First 1).FullName
+          if (-not $clangExe) { throw "x86_64-w64-mingw32-clang.exe not found inside $extractDir" }
+          $mingwBin = Split-Path $clangExe -Parent
+          Write-Host "Installed llvm-mingw msvcrt bin: $mingwBin"
+          & $clangExe --version | Select-Object -First 2
+          if ($LASTEXITCODE -ne 0) { throw "llvm-mingw clang version check failed" }
+          "LLVM_MINGW_MSVCRT_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Go CLI, SCM Service (CGO=0) & Signed Direct2D/DirectWrite GUI Installers (x64 Win7 msvcrt & ARM64 Zig)
         shell: pwsh
         env:
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
           zig version
+          $goWin7Root = $env:GO_WIN7_ROOT
+          $goWin7Exe = Join-Path $goWin7Root "bin\go.exe"
+          if (-not (Test-Path $goWin7Exe)) { throw "Missing go-legacy-win7 at $goWin7Exe" }
+          $mingwBin = $env:LLVM_MINGW_MSVCRT_BIN
+          $mingwCc  = Join-Path $mingwBin "x86_64-w64-mingw32-clang.exe"
+          $mingwCxx = Join-Path $mingwBin "x86_64-w64-mingw32-clang++.exe"
+          if (-not (Test-Path $mingwCc) -or -not (Test-Path $mingwCxx)) { throw "Missing llvm-mingw msvcrt compiler in $mingwBin" }
+
+          function Assert-PeImports {
+              param(
+                  [string]$PePath,
+                  [string]$Arch,
+                  [uint16]$ExpectedMachine,
+                  [uint16]$ExpectedSubsys
+              )
+              $exeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $PePath).Path)
+              $peOff = [BitConverter]::ToInt32($exeBytes, 0x3C)
+              $machine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
+              $numSecs = [BitConverter]::ToUInt16($exeBytes, $peOff + 6)
+              $optSize = [BitConverter]::ToUInt16($exeBytes, $peOff + 20)
+              $optOff = $peOff + 24
+              $subMaj = [BitConverter]::ToUInt16($exeBytes, $optOff + 48)
+              $subMin = [BitConverter]::ToUInt16($exeBytes, $optOff + 50)
+              $subsys = [BitConverter]::ToUInt16($exeBytes, $optOff + 68)
+              if ($machine -ne $ExpectedMachine -or $subsys -ne $ExpectedSubsys) {
+                  throw "Unexpected PE header on $PePath (Machine=0x$($machine.ToString('X4')), Subsystem=$subsys)"
+              }
+              if ($Arch -eq "x64" -and ($subMaj -gt 6 -or ($subMaj -eq 6 -and $subMin -gt 1))) {
+                  throw "Win7-incompatible SubsystemVersion $subMaj.$subMin on x64 binary $PePath (must be <= 6.01)"
+              }
+              $impRva = [BitConverter]::ToUInt32($exeBytes, $optOff + 120)
+              $secOff = $optOff + $optSize
+              $rvaToOff = {
+                  param([uint32]$rva)
+                  for ($si = 0; $si -lt $numSecs; $si++) {
+                      $s = $secOff + ($si * 40)
+                      $vsize = [BitConverter]::ToUInt32($exeBytes, $s + 8)
+                      $vaddr = [BitConverter]::ToUInt32($exeBytes, $s + 12)
+                      $rsize = [BitConverter]::ToUInt32($exeBytes, $s + 16)
+                      $rptr  = [BitConverter]::ToUInt32($exeBytes, $s + 20)
+                      $span  = [Math]::Max($vsize, $rsize)
+                      if ($rva -ge $vaddr -and $rva -lt ($vaddr + $span)) {
+                          return [int]($rptr + ($rva - $vaddr))
+                      }
+                  }
+                  return -1
+              }
+              $importedDlls = @()
+              if ($impRva -ne 0) {
+                  $impOff = & $rvaToOff $impRva
+                  while ($impOff -ge 0) {
+                      $nameRva = [BitConverter]::ToUInt32($exeBytes, $impOff + 12)
+                      if ($nameRva -eq 0) { break }
+                      $nameOff = & $rvaToOff $nameRva
+                      if ($nameOff -ge 0) {
+                          $end = $nameOff
+                          while ($end -lt $exeBytes.Length -and $exeBytes[$end] -ne 0) { $end++ }
+                          $importedDlls += [System.Text.Encoding]::ASCII.GetString($exeBytes, $nameOff, $end - $nameOff)
+                      }
+                      $impOff += 20
+                  }
+              }
+              Write-Host ("[{0}] {1}: Machine=0x{2:X4} Subsys={3} ({4}.{5:D2}) Imports: {6}" -f $Arch, $PePath, $machine, $subsys, $subMaj, $subMin, ($importedDlls -join ', '))
+              foreach ($dll in $importedDlls) {
+                  if ($dll -match '^(libstdc\+\+|libgcc|libwinpthread|libc\+\+\.dll|libunwind\.dll)') {
+                      throw "Unexpected non-Windows runtime DLL imported by $PePath`: $dll"
+                  }
+                  if ($Arch -eq "x64" -and $dll -match '^(bcryptprimitives\.dll|api-ms-win-core-synch-l1-2-0\.dll|api-ms-win-crt-|ucrtbase\.dll)') {
+                      throw "Win7-incompatible DLL imported by x64 binary $PePath`: $dll"
+                  }
+              }
+          }
+
+          $origGoroot = $env:GOROOT
           $env:CGO_ENABLED = "0"
           Push-Location cmd
           $env:GOOS = "windows"
 
-          $env:GOARCH = "amd64"
-          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
-          if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (x64) failed" }
-          go build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
-          if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (x64) failed" }
+          # Build Win7-compatible x64 CLI & Service with go-legacy-win7
+          try {
+              $env:GOARCH = "amd64"
+              $env:GOROOT = $goWin7Root
+              $env:GOTOOLCHAIN = "local"
+              & $goWin7Exe build -ldflags="-s -w" -o ..\dist\package-x64\anertia-ctl.exe .\anertia-ctl
+              if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (x64 win7) failed" }
+              & $goWin7Exe build -ldflags="-s -w" -o ..\dist\package-x64\anertia-svc.exe .\anertia-svc
+              if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (x64 win7) failed" }
+          } finally {
+              $env:GOROOT = $origGoroot
+          }
 
+          # Build ARM64 CLI & Service with official Go 1.22
           $env:GOARCH = "arm64"
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-ctl.exe .\anertia-ctl
           if ($LASTEXITCODE -ne 0) { throw "go build anertia-ctl (arm64) failed" }
           go build -ldflags="-s -w" -o ..\dist\package-arm64\anertia-svc.exe .\anertia-svc
           if ($LASTEXITCODE -ne 0) { throw "go build anertia-svc (arm64) failed" }
           Pop-Location
+
+          Assert-PeImports -PePath "dist\package-x64\anertia-ctl.exe" -Arch "x64" -ExpectedMachine 0x8664 -ExpectedSubsys 3
+          Assert-PeImports -PePath "dist\package-x64\anertia-svc.exe" -Arch "x64" -ExpectedMachine 0x8664 -ExpectedSubsys 3
 
           $hostToolArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
           $signtoolExe = (Get-ChildItem -Path packages -Recurse -File -Filter "signtool.exe" -ErrorAction SilentlyContinue |
@@ -174,8 +324,8 @@ jobs:
           $pfxPath = "build\release_cert.pfx"
           $payloadDir = "cmd\anertia-gui\payload"
           $guiTargets = @(
-              @{ Arch = "x64";   GoArch = "amd64"; ZigTarget = "x86_64-windows-gnu";  PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664 },
-              @{ Arch = "arm64"; GoArch = "arm64"; ZigTarget = "aarch64-windows-gnu"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64 }
+              @{ Arch = "x64";   GoArch = "amd64"; ZigTarget = "x86_64-windows-gnu";  PkgDir = "dist\package-x64";   ExpectedMachine = 0x8664; UseWin7Go = $true },
+              @{ Arch = "arm64"; GoArch = "arm64"; ZigTarget = "aarch64-windows-gnu"; PkgDir = "dist\package-arm64"; ExpectedMachine = 0xAA64; UseWin7Go = $false }
           )
           try {
               foreach ($gt in $guiTargets) {
@@ -190,14 +340,27 @@ jobs:
 
                   $setupOut = "dist\Anertia-Setup-$($gt.Arch).exe"
                   Push-Location cmd
-                  $env:CGO_ENABLED = "1"
-                  $env:GOOS = "windows"
-                  $env:GOARCH = $gt.GoArch
-                  $env:CC = "zig cc -target $($gt.ZigTarget)"
-                  $env:CXX = "zig c++ -target $($gt.ZigTarget)"
-                  go build -ldflags "-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "..\$setupOut" .\anertia-gui
-                  $buildExit = $LASTEXITCODE
-                  Pop-Location
+                  try {
+                      $env:CGO_ENABLED = "1"
+                      $env:GOOS = "windows"
+                      $env:GOARCH = $gt.GoArch
+                      if ($gt.UseWin7Go) {
+                          $env:CC = $mingwCc
+                          $env:CXX = $mingwCxx
+                          $env:GOROOT = $goWin7Root
+                          $env:GOTOOLCHAIN = "local"
+                          & $goWin7Exe build -ldflags "-H=windowsgui -s -w -extldflags '-Wl,--subsystem,windows -static-libstdc++ -static-libgcc'" -o "..\$setupOut" .\anertia-gui
+                      } else {
+                          $env:CC = "zig cc -target $($gt.ZigTarget)"
+                          $env:CXX = "zig c++ -target $($gt.ZigTarget)"
+                          $env:GOROOT = $origGoroot
+                          go build -ldflags "-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "..\$setupOut" .\anertia-gui
+                      }
+                      $buildExit = $LASTEXITCODE
+                  } finally {
+                      $env:GOROOT = $origGoroot
+                      Pop-Location
+                  }
                   if ($buildExit -ne 0) { throw "go build Anertia-Setup-$($gt.Arch).exe failed (exit $buildExit)" }
 
                   if (Test-Path $pfxPath) {
@@ -212,58 +375,9 @@ jobs:
 
                   $sigSetup = Get-AuthenticodeSignature $setupOut
                   if (-not $sigSetup.SignerCertificate) { throw "$setupOut is missing Authenticode signature!" }
+                  Write-Host "[$($gt.Arch)] $setupOut SignedBy=$($sigSetup.SignerCertificate.Subject)"
 
-                  $exeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $setupOut).Path)
-                  $peOff = [BitConverter]::ToInt32($exeBytes, 0x3C)
-                  $machine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
-                  $numSecs = [BitConverter]::ToUInt16($exeBytes, $peOff + 6)
-                  $optSize = [BitConverter]::ToUInt16($exeBytes, $peOff + 20)
-                  $optOff = $peOff + 24
-                  $subsys = [BitConverter]::ToUInt16($exeBytes, $optOff + 68)
-                  Write-Host ("[{0}] {1}: Machine=0x{2:X4} Subsystem={3} SignedBy={4}" -f $gt.Arch, $setupOut, $machine, $subsys, $sigSetup.SignerCertificate.Subject)
-                  if ($machine -ne $gt.ExpectedMachine -or $subsys -ne 2) {
-                      throw "Unexpected GUI Setup PE header on $setupOut (Machine=0x$($machine.ToString('X4')), Subsystem=$subsys)"
-                  }
-
-                  # Audit actual PE32+ Import Directory Table for zero non-Windows runtime DLLs
-                  $impRva = [BitConverter]::ToUInt32($exeBytes, $optOff + 120)
-                  $secOff = $optOff + $optSize
-                  $rvaToOff = {
-                      param([uint32]$rva)
-                      for ($si = 0; $si -lt $numSecs; $si++) {
-                          $s = $secOff + ($si * 40)
-                          $vsize = [BitConverter]::ToUInt32($exeBytes, $s + 8)
-                          $vaddr = [BitConverter]::ToUInt32($exeBytes, $s + 12)
-                          $rsize = [BitConverter]::ToUInt32($exeBytes, $s + 16)
-                          $rptr  = [BitConverter]::ToUInt32($exeBytes, $s + 20)
-                          $span  = [Math]::Max($vsize, $rsize)
-                          if ($rva -ge $vaddr -and $rva -lt ($vaddr + $span)) {
-                              return [int]($rptr + ($rva - $vaddr))
-                          }
-                      }
-                      return -1
-                  }
-                  $importedDlls = @()
-                  if ($impRva -ne 0) {
-                      $impOff = & $rvaToOff $impRva
-                      while ($impOff -ge 0) {
-                          $nameRva = [BitConverter]::ToUInt32($exeBytes, $impOff + 12)
-                          if ($nameRva -eq 0) { break }
-                          $nameOff = & $rvaToOff $nameRva
-                          if ($nameOff -ge 0) {
-                              $end = $nameOff
-                              while ($end -lt $exeBytes.Length -and $exeBytes[$end] -ne 0) { $end++ }
-                              $importedDlls += [System.Text.Encoding]::ASCII.GetString($exeBytes, $nameOff, $end - $nameOff)
-                          }
-                          $impOff += 20
-                      }
-                  }
-                  Write-Host "[$($gt.Arch)] Imported DLLs: $($importedDlls -join ', ')"
-                  foreach ($dll in $importedDlls) {
-                      if ($dll -match '^(libstdc\+\+|libgcc|libwinpthread)') {
-                          throw "Unexpected non-Windows runtime DLL imported by $setupOut`: $dll"
-                      }
-                  }
+                  Assert-PeImports -PePath $setupOut -Arch $gt.Arch -ExpectedMachine $gt.ExpectedMachine -ExpectedSubsys 2
 
                   Copy-Item $setupOut (Join-Path $gt.PkgDir "Anertia-Setup-$($gt.Arch).exe") -Force
               }
@@ -346,22 +460,26 @@ jobs:
           $zipX64   = "dist\Anertia-$tag-win-x64.zip"
           $zipArm64 = "dist\Anertia-$tag-win-arm64.zip"
           $notes = @"
-          ## Anertia $tag — Zero-Inertia Kernel Storage Engine for Windows 10, Windows 11 & WinPE (x64 & ARM64)
+          ## Anertia $tag — Zero-Inertia Kernel Storage Engine for Windows 7 SP1, Windows 8.1, Windows 10, Windows 11 & WinPE (x64 & ARM64)
 
           *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
           ### Highlights in $tag
-          - **Zero-Missed-Revolution Cold Sequential Read Pipeline (`v1.2.1`)**:
+          - **Unified Windows 7 SP1 (KB4474419) / 8.1 / 10 / 11 x64 Driver & Zero-UCRT Native GUI (`v1.2.2`)**:
+            - **Single Universal x64 Kernel Binary**: Runtime `RtlGetVersion` NX pool & `MdlMappingNoExecute` opt-in (`NonPagedPoolNx` on NT >= 6.2, `NonPagedPool` on Win7 SP1), `/SUBSYSTEM:NATIVE,6.01` + `BufferOverflowK.lib` (zero `ExAllocatePool2`, zero `int 0x29` `__fastfail`).
+            - **Zero-UCRT Native Direct2D Installer & CLI/Service**: x64 binaries built with `go-legacy-win7` + `llvm-mingw msvcrt` import only inbox Win7 SP1 system DLLs (`d2d1`, `DWrite`, `GDI32`, `ole32`, `KERNEL32`, `msvcrt`), with 3-tier DPI cascade, DirectWrite font & software D2D fallbacks, Win7/8.1 `pnputil -e`/`-f -d` support, and PowerShell 2.0 script compatibility.
+            - **Live Windows 7 SP1 x64 7200-RPM Verification**: Booting real Win7 Ultimate SP1 (`6.1.7601`) off 7200-RPM PlatterSim AHCI `C:` — cold boot `97.19 s -> 63.57 s` (`-34.6%`, seeks `-48.9%`), pure-cold 256 MiB 128K seq read `1.43x`, System32 `6.98x`/`84.33x`, rand 4K `13.63x`, mixed 70R/30W `10.16x`, `0` BSODs, `0` SHA-256 mismatches, `0` uninstall residuals.
+          - **Zero-Missed-Revolution Cold Sequential Read Pipeline**:
             - **Read-First Worker Preemption + 16-Slot Recycled 128 KiB Bounce Pool + 2-Slot Async Sequential Read-Ahead (`ReadyItem` single-copy) + 500 ms Foreground-Read Grace Window**: Eliminates sequential Q1 missed revolutions on spinning 7200-RPM platters (`2.14x` faster pure-cold 256 MiB 128 KB sequential read `43.52 -> 93.33 MB/s`, `-76.8%` missed revolutions; `anertia-ctl bench` flipped `0.23x -> 1.35x`) while preserving exact `T1` / TinyLFU / online GBDT accounting and full Q8/Q16 NCQ SATF concurrency.
           - **Machine-Learning Cache Engine (Control-Plane ML, O(1) Zero-FP Kernel Data-Plane)**:
             - **Zero-FPU Q10 Integer GBDT Admission & 4-Way Belady Eviction**: Blocks one-shot cold scans (Defender / backups) from polluting hot RAM (`1.54x` faster live 7200-RPM Scan+Hot, `-28.5%` seeks, `0.36%` false bypass) with automatic circuit-breaker fallback.
             - **Online Markov App-Launch Elevator Prefetcher**: Learns scattered cold DLL/app launch chains in user-mode `AnertiaSvc` and prefetches upcoming blocks in ascending LBA order (`8.20x` faster tail launch, `96.8%` precision, `-67.1%` disk reads).
           - **Sub-30s 7200-RPM Cold Boot & Fail-Closed HotPack Coherence**: Preserves partial 4 KiB NTFS/registry boot blocks via `valid_mask`, cutting real 7200-RPM Win10 cold boot from **`110.99 s` to `28.05 s` (`3.96x`, `-90.1%` seeks)** — backed by single-use Consume-on-Load and shutdown finalization for 100% crash/upgrade safety.
           - **64-Block Batched CoW Elevator Destage & Instant Container Allocation**: Cuts heavy CoW destage + integrity verification by **`7.28x`** (`205.7 s -> 28.3 s`), with in-place contiguous `SetFileValidData` allocation (zero unnecessary outer-track copy churn).
-          - **Single-File Multi-Language Native Direct2D/DirectWrite GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean on both Live Windows 10/11 and WinPE.
+          - **Single-File Multi-Language Native Direct2D/DirectWrite GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean on Live Windows 7 SP1 / 8.1 / 10 / 11 and WinPE.
 
           ### Downloads
-          - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 10/11 & WinPE (**x64**)
+          - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 7 SP1 / 8.1 / 10 / 11 & WinPE (**x64**)
           - **`Anertia-Setup-arm64.exe`** — Standalone 1-click GUI Installer for Windows 11 & WinPE (**ARM64**)
           - **`Anertia-$tag-win-x64.zip`** (`Anertia-win64-pe.zip`) — Full x64 Driver + GUI + CLI + Service bundle
           - **`Anertia-$tag-win-arm64.zip`** (`Anertia-win-arm64-pe.zip`) — Full ARM64 Driver + GUI + CLI + Service bundle

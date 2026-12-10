@@ -1109,9 +1109,11 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		regCloseKey(hVss)
 	}
 
-	// 5. Safe offline NTFS HDD optimization: suppress unnecessary LastAccess timestamp writes (Windows system-managed)
+	// 5. Safe NTFS HDD optimization: suppress unnecessary LastAccess timestamp writes
+	//    while preserving Win7/Win8.1 (1) vs Win10 1803+/Win11 (0x80000001) format.
 	if hFs, ferr := regCreateKey(hkeyLocalMachine, csBase+`\Control\FileSystem`); ferr == nil {
-		_ = regSetDword(hFs, "NtfsDisableLastAccessUpdate", 0x80000001)
+		cur, hasCur := regQueryDwordChecked(hFs, "NtfsDisableLastAccessUpdate")
+		_ = regSetDword(hFs, "NtfsDisableLastAccessUpdate", NtfsDisableLastAccessValue(cur, hasCur))
 		_ = regFlushKey(hFs)
 		regCloseKey(hFs)
 	}
@@ -1695,15 +1697,25 @@ func UninstallLive(disableTestSign bool) (InjectReport, error) {
 		return rep, verr
 	}
 
-	// 7. Remove any published Anertia oem*.inf packages from Windows Driver Store via pnputil
-	if out, perr := runCmd("pnputil.exe", "/enum-drivers"); perr == nil {
-		for _, oem := range FindAnertiaOemInfs(out) {
+	// 7. Remove any published Anertia oem*.inf packages from Windows Driver Store via pnputil.
+	//    Win10/11 uses `/enum-drivers` + `/delete-driver <oem> /uninstall /force`;
+	//    Win7 SP1 / Win8.1 pnputil.exe only supports `-e` + `-f -d <oem>`.
+	enumOut, enumErr := runCmd("pnputil.exe", "/enum-drivers")
+	if enumErr != nil {
+		if legacyOut, legacyErr := runCmd("pnputil.exe", "-e"); legacyErr == nil {
+			enumOut, enumErr = legacyOut, nil
+		}
+	}
+	if enumErr == nil {
+		for _, oem := range FindAnertiaOemInfs(enumOut) {
 			if dout, derr := runCmd("pnputil.exe", "/delete-driver", oem, "/uninstall", "/force"); derr != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil /delete-driver %s warning: %s (%v)", oem, dout, derr))
+				if lout, lerr := runCmd("pnputil.exe", "-f", "-d", oem); lerr != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil delete %s warning: %s (%v); legacy -f -d: %s (%v)", oem, dout, derr, lout, lerr))
+				}
 			}
 		}
 	} else {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil /enum-drivers warning: %s (%v)", out, perr))
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil enumerate drivers warning: %s (%v)", enumOut, enumErr))
 	}
 
 	// 8. Restore SysMain service cleanly on live Windows

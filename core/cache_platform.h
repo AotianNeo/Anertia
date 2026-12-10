@@ -11,13 +11,19 @@
 #define IC_POOL_TAG_DATA  'DEnA'
 #define IC_POOL_TAG_COW   'tEnA'
 
-/* Use ExAllocatePoolWithTag(NonPagedPoolNx) for full Windows 10 1809..22H2 + Windows 11 21H2..25H2 compatibility
+/* Runtime NT-version-aware NonPagedPool & MDL protection flags (initialized at DriverEntry):
+ *   - Win8 / Server 2012+ (NT 6.2+) & ARM64: NonPagedPoolNx (512) + MdlMappingNoExecute (0x40000000)
+ *   - Win7 SP1 / Server 2008 R2 SP1 (NT 6.1): NonPagedPool (0) + 0
+ * Using ExAllocatePoolWithTag preserves full Win7 SP1 .. Win11 26H1 compatibility
  * (ExAllocatePool2 is only exported starting in Windows 10 2004 / Build 19041). */
+extern ULONG g_IcNonPagedPoolType;
+extern ULONG g_IcMdlNoExecFlag;
+
 #pragma warning(push)
 #pragma warning(disable: 4996)
 
 static __inline void *ic_alloc_zero(ic_u64 bytes, ic_u32 tag) {
-    void *p = ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)bytes, tag);
+    void *p = ExAllocatePoolWithTag((POOL_TYPE)g_IcNonPagedPoolType, (SIZE_T)bytes, tag);
     if (p != NULL) {
         RtlZeroMemory(p, (SIZE_T)bytes);
     }
@@ -25,7 +31,7 @@ static __inline void *ic_alloc_zero(ic_u64 bytes, ic_u32 tag) {
 }
 
 static __inline void *ic_alloc_uninit(ic_u64 bytes, ic_u32 tag) {
-    return ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)bytes, tag);
+    return ExAllocatePoolWithTag((POOL_TYPE)g_IcNonPagedPoolType, (SIZE_T)bytes, tag);
 }
 
 #pragma warning(pop)

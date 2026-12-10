@@ -317,6 +317,9 @@ func TestEmbeddedSysoResourcesPresent(t *testing.T) {
 		if !strings.Contains(string(raw), "PerMonitorV2") {
 			t.Fatalf("%s missing PerMonitorV2 DPI awareness manifest", tc.file)
 		}
+		if !strings.Contains(string(raw), "{35138b9a-5d96-4fbd-8e2d-a2440225f93a}") {
+			t.Fatalf("%s missing Windows 7 supportedOS compatibility GUID", tc.file)
+		}
 	}
 }
 

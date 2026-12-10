@@ -1,6 +1,6 @@
 ;
 ; Anertia -- Zero-Inertia Kernel Storage Phase-Transition Engine (Boot-Start Volume Class Upper Filter)
-; Compatible with Windows 10 (1809-22H2) and Windows 11 (21H2-26H1) x64 & ARM64
+; Compatible with Windows 7 SP1 (KB4474419), Windows 8.1, Windows 10 (1809-22H2) and Windows 11 (21H2-26H1) x64 & ARM64
 ;
 
 [Version]
@@ -8,7 +8,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Volume
 ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
 Provider    = %ProviderName%
-DriverVer   = 12/10/2026,1.2.1.0
+DriverVer   = 12/10/2026,1.2.2.0
 CatalogFile = anertia.cat
 PnpLockdown = 1
 

@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**Zero-Inertia Kernel Storage Engine for Windows 10, Windows 11 & WinPE (x64 & ARM64)**
+**Zero-Inertia Kernel Storage Engine for Windows 7 SP1, Windows 8.1, Windows 10, Windows 11 & WinPE (x64 & ARM64)**
 
 <p>
   <strong>English</strong> ·
@@ -13,7 +13,7 @@
   <a href="https://github.com/AotianNeo/Anertia/actions/workflows/ci.yml"><img src="https://github.com/AotianNeo/Anertia/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/AotianNeo/Anertia/releases/latest"><img src="https://img.shields.io/github/v/release/AotianNeo/Anertia?style=flat-square&color=141413" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/license-MIT-141413?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/windows-10%20%2F%2011%20(x64%20%26%20ARM64)-141413?style=flat-square" alt="Windows 10 and 11 x64 and ARM64" />
+  <img src="https://img.shields.io/badge/windows-7%20SP1%20%2F%208.1%20%2F%2010%20%2F%2011%20(x64%20%26%20ARM64)-141413?style=flat-square" alt="Windows 7 SP1, 8.1, 10 and 11 x64 and ARM64" />
   <img src="https://img.shields.io/badge/WinPE-Native%20GUI-FF4F00?style=flat-square" alt="WinPE Native GUI" />
 </p>
 
@@ -66,13 +66,13 @@
 - **End 100% Disk Freezes Under Heavy Writes** — Absorbs scattered 4K writes from Windows Update, browsers, and antivirus in RAM, turns write bursts into sequential CoW writes with 64-block batched elevator destaging, and lets foreground reads cut straight to the front.
 - **Automatic Laptop, UPS & Desktop Power Protection** — Adapts write-buffering windows automatically to AC, battery, or UPS status, flushing immediately and switching to instant write-through if laptop battery drops below 25%.
 - **Elastic Memory That Yields to Games & Apps** — Scales dynamically on the OS hard drive (all partitions `C:`, `D:`, ...) while leaving SSDs and secondary drives untouched, and releases RAM within milliseconds under memory pressure.
-- **One-File Multi-Language Direct2D GUI (Live Windows & WinPE)** — Standalone executable with zero `.NET` or WebView2 dependencies, 200% HiDPI crisp DirectWrite text, 5-language instant switching (**English, Simplified Chinese, Traditional Chinese, Japanese, Korean**), and built-in cross-architecture guard.
+- **One-File Multi-Language Direct2D GUI (Win7 SP1 – Win11 & WinPE)** — Standalone zero-UCRT executable (`msvcrt.dll` on x64) with zero `.NET` or WebView2 dependencies, 200% HiDPI crisp DirectWrite text with automatic Win7 software fallback, 5-language instant switching (**English, Simplified Chinese, Traditional Chinese, Japanese, Korean**), and built-in cross-architecture guard.
 
 ## Live 7200-RPM HDD Benchmark (Windows 10 x64, QEMU-AEHD Physical Platter Sim)
 
 Measured on live **Windows 10 x64** (`8 GiB` RAM, real NTFS + WDM `anertia.sys`, `rotation_rate=7200` + real 7200-RPM seek/rotation/ZBR/flush physics):
 
-| Real 7200-RPM HDD Workload | Raw HDD / Pure ARC | Anertia v1.2.1 (ML Active) | Physical Seeks / Notes | Speedup |
+| Real 7200-RPM HDD Workload | Raw HDD / Pure ARC | Anertia v1.2.2 (ML Active) | Physical Seeks / Notes | Speedup |
 |---|---:|---:|---|---:|
 | **Cold Boot to Desktop + Services** | `110.99 s` *(Raw HDD)* | **`28.05 s`** | `13,593` -> **`1,351`** (`-90.1%`, `81.2%` boot hit) | **`3.96x`** |
 | **300 MiB Cold Scan + 64 MiB Hot System32** | `13.12 s` *(Pure ARC)* | **`8.55 s`** | `1,144` -> **`818`** (`-28.5%`, `0.36%` false bypass) | **`1.54x`** |
@@ -83,10 +83,12 @@ Measured on live **Windows 10 x64** (`8 GiB` RAM, real NTFS + WDM `anertia.sys`,
 
 Offline 7200-RPM ML vs Pure ARC falsification suite (`make bench-ml`): Defender Scan+Hot **`+48.2%` (`1.93x`)**, Repeated App Launches **`+52.7%` (`2.12x`)**, Multi-Phase Shift **`+67.6%` (`3.09x`)**, Adversarial Random/Shift **`-0.00%` (`1.00x`, zero regression)**.
 
+Live **Windows 7 SP1 x64** (`6.1.7601`, KB4474419) 7200-RPM PlatterSim verification with the same unified x64 binary: cold boot **`97.19 s` -> `63.57 s` (`-34.6%`, seeks `-48.9%`)**, pure-cold 256 MiB 128K seq read **`1.43x`**, System32 **`6.98x` / `84.33x`**, rand 4K **`13.63x`**, mixed 70R/30W **`10.16x`**, **`0`** BSODs, **`0`** integrity mismatches.
+
 ## Quick Start
 
 1. Download **`Anertia-Setup-x64.exe`** (or **`Anertia-Setup-arm64.exe`** for Windows on ARM) from [Releases](https://github.com/AotianNeo/Anertia/releases).
-2. **Live Windows 10/11**: Double-click the installer, choose your power profile, click **Install**, and reboot *(community test-signed builds require UEFI Secure Boot disabled)*.
+2. **Live Windows 7 SP1 / 8.1 / 10 / 11**: Double-click the installer, choose your power profile, click **Install**, and reboot *(Windows 7 SP1 requires SHA-2 update KB4474419; community test-signed builds require UEFI Secure Boot disabled)*.
 3. **WinPE Offline Injection**: Right after applying your Windows image to `C:\` in WinPE, run **`Anertia-Setup-x64.exe`** — it auto-selects WinPE mode, verifies target architecture, injects the boot driver and service, and accelerates Windows from first boot.
 
 ## CLI Reference

@@ -26,7 +26,8 @@ case "${TARGET_MODE}" in
     echo "Usage: $0 [arm64|x64|all]"
     echo "Env overrides:"
     echo "  ANERTIA_WDK_CACHE     Cache dir for WDK/SDK NuGet & test cert (default: \$HOME/.cache/anertia-wdk)"
-    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.2.1.0)"
+    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.2.2.0)"
+    echo "  GO_WIN7_ROOT          go-legacy-win7 GOROOT for Win7-compatible x64 EXEs (default: \$HOME/sdk/go-legacy-win7-1.27.5-1)"
     echo "  SKIP_GO               Set to 1 to skip building Go .exe tools (default: 0)"
     exit 0
     ;;
@@ -40,7 +41,8 @@ CACHE_ROOT="${ANERTIA_WDK_CACHE:-${HOME}/.cache/anertia-wdk}"
 NUPKG_DIR="${CACHE_ROOT}/nupkg"
 PKGS_DIR="${CACHE_ROOT}/pkgs"
 CERT_DIR="${CACHE_ROOT}/cert"
-DRIVER_VERSION="${DRIVER_VERSION:-1.2.1.0}"
+DRIVER_VERSION="${DRIVER_VERSION:-1.2.2.0}"
+GO_WIN7_ROOT="${GO_WIN7_ROOT:-${HOME}/sdk/go-legacy-win7-1.27.5-1}"
 PFX_PASS="${ANERTIA_PFX_PASS:-anertia}"
 GUI_PAYLOAD_DIR="${ROOT_DIR}/cmd/anertia-gui/payload"
 
@@ -76,6 +78,16 @@ find_toolchain() {
     "/usr/local/opt/llvm/bin/clang-cl" \
     "$(command -v clang-cl 2>/dev/null || true)")" || CLANG_CL=""
 
+  CLANG_BIN="$(resolve_tool \
+    "/opt/homebrew/opt/llvm/bin/clang" \
+    "/usr/local/opt/llvm/bin/clang" \
+    "$(command -v clang 2>/dev/null || true)")" || CLANG_BIN=""
+
+  CLANGXX_BIN="$(resolve_tool \
+    "/opt/homebrew/opt/llvm/bin/clang++" \
+    "/usr/local/opt/llvm/bin/clang++" \
+    "$(command -v clang++ 2>/dev/null || true)")" || CLANGXX_BIN=""
+
   LLD_LINK="$(resolve_tool \
     "/opt/homebrew/opt/llvm/bin/lld-link" \
     "/opt/homebrew/opt/lld/bin/lld-link" \
@@ -88,6 +100,11 @@ find_toolchain() {
     "/opt/homebrew/bin/osslsigncode" \
     "/usr/local/bin/osslsigncode" \
     "$(command -v osslsigncode 2>/dev/null || true)")" || OSSLSIGNCODE=""
+
+  LLVM_OBJDUMP="$(resolve_tool \
+    "/opt/homebrew/opt/llvm/bin/llvm-objdump" \
+    "/usr/local/opt/llvm/bin/llvm-objdump" \
+    "$(command -v llvm-objdump 2>/dev/null || true)")" || LLVM_OBJDUMP=""
 }
 
 find_toolchain
@@ -203,6 +220,56 @@ fi
 SDK_SHARED_INC="${SDK_INC_VER_DIR}/shared"
 
 # ------------------------------------------------------------------------------
+# 2.5 Zero-UCRT msvcrt.dll Sysroot (llvm-mingw-20261202-msvcrt) for Win7 x64 GUI
+# ------------------------------------------------------------------------------
+LLVM_MINGW_TAG="20261202"
+LLVM_MINGW_ZIP="${CACHE_ROOT}/llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64.zip"
+LLVM_MINGW_SYSROOT="${CACHE_ROOT}/llvm-mingw-msvcrt"
+LLVM_MINGW_CC_WRAP="${LLVM_MINGW_SYSROOT}/bin-mac/cc"
+LLVM_MINGW_CXX_WRAP="${LLVM_MINGW_SYSROOT}/bin-mac/cxx"
+
+ensure_llvm_mingw_msvcrt() {
+  if [ ! -f "${LLVM_MINGW_SYSROOT}/x86_64-w64-mingw32/lib/libmsvcrt.a" ] || \
+     [ ! -d "${LLVM_MINGW_SYSROOT}/include/c++/v1" ]; then
+    if [ ! -s "${LLVM_MINGW_ZIP}" ]; then
+      echo "[msvcrt-sysroot] Downloading llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64.zip ..."
+      curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64.zip" \
+        -o "${LLVM_MINGW_ZIP}.part"
+      mv -f "${LLVM_MINGW_ZIP}.part" "${LLVM_MINGW_ZIP}"
+    fi
+    echo "[msvcrt-sysroot] Extracting x86_64 msvcrt headers & libraries ..."
+    rm -rf "${LLVM_MINGW_SYSROOT}.tmp"
+    mkdir -p "${LLVM_MINGW_SYSROOT}.tmp"
+    unzip -qo "${LLVM_MINGW_ZIP}" \
+      "llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64/x86_64-w64-mingw32/*" \
+      "llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64/include/*" \
+      "llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64/lib/clang/*/lib/windows/*x86_64*" \
+      -d "${LLVM_MINGW_SYSROOT}.tmp"
+    rm -rf "${LLVM_MINGW_SYSROOT}"
+    mv "${LLVM_MINGW_SYSROOT}.tmp/llvm-mingw-${LLVM_MINGW_TAG}-msvcrt-x86_64" "${LLVM_MINGW_SYSROOT}"
+    rm -rf "${LLVM_MINGW_SYSROOT}.tmp"
+  fi
+
+  local res_dir host_res
+  res_dir="$(find "${LLVM_MINGW_SYSROOT}/lib/clang" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+  host_res="$("${CLANG_BIN}" --print-resource-dir)"
+  mkdir -p "${res_dir}/lib/x86_64-w64-windows-gnu" "${LLVM_MINGW_SYSROOT}/bin-mac"
+  ln -sf ../windows/libclang_rt.builtins-x86_64.a "${res_dir}/lib/x86_64-w64-windows-gnu/libclang_rt.builtins.a"
+  ln -sfn "${host_res}/include" "${res_dir}/include"
+
+  cat > "${LLVM_MINGW_CC_WRAP}" <<EOF
+#!/usr/bin/env bash
+exec "${CLANG_BIN}" --target=x86_64-w64-mingw32 --sysroot="${LLVM_MINGW_SYSROOT}" -resource-dir="${res_dir}" -fuse-ld=lld -rtlib=compiler-rt -unwindlib=libunwind -Wno-unused-command-line-argument -isystem "${LLVM_MINGW_SYSROOT}/include" -L"${LLVM_MINGW_SYSROOT}/x86_64-w64-mingw32/lib" "\$@"
+EOF
+  cat > "${LLVM_MINGW_CXX_WRAP}" <<EOF
+#!/usr/bin/env bash
+exec "${CLANGXX_BIN}" --target=x86_64-w64-mingw32 --sysroot="${LLVM_MINGW_SYSROOT}" -resource-dir="${res_dir}" -fuse-ld=lld -rtlib=compiler-rt -unwindlib=libunwind -stdlib=libc++ -Wno-unused-command-line-argument -isystem "${LLVM_MINGW_SYSROOT}/include/c++/v1" -isystem "${LLVM_MINGW_SYSROOT}/include" -L"${LLVM_MINGW_SYSROOT}/x86_64-w64-mingw32/lib" -static-libstdc++ -static-libgcc "\$@"
+EOF
+  chmod +x "${LLVM_MINGW_CC_WRAP}" "${LLVM_MINGW_CXX_WRAP}"
+}
+
+# ------------------------------------------------------------------------------
 # 3. Persistent 5-Year Self-Signed Code-Signing Keypair ($CACHE_ROOT/cert)
 # ------------------------------------------------------------------------------
 CERT_KEY="${CERT_DIR}/AnertiaTest.key"
@@ -280,19 +347,26 @@ resolve_ci_file() {
 
 build_one_arch() {
   local arch="$1"
-  local target_triple machine_flag go_arch wdk_pkg km_arch_dir
+  local target_triple machine_flag go_arch wdk_pkg km_arch_dir subsys_flag boff_name
   local arch_defs=()
+  local nt_defs=()
 
   if [ "${arch}" = "arm64" ]; then
     target_triple="aarch64-pc-windows-msvc"
     arch_defs=("-D_ARM64_" "-DARM64")
+    nt_defs=("-DWINNT=1" "-D_WIN32_WINNT=0x0A00" "-DNTDDI_VERSION=0x0A000006" "-DPOOL_NX_OPTIN=1")
     machine_flag="ARM64"
+    subsys_flag="/SUBSYSTEM:NATIVE,10.00"
+    boff_name="bufferoverflowfastfailk.lib"
     go_arch="arm64"
     wdk_pkg="${PKGS_DIR}/Microsoft.Windows.WDK.arm64"
   else
     target_triple="x86_64-pc-windows-msvc"
     arch_defs=("-D_AMD64_" "-DAMD64")
+    nt_defs=("-DWINNT=1" "-D_WIN32_WINNT=0x0601" "-DNTDDI_VERSION=0x06010000")
     machine_flag="X64"
+    subsys_flag="/SUBSYSTEM:NATIVE,6.01"
+    boff_name="bufferoverflowk.lib"
     go_arch="amd64"
     wdk_pkg="${PKGS_DIR}/Microsoft.Windows.WDK.x64"
   fi
@@ -315,7 +389,7 @@ build_one_arch() {
   lib_ntoskrnl="$(resolve_ci_file "${km_arch_dir}" "ntoskrnl.lib")"
   lib_hal="$(resolve_ci_file "${km_arch_dir}" "hal.lib")"
   lib_wdmsec="$(resolve_ci_file "${km_arch_dir}" "wdmsec.lib")"
-  lib_boff="$(resolve_ci_file "${km_arch_dir}" "bufferoverflowfastfailk.lib")"
+  lib_boff="$(resolve_ci_file "${km_arch_dir}" "${boff_name}")"
   if [ "${arch}" = "arm64" ]; then
     # WDK ARM64 wdmsec.lib references __security_push_cookie / __security_pop_cookie
     # provided by Microsoft's kernel CRT runtime library libcntpr.lib.
@@ -348,7 +422,7 @@ build_one_arch() {
       /nologo /c /kernel /W4 /WX /O2 /Oi /GS /Zp8 /Gy /Zl \
       "${arch_defs[@]}" \
       ${extra_cc_flags[@]+"${extra_cc_flags[@]}"} \
-      -DWINNT=1 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 -DPOOL_NX_OPTIN=1 \
+      "${nt_defs[@]}" \
       -Wframe-larger-than=1024 \
       -Wno-nonportable-include-path -Wno-pragma-pack -Wno-microsoft-anon-tag \
       -imsvc "${wdk_km_inc}" \
@@ -359,13 +433,31 @@ build_one_arch() {
     compile_pids+=("$!")
   done
 
-  # Build Windows Go binaries concurrently while clang-cl compiles the 8 C files!
+  # Select Go toolchain: use go-legacy-win7 for Windows x64 (Win7 SP1..Win11), system go for ARM64
+  local go_bin="go"
+  local go_env_goroot=""
+  if [ "${SKIP_GO:-0}" != "1" ] && [ "${arch}" = "x64" ]; then
+    if [ ! -x "${GO_WIN7_ROOT}/bin/go" ]; then
+      echo "Error: Win7-compatible x64 Go toolchain not found at '${GO_WIN7_ROOT}/bin/go'." >&2
+      echo "Install thongtech/go-legacy-win7 v1.27.5-1 into '${GO_WIN7_ROOT}' or set GO_WIN7_ROOT." >&2
+      exit 1
+    fi
+    go_bin="${GO_WIN7_ROOT}/bin/go"
+    go_env_goroot="${GO_WIN7_ROOT}"
+  fi
+
+  # Build Windows Go binaries concurrently while clang-cl compiles the C files!
   local go_pid=""
   if [ "${SKIP_GO:-0}" != "1" ]; then
     (
       cd "${ROOT_DIR}/cmd"
-      CGO_ENABLED=0 GOOS=windows GOARCH="${go_arch}" \
-        go build -trimpath -ldflags="-s -w" -o "${dist_dir}/" ./anertia-ctl ./anertia-svc
+      if [ -n "${go_env_goroot}" ]; then
+        GOROOT="${go_env_goroot}" GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH="${go_arch}" \
+          "${go_bin}" build -trimpath -ldflags="-s -w" -o "${dist_dir}/" ./anertia-ctl ./anertia-svc
+      else
+        CGO_ENABLED=0 GOOS=windows GOARCH="${go_arch}" \
+          "${go_bin}" build -trimpath -ldflags="-s -w" -o "${dist_dir}/" ./anertia-ctl ./anertia-svc
+      fi
     ) &
     go_pid="$!"
   fi
@@ -378,11 +470,11 @@ build_one_arch() {
   local unsigned_sys="${obj_dir}/anertia.unsigned.sys"
   local signed_sys="${dist_dir}/anertia.sys"
 
-  echo "=== [${arch}] Linking ${signed_sys} (/SUBSYSTEM:NATIVE /INTEGRITYCHECK) ==="
+  echo "=== [${arch}] Linking ${signed_sys} (${subsys_flag} /INTEGRITYCHECK) ==="
   "${LLD_LINK}" \
     /nologo \
     /DRIVER \
-    /SUBSYSTEM:NATIVE,10.00 \
+    "${subsys_flag}" \
     "/MACHINE:${machine_flag}" \
     /ENTRY:GsDriverEntry \
     /INTEGRITYCHECK \
@@ -397,6 +489,49 @@ build_one_arch() {
     "${lib_wdmsec}" \
     "${lib_boff}" \
     ${extra_libs[@]+"${extra_libs[@]}"}
+
+  echo "=== [${arch}] Auditing PE header, Win7 binary compatibility & ml_cache zero-FP ==="
+  python3 - "${unsigned_sys}" "${arch}" <<'PY'
+import struct, sys
+path, arch = sys.argv[1], sys.argv[2]
+data = open(path, 'rb').read()
+pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+machine = struct.unpack_from('<H', data, pe_off + 4)[0]
+opt_off = pe_off + 24
+magic = struct.unpack_from('<H', data, opt_off)[0]
+subsys_maj, subsys_min = struct.unpack_from('<HH', data, opt_off + 48)
+subsys, dll_char = struct.unpack_from('<HH', data, opt_off + 68)
+exp_machine = 0xAA64 if arch == 'arm64' else 0x8664
+exp_ver = (10, 0) if arch == 'arm64' else (6, 1)
+if machine != exp_machine or magic != 0x020B or subsys != 1 or (dll_char & 0x0080) == 0 or (subsys_maj, subsys_min) != exp_ver:
+    raise SystemExit(f"[{arch}] Invalid kernel PE header on {path}: machine=0x{machine:04x} magic=0x{magic:04x} subsys={subsys} ver={subsys_maj}.{subsys_min} dllChar=0x{dll_char:04x}")
+print(f"  [PASS] [{arch}] PE header verified: Machine=0x{machine:04X} Subsystem=NATIVE ({subsys_maj}.{subsys_min:02d}) FORCE_INTEGRITY=True")
+PY
+  if [ -n "${LLVM_OBJDUMP}" ]; then
+    if [ "${arch}" = "x64" ]; then
+      if "${LLVM_OBJDUMP}" -p "${unsigned_sys}" | grep -qE '\b(ExAllocatePool2|ExDefaultNonPagedPoolType)\b'; then
+        echo "Error: [x64] Win7-incompatible kernel import found in ${unsigned_sys}!" >&2
+        "${LLVM_OBJDUMP}" -p "${unsigned_sys}" | grep -E '\b(ExAllocatePool2|ExDefaultNonPagedPoolType)\b' >&2
+        exit 1
+      fi
+      if "${LLVM_OBJDUMP}" -d "${unsigned_sys}" | grep -qE '\bint[[:space:]]+(\$0x29|0x29|29h)\b'; then
+        echo "Error: [x64] Win7-incompatible int 0x29 (__fastfail) instruction found in ${unsigned_sys}!" >&2
+        "${LLVM_OBJDUMP}" -d "${unsigned_sys}" | grep -E '\bint[[:space:]]+(\$0x29|0x29|29h)\b' | head -n 10 >&2
+        exit 1
+      fi
+      if "${LLVM_OBJDUMP}" -d "${obj_dir}/ml_cache.obj" | grep -iqE '\b(xmm[0-9]+|ymm[0-9]+|zmm[0-9]+|mm[0-7]|st\([0-7]\)|fadd|fsub|fmul|fdiv|movss|movsd|movaps|movups|movdqa|movdqu)\b'; then
+        echo "Error: [x64] Forbidden FP/SSE/AVX instruction found in ${obj_dir}/ml_cache.obj!" >&2
+        exit 1
+      fi
+      echo "  [PASS] [x64] Win7 SP1 binary audit passed: 0 ExAllocatePool2, 0 int 0x29 (__fastfail), 0 FP/SSE/AVX in ml_cache.obj"
+    else
+      if "${LLVM_OBJDUMP}" -d "${obj_dir}/ml_cache.obj" | grep -iqE '^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]{8}[[:space:]]+(fadd|fsub|fmul|fdiv|fmov|fcmp|fcvt|scvtf|ucvtf|dup|movi|ld[1-4]|st[1-4])\b'; then
+        echo "Error: [arm64] Forbidden FP/NEON instruction found in ${obj_dir}/ml_cache.obj!" >&2
+        exit 1
+      fi
+      echo "  [PASS] [arm64] ml_cache.obj zero-FP/NEON audit passed"
+    fi
+  fi
 
   echo "=== [${arch}] Authenticode signing & verifying anertia.sys ==="
   "${OSSLSIGNCODE}" sign \
@@ -436,23 +571,31 @@ build_one_arch() {
 
     local unsigned_setup="${obj_dir}/Anertia-Setup-${arch}.unsigned.exe"
     local signed_setup="${dist_dir}/Anertia-Setup-${arch}.exe"
-    local zig_target="x86_64-windows-gnu"
-    if [ "${go_arch}" = "arm64" ]; then
-      zig_target="aarch64-windows-gnu"
+    if [ "${arch}" = "x64" ]; then
+      ensure_llvm_mingw_msvcrt
+      (
+        cd "${ROOT_DIR}/cmd"
+        GOROOT="${go_env_goroot}" GOTOOLCHAIN=local CGO_ENABLED=1 GOOS=windows GOARCH="${go_arch}" \
+          CC="${LLVM_MINGW_CC_WRAP}" \
+          CXX="${LLVM_MINGW_CXX_WRAP}" \
+          "${go_bin}" build -trimpath -ldflags="-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "${unsigned_setup}" ./anertia-gui
+      )
+    else
+      local zig_target="aarch64-windows-gnu"
+      (
+        cd "${ROOT_DIR}/cmd"
+        CGO_ENABLED=1 GOOS=windows GOARCH="${go_arch}" \
+          CC="zig cc -target ${zig_target}" \
+          CXX="zig c++ -target ${zig_target}" \
+          "${go_bin}" build -trimpath -ldflags="-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "${unsigned_setup}" ./anertia-gui
+      )
     fi
-    (
-      cd "${ROOT_DIR}/cmd"
-      CGO_ENABLED=1 GOOS=windows GOARCH="${go_arch}" \
-        CC="zig cc -target ${zig_target}" \
-        CXX="zig c++ -target ${zig_target}" \
-        go build -trimpath -ldflags="-H=windowsgui -s -w -extldflags=-Wl,--subsystem,windows" -o "${unsigned_setup}" ./anertia-gui
-    )
     clean_gui_payload
 
     "${OSSLSIGNCODE}" sign \
       -pkcs12 "${CERT_PFX}" \
       -pass "${PFX_PASS}" \
-      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.1" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.2" \
       -h sha256 \
       -in "${unsigned_setup}" \
       -out "${signed_setup}" >/dev/null
@@ -460,6 +603,27 @@ build_one_arch() {
     "${OSSLSIGNCODE}" verify \
       -CAfile "${CERT_PEM}" \
       -in "${signed_setup}" >/dev/null
+
+    if [ "${arch}" = "x64" ] && [ -n "${LLVM_OBJDUMP}" ]; then
+      local exe_check
+      for exe_check in "${dist_dir}/anertia-ctl.exe" "${dist_dir}/anertia-svc.exe" "${signed_setup}"; do
+        python3 - "${exe_check}" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = open(p, 'rb').read()
+pe = struct.unpack_from('<I', d, 0x3C)[0]
+maj, mn = struct.unpack_from('<HH', d, pe + 24 + 48)
+if maj > 6 or (maj == 6 and mn > 1):
+    raise SystemExit(f"[x64] Win7-incompatible SubsystemVersion {maj}.{mn} on {p} (must be <= 6.01)")
+PY
+        if "${LLVM_OBJDUMP}" -p "${exe_check}" | grep -iqE 'DLL Name:[[:space:]]*(bcryptprimitives\.dll|api-ms-win-core-synch-l1-2-0\.dll|api-ms-win-crt-|ucrtbase\.dll|libstdc\+\+|libgcc|libwinpthread|libc\+\+\.dll|libunwind\.dll)'; then
+          echo "Error: [x64] Win7-incompatible or non-Windows DLL import in ${exe_check}!" >&2
+          "${LLVM_OBJDUMP}" -p "${exe_check}" | grep -i 'DLL Name:' >&2
+          exit 1
+        fi
+      done
+      echo "  [PASS] [x64] User-space Win7 import audit passed (SubsysVer <= 6.01; 0 UCRT / bcryptprimitives / synch / non-Windows runtime DLLs)"
+    fi
   fi
 
   echo "=== [${arch}] Package ready: ${dist_dir} (Cert SHA1: ${CERT_THUMBPRINT}) ==="

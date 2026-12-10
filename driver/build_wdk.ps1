@@ -8,7 +8,7 @@ param(
     [string]$Arch = "x64",
     [string]$OutDir = "dist\package",
     [string]$WdkPackagesDir = "packages",
-    [string]$DriverVersion = "1.2.1.0",
+    [string]$DriverVersion = "1.2.2.0",
     [string]$PfxPath = "",
     [string]$PfxPassword = ""
 )
@@ -193,7 +193,8 @@ if ($kmIncDirs.Count -eq 0 -or $sharedIncDirs.Count -eq 0 -or $kmLibDirs.Count -
     throw "WDK headers/libs for $Arch not found! kmInc=$($kmIncDirs -join ';') sharedInc=$($sharedIncDirs -join ';') kmLib=$($kmLibDirs -join ';')"
 }
 
-foreach ($reqLib in @("ntoskrnl.lib", "hal.lib", "wdmsec.lib", "BufferOverflowFastFailK.lib")) {
+$boffLib = if ($Arch -eq "arm64") { "BufferOverflowFastFailK.lib" } else { "BufferOverflowK.lib" }
+foreach ($reqLib in @("ntoskrnl.lib", "hal.lib", "wdmsec.lib", $boffLib)) {
     $foundReq = @($kmLibDirs | Where-Object { Test-Path (Join-Path $_ $reqLib) })
     if ($foundReq.Count -eq 0) {
         throw "Required WDK $Arch kernel library '$reqLib' not found in $($kmLibDirs -join '; ')"
@@ -210,7 +211,9 @@ Write-Host "Inf2Cat            : $inf2catExe"
 Write-Host "InfVerif           : $infverifExe"
 Write-Host "SignTool           : $signtoolExe"
 
-# 3. Compile portable C11 core + WDM Boot-Start driver sources (targeting Win10 1809+ & Win11 x64 / ARM64)
+# 3. Compile portable C11 core + WDM Boot-Start driver sources
+#    - x64  : NT 6.1 (Win7 SP1 .. Win11 26H1) with runtime RtlGetVersion NX opt-in in DriverEntry
+#    - arm64: NT 10.0 (Win10/Win11 ARM64) with full NonPagedPoolNx + BufferOverflowFastFailK
 $sources = @(
     (Join-Path $RootDir "core\cache_core.c"),
     (Join-Path $RootDir "core\ml_cache.c"),
@@ -224,20 +227,15 @@ $sources = @(
 )
 
 $archDefines = if ($Arch -eq "arm64") {
-    @("/D_ARM64_", "/DARM64")
+    @("/D_ARM64_", "/DARM64", "/DWINNT=1", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000006", "/DPOOL_NX_OPTIN=1")
 } else {
-    @("/D_AMD64_", "/DAMD64")
+    @("/D_AMD64_", "/DAMD64", "/DWINNT=1", "/D_WIN32_WINNT=0x0601", "/DNTDDI_VERSION=0x06010000")
 }
 
 $cflags = @(
     "/nologo", "/c", "/kernel", "/W4", "/WX", "/O2", "/Oi", "/GS", "/sdl-",
     "/Zp8", "/Gy", "/Zi", "/Zl"
-) + $archDefines + @(
-    "/DWINNT=1",
-    "/D_WIN32_WINNT=0x0A00",
-    "/DNTDDI_VERSION=0x0A000006",
-    "/DPOOL_NX_OPTIN=1"
-)
+) + $archDefines
 foreach ($d in $kmIncDirs)     { $cflags += "/I$d" }
 foreach ($d in $sharedIncDirs) { $cflags += "/I$d" }
 foreach ($d in $crtIncDirs)    { $cflags += "/I$d" }
@@ -491,11 +489,12 @@ foreach ($src in $sources) {
 $sysOut = Join-Path $OutAbs "anertia.sys"
 $pdbOut = Join-Path $OutAbs "anertia.pdb"
 $machineFlag = if ($Arch -eq "arm64") { "/MACHINE:ARM64" } else { "/MACHINE:X64" }
+$subsysFlag  = if ($Arch -eq "arm64") { "/SUBSYSTEM:NATIVE,10.00" } else { "/SUBSYSTEM:NATIVE,6.01" }
 
 $lflags = @(
     "/nologo",
     "/DRIVER",
-    "/SUBSYSTEM:NATIVE,10.00",
+    $subsysFlag,
     $machineFlag,
     "/ENTRY:GsDriverEntry",
     "/INTEGRITYCHECK",
@@ -515,7 +514,7 @@ $lflags += @(
     "ntoskrnl.lib",
     "hal.lib",
     "wdmsec.lib",
-    "BufferOverflowFastFailK.lib"
+    $boffLib
 )
 
 # Official WDK WindowsDriver.arm64.props links arm64rt.lib for ARM64 kernel-mode drivers (__security_push_cookie / intrinsics)
@@ -529,6 +528,39 @@ if ($Arch -eq "arm64") {
 Write-Host "Linking [$Arch] $sysOut ..."
 & $linkExe @lflags @objs
 if ($LASTEXITCODE -ne 0) { throw "link.exe ($Arch) failed (exit $LASTEXITCODE)" }
+
+# 4.5 Verify PE Subsystem Version + Win7 SP1 x64 Binary Compatibility Gate (0 ExAllocatePool2, 0 int 29h / __fastfail)
+{
+    $sysBytes = [System.IO.File]::ReadAllBytes($sysOut)
+    $peOff = [BitConverter]::ToInt32($sysBytes, 0x3C)
+    $optOff = $peOff + 24
+    $subsysMaj = [BitConverter]::ToUInt16($sysBytes, $optOff + 48)
+    $subsysMin = [BitConverter]::ToUInt16($sysBytes, $optOff + 50)
+    $subsys    = [BitConverter]::ToUInt16($sysBytes, $optOff + 68)
+    $dllChar   = [BitConverter]::ToUInt16($sysBytes, $optOff + 70)
+    $expMaj = if ($Arch -eq "arm64") { 10 } else { 6 }
+    $expMin = if ($Arch -eq "arm64") { 0 } else { 1 }
+    if ($subsys -ne 1 -or (($dllChar -band 0x0080) -eq 0) -or $subsysMaj -ne $expMaj -or $subsysMin -ne $expMin) {
+        throw "[$Arch] PE header check failed on $sysOut`: Subsystem=$subsys Ver=$subsysMaj.$subsysMin (expected 1 / $expMaj.$expMin) DllChar=0x$($dllChar.ToString('X4'))"
+    }
+    Write-Host ("  [PASS] [$Arch] PE header verified: Subsystem=NATIVE ({0}.{1:D2}), FORCE_INTEGRITY=True" -f $subsysMaj, $subsysMin)
+
+    if ($Arch -eq "x64") {
+        $impLines = & $dumpbinExe /nologo /imports $sysOut
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed on $sysOut (exit $LASTEXITCODE)" }
+        $badImp = @($impLines | Where-Object { $_ -match '\bExAllocatePool2\b|\bExDefaultNonPagedPoolType\b' })
+        if ($badImp.Count -gt 0) {
+            throw "[x64] Win7-incompatible kernel import(s) detected in $sysOut`:`n$($badImp -join "`n")"
+        }
+        $disLines = & $dumpbinExe /nologo /disasm $sysOut
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin /disasm failed on $sysOut (exit $LASTEXITCODE)" }
+        $fastFailHits = @($disLines | Where-Object { $_ -match '^\s+[0-9A-Fa-f]{8,16}:\s+(?:[0-9A-Fa-f]{2}\s+)+int\s+29h\b' })
+        if ($fastFailHits.Count -gt 0) {
+            throw "[x64] Win7-incompatible int 29h (__fastfail) detected in $sysOut ($($fastFailHits.Count) hit(s)):`n$(($fastFailHits | Select-Object -First 5) -join "`n")"
+        }
+        Write-Host "  [PASS] [x64] Win7 SP1 binary audit passed: 0 ExAllocatePool2 imports, 0 int 29h (__fastfail) instructions"
+    }
+}
 
 # 5. Stage INF with current UTC date/version stamp
 $infSrc = Join-Path $RootDir "driver\anertia.inf"
@@ -568,9 +600,20 @@ if ($inf2catExe) {
             throw "Inf2Cat.exe failed for ARM64 across tokens: $($arm64OsTokens -join ', ')"
         }
     } else {
-        Write-Host "Generating x64 anertia.cat via Inf2Cat (/os:10_X64) ..."
-        & $inf2catExe "/driver:$OutAbs" "/os:10_X64" "/verbose"
-        if ($LASTEXITCODE -ne 0) { throw "Inf2Cat.exe failed (exit $LASTEXITCODE)" }
+        $x64OsTokens = @("7_X64,6_3_X64,10_X64", "6_3_X64,10_X64", "10_X64")
+        $catGenerated = $false
+        foreach ($osTok in $x64OsTokens) {
+            Write-Host "Generating x64 anertia.cat via Inf2Cat (/os:$osTok) ..."
+            & $inf2catExe "/driver:$OutAbs" "/os:$osTok" "/verbose"
+            if ($LASTEXITCODE -eq 0) {
+                $catGenerated = $true
+                break
+            }
+            Write-Warning "Inf2Cat /os:$osTok exited with code $LASTEXITCODE; trying next x64 OS token ..."
+        }
+        if (-not $catGenerated) {
+            throw "Inf2Cat.exe failed for x64 across tokens: $($x64OsTokens -join ', ')"
+        }
     }
 } else {
     throw "Inf2Cat.exe not found in WDK NuGet package!"

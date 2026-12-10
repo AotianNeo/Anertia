@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Anertia v1.1.0 — WinPE / Offline Windows Image Injector
+  Anertia v1.2.2 — WinPE / Offline Windows 7 SP1 / 8.1 / 10 / 11 Image Injector
 #>
 param(
     [string]$Target = "",
@@ -10,8 +10,9 @@ param(
     [switch]$CacheNonSystemDisks
 )
 $ErrorActionPreference = "Stop"
-$ctl = Join-Path $PSScriptRoot "anertia-ctl.exe"
-$argsList = @("inject", "--pkg-dir", $PSScriptRoot, "--power-mode", $PowerMode)
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$ctl = Join-Path $scriptDir "anertia-ctl.exe"
+$argsList = @("inject", "--pkg-dir", $scriptDir, "--power-mode", $PowerMode)
 if ($Target)              { $argsList += @("--target", $Target) }
 if ($ForceAllDisks)       { $argsList += "--force-all-disks" }
 if ($CacheNonSystemDisks) { $argsList += "--cache-non-system-disks" }

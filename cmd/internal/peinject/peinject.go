@@ -390,8 +390,30 @@ var (
 	blankLineRe   = regexp.MustCompile(`\n[ \t]*\n+`)
 )
 
-// FindAnertiaOemInfs extracts all published `oemN.inf` names associated with `anertia.inf`
-// from `pnputil /enum-drivers` or `dism /Get-Drivers` output (locale-independent across all Windows display languages).
+// NtfsDisableLastAccessValue selects the OS-appropriate DWORD for
+// Control\FileSystem\NtfsDisableLastAccessUpdate: preserves Win10 1803+/Win11
+// user/system-managed high-bit semantics (0x80000001) only when the hive already
+// uses the 0x80000000 bitmask, and writes plain 1 on Win7 SP1 / Win8.1 / pre-1803 hives.
+func NtfsDisableLastAccessValue(existing uint32, exists bool) uint32 {
+	if exists && (existing&0x80000000) != 0 {
+		return 0x80000001
+	}
+	return 1
+}
+
+// isAnertiaDriverText reports whether a pnputil / DISM driver block or line belongs to Anertia.
+// Matches Win10/11 `pnputil /enum-drivers` & DISM (`anertia.inf`) as well as Win7/8.1 `pnputil -e`
+// output (which omits Original Name and prints `Provider : Anertia Project` / `Signer : Anertia Test ...`
+// across all localized Windows languages).
+func isAnertiaDriverText(lower string) bool {
+	return strings.Contains(lower, "anertia.inf") ||
+		strings.Contains(lower, "anertia project") ||
+		strings.Contains(lower, "anertia test")
+}
+
+// FindAnertiaOemInfs extracts all published `oemN.inf` names associated with Anertia from
+// Win10/11 `pnputil /enum-drivers`, Win7/8.1 `pnputil -e`, or `dism /Get-Drivers` output
+// (locale-independent across all Windows display languages).
 func FindAnertiaOemInfs(pnputilOutput string) []string {
 	var found []string
 	seen := make(map[string]bool)
@@ -410,7 +432,7 @@ func FindAnertiaOemInfs(pnputilOutput string) []string {
 	blocks := blankLineRe.Split(normalized, -1)
 	for _, blk := range blocks {
 		lower := strings.ToLower(blk)
-		if !strings.Contains(lower, "anertia.inf") {
+		if !isAnertiaDriverText(lower) {
 			continue
 		}
 		// If a single block contains multiple oem*.inf lines (e.g. tabular DISM output),
@@ -424,7 +446,7 @@ func FindAnertiaOemInfs(pnputilOutput string) []string {
 		}
 		if oemLines > 1 {
 			for _, ln := range lines {
-				if strings.Contains(strings.ToLower(ln), "anertia.inf") {
+				if isAnertiaDriverText(strings.ToLower(ln)) {
 					addMatches(ln)
 				}
 			}

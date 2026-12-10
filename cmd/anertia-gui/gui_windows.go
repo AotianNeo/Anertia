@@ -20,14 +20,16 @@ import (
 	"github.com/AotianNeo/Anertia/internal/peinject"
 )
 
-const appVersion = "1.2.1"
+const appVersion = "1.2.2"
 
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
 	moduser32   = syscall.NewLazyDLL("user32.dll")
+	modgdi32    = syscall.NewLazyDLL("gdi32.dll")
 	modadvapi32 = syscall.NewLazyDLL("advapi32.dll")
 	modcomctl32 = syscall.NewLazyDLL("comctl32.dll")
 	moddwmapi   = syscall.NewLazyDLL("dwmapi.dll")
+	modshcore   = syscall.NewLazyDLL("shcore.dll")
 	modshell32  = syscall.NewLazyDLL("shell32.dll")
 	modole32    = syscall.NewLazyDLL("ole32.dll")
 
@@ -71,6 +73,12 @@ var (
 	procGetDpiForSystem           = moduser32.NewProc("GetDpiForSystem")
 	procSetProcessDpiAwarenessCtx = moduser32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware        = moduser32.NewProc("SetProcessDPIAware")
+	procGetDC                     = moduser32.NewProc("GetDC")
+	procReleaseDC                 = moduser32.NewProc("ReleaseDC")
+	procMonitorFromWindow         = moduser32.NewProc("MonitorFromWindow")
+	procGetDeviceCaps             = modgdi32.NewProc("GetDeviceCaps")
+	procSetProcessDpiAwareness    = modshcore.NewProc("SetProcessDpiAwareness")
+	procGetDpiForMonitor          = modshcore.NewProc("GetDpiForMonitor")
 	procTrackMouseEvent           = moduser32.NewProc("TrackMouseEvent")
 	procMessageBoxW               = moduser32.NewProc("MessageBoxW")
 	procSetTimer                  = moduser32.NewProc("SetTimer")
@@ -126,6 +134,11 @@ const (
 	swpNoMove     = 0x0002
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
+
+	logPixelsX                = 88
+	monitorDefaultToNearest   = 2
+	mdtEffectiveDpi           = 0
+	processPerMonitorDpiAware = 2
 
 	windowClientW = int32(660)
 	windowClientH = int32(652)
@@ -638,7 +651,7 @@ func queryOSDisplayName(inWinPE bool, str uiStrings) string {
 	ubr, hasUBR := regReadDword(hkeyLocalMachine, cv, "UBR")
 
 	buildNum, _ := strconv.Atoi(strings.TrimSpace(buildStr))
-	osName := "Windows 10"
+	osName := "Windows"
 	if buildNum >= 22000 {
 		osName = "Windows 11"
 	} else if prod, ok := regReadString(hkeyLocalMachine, cv, "ProductName"); ok && prod != "" {
@@ -646,6 +659,8 @@ func queryOSDisplayName(inWinPE bool, str uiStrings) string {
 	}
 	if dispVer != "" {
 		osName += " " + dispVer
+	} else if csd, ok := regReadString(hkeyLocalMachine, cv, "CSDVersion"); ok && csd != "" {
+		osName += " " + csd
 	}
 	if buildNum > 0 {
 		if hasUBR {
@@ -900,12 +915,47 @@ func (a *guiApp) reloadWindowIcons(hwnd uintptr) {
 	}
 }
 
+func querySystemDPI() int32 {
+	if procGetDpiForSystem.Find() == nil {
+		if d, _, _ := procGetDpiForSystem.Call(); d >= 96 && d <= 480 {
+			return int32(d)
+		}
+	}
+	// Windows 7 SP1 / Windows 8.1 fallback via GDI GetDeviceCaps(LOGPIXELSX)
+	if procGetDC.Find() == nil && procGetDeviceCaps.Find() == nil && procReleaseDC.Find() == nil {
+		if hdc, _, _ := procGetDC.Call(0); hdc != 0 {
+			d, _, _ := procGetDeviceCaps.Call(hdc, logPixelsX)
+			procReleaseDC.Call(0, hdc)
+			if d >= 96 && d <= 480 {
+				return int32(d)
+			}
+		}
+	}
+	return 96
+}
+
+func queryWindowDPI(hwnd uintptr) int32 {
+	if hwnd != 0 && procGetDpiForWindow.Find() == nil {
+		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
+			return int32(d)
+		}
+	}
+	// Windows 8.1 per-monitor DPI fallback via shcore!GetDpiForMonitor
+	if hwnd != 0 && procMonitorFromWindow.Find() == nil && procGetDpiForMonitor.Find() == nil {
+		if hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest); hMon != 0 {
+			var dpiX, dpiY uint32
+			if hr, _, _ := procGetDpiForMonitor.Call(hMon, mdtEffectiveDpi, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY))); hr == 0 && dpiX >= 96 && dpiX <= 480 {
+				return int32(dpiX)
+			}
+		}
+	}
+	return querySystemDPI()
+}
+
 func (a *guiApp) createControls(hwnd uintptr) {
 	initialDPI := a.dpi
-	if procGetDpiForWindow.Find() == nil {
-		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
-			a.dpi = int32(d)
-		}
+	if d := queryWindowDPI(hwnd); d >= 96 && d <= 480 {
+		a.dpi = d
 	}
 	if a.dpi != initialDPI {
 		winW, winH := a.calcOuterWindowSize(a.dpi)
@@ -1063,11 +1113,7 @@ func (a *guiApp) onDpiChanged(hwnd, wParam, lParam uintptr) {
 		newDPI = int32(wParam & 0xFFFF)
 	}
 	if newDPI < 96 || newDPI > 480 {
-		if procGetDpiForWindow.Find() == nil {
-			if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
-				newDPI = int32(d)
-			}
-		}
+		newDPI = queryWindowDPI(hwnd)
 	}
 	if newDPI < 96 || newDPI > 480 {
 		return
@@ -2411,9 +2457,11 @@ func main() {
 	}
 
 	if procSetProcessDpiAwarenessCtx.Find() == nil {
-		procSetProcessDpiAwarenessCtx.Call(^uintptr(3)) // PerMonitorV2 (-4)
+		procSetProcessDpiAwarenessCtx.Call(^uintptr(3)) // Win10 1703+ PerMonitorV2 (-4)
+	} else if procSetProcessDpiAwareness.Find() == nil {
+		procSetProcessDpiAwareness.Call(processPerMonitorDpiAware) // Win8.1 Per-Monitor DPI
 	} else if procSetProcessDPIAware.Find() == nil {
-		procSetProcessDPIAware.Call()
+		procSetProcessDPIAware.Call() // Win7 SP1 System DPI Aware
 	}
 
 	if procInitCommonControlsEx.Find() == nil {
@@ -2434,12 +2482,7 @@ func main() {
 	defer d2d.Close()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	dpi := int32(96)
-	if procGetDpiForSystem.Find() == nil {
-		if d, _, _ := procGetDpiForSystem.Call(); d >= 96 && d <= 480 {
-			dpi = int32(d)
-		}
-	}
+	dpi := querySystemDPI()
 
 	lang := detectSystemLang()
 	if cliOpts.Lang != "" {
