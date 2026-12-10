@@ -218,8 +218,9 @@ jobs:
           if (-not $clangExe) { throw "x86_64-w64-mingw32-clang.exe not found inside $extractDir" }
           $mingwBin = Split-Path $clangExe -Parent
           Write-Host "Installed llvm-mingw msvcrt bin: $mingwBin"
-          & $clangExe --version | Select-Object -First 2
-          if ($LASTEXITCODE -ne 0) { throw "llvm-mingw clang version check failed" }
+          $clangVer = & $clangExe --version
+          if ($LASTEXITCODE -ne 0) { throw "llvm-mingw clang version check failed (exit $LASTEXITCODE)" }
+          $clangVer | Select-Object -First 2
           "LLVM_MINGW_MSVCRT_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build Go CLI, SCM Service (CGO=0) & Signed Direct2D/DirectWrite GUI Installers (x64 Win7 msvcrt & ARM64 Zig)
