@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.0)'
+        description: 'Release tag (e.g. v1.2.1)'
         required: true
         type: string
 
@@ -351,6 +351,8 @@ jobs:
           *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
 
           ### Highlights in $tag
+          - **Zero-Missed-Revolution Cold Sequential Read Pipeline (`v1.2.1`)**:
+            - **Read-First Worker Preemption + 16-Slot Recycled 128 KiB Bounce Pool + 2-Slot Async Sequential Read-Ahead (`ReadyItem` single-copy) + 500 ms Foreground-Read Grace Window**: Eliminates sequential Q1 missed revolutions on spinning 7200-RPM platters (`2.14x` faster pure-cold 256 MiB 128 KB sequential read `43.52 -> 93.33 MB/s`, `-76.8%` missed revolutions; `anertia-ctl bench` flipped `0.23x -> 1.35x`) while preserving exact `T1` / TinyLFU / online GBDT accounting and full Q8/Q16 NCQ SATF concurrency.
           - **Machine-Learning Cache Engine (Control-Plane ML, O(1) Zero-FP Kernel Data-Plane)**:
             - **Zero-FPU Q10 Integer GBDT Admission & 4-Way Belady Eviction**: Blocks one-shot cold scans (Defender / backups) from polluting hot RAM (`1.54x` faster live 7200-RPM Scan+Hot, `-28.5%` seeks, `0.36%` false bypass) with automatic circuit-breaker fallback.
             - **Online Markov App-Launch Elevator Prefetcher**: Learns scattered cold DLL/app launch chains in user-mode `AnertiaSvc` and prefetches upcoming blocks in ascending LBA order (`8.20x` faster tail launch, `96.8%` precision, `-67.1%` disk reads).

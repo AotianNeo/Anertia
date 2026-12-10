@@ -8,7 +8,7 @@ param(
     [string]$Arch = "x64",
     [string]$OutDir = "dist\package",
     [string]$WdkPackagesDir = "packages",
-    [string]$DriverVersion = "1.2.0.0",
+    [string]$DriverVersion = "1.2.1.0",
     [string]$PfxPath = "",
     [string]$PfxPassword = ""
 )

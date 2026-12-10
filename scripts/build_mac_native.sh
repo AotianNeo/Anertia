@@ -26,7 +26,7 @@ case "${TARGET_MODE}" in
     echo "Usage: $0 [arm64|x64|all]"
     echo "Env overrides:"
     echo "  ANERTIA_WDK_CACHE     Cache dir for WDK/SDK NuGet & test cert (default: \$HOME/.cache/anertia-wdk)"
-    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.2.0.0)"
+    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.2.1.0)"
     echo "  SKIP_GO               Set to 1 to skip building Go .exe tools (default: 0)"
     exit 0
     ;;
@@ -40,7 +40,7 @@ CACHE_ROOT="${ANERTIA_WDK_CACHE:-${HOME}/.cache/anertia-wdk}"
 NUPKG_DIR="${CACHE_ROOT}/nupkg"
 PKGS_DIR="${CACHE_ROOT}/pkgs"
 CERT_DIR="${CACHE_ROOT}/cert"
-DRIVER_VERSION="${DRIVER_VERSION:-1.2.0.0}"
+DRIVER_VERSION="${DRIVER_VERSION:-1.2.1.0}"
 PFX_PASS="${ANERTIA_PFX_PASS:-anertia}"
 GUI_PAYLOAD_DIR="${ROOT_DIR}/cmd/anertia-gui/payload"
 
@@ -452,7 +452,7 @@ build_one_arch() {
     "${OSSLSIGNCODE}" sign \
       -pkcs12 "${CERT_PFX}" \
       -pass "${PFX_PASS}" \
-      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.0" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.1" \
       -h sha256 \
       -in "${unsigned_setup}" \
       -out "${signed_setup}" >/dev/null

@@ -837,6 +837,8 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
         KeReleaseSpinLock(&Ext->QueueLock, oldIrql);
 
         IcStopVolumeWorker(Ext);
+        IcDiscardReadyReadAhead(Ext);
+        IcFreePopulatePool(Ext);
         if (Ext->HotPackPostSealDirty != NULL) {
             ic_free(Ext->HotPackPostSealDirty, IC_DRV_POOL_TAG);
             Ext->HotPackPostSealDirty = NULL;

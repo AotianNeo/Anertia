@@ -107,12 +107,12 @@ jobs:
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.2.0.0
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.2.1.0
 
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK ARM64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.2.0.0
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.2.1.0
 
       - name: Verify PE Headers (x64 & ARM64) & Digital Signatures
         shell: pwsh

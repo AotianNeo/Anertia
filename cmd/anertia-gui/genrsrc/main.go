@@ -44,7 +44,7 @@ type resItem struct {
 }
 
 func main() {
-	verFlag := flag.String("version", "1.2.0", "Semantic version (e.g. 1.2.0)")
+	verFlag := flag.String("version", "1.2.1", "Semantic version (e.g. 1.2.1)")
 	outDir := flag.String("out", ".", "Output directory for rsrc_windows_*.syso")
 	previewPNG := flag.String("preview-png", "", "Optional path to dump 256x256 icon PNG preview")
 	flag.Parse()

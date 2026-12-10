@@ -108,7 +108,7 @@ func formatMLSummaryLine(st ioctl.MLStats) string {
 }
 
 func usage() {
-	fmt.Println(`Anertia v1.2.0 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE
+	fmt.Println(`Anertia v1.2.1 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 10/11 & WinPE
 
 Usage:
   anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack, ML & power-tier stats

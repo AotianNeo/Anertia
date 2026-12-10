@@ -72,7 +72,7 @@
 
 Measured on live **Windows 10 x64** (`8 GiB` RAM, real NTFS + WDM `anertia.sys`, `rotation_rate=7200` + real 7200-RPM seek/rotation/ZBR/flush physics):
 
-| Real 7200-RPM HDD Workload | Raw HDD / Pure ARC | Anertia v1.2.0 (ML Active) | Physical Seeks / Notes | Speedup |
+| Real 7200-RPM HDD Workload | Raw HDD / Pure ARC | Anertia v1.2.1 (ML Active) | Physical Seeks / Notes | Speedup |
 |---|---:|---:|---|---:|
 | **Cold Boot to Desktop + Services** | `110.99 s` *(Raw HDD)* | **`28.05 s`** | `13,593` -> **`1,351`** (`-90.1%`, `81.2%` boot hit) | **`3.96x`** |
 | **300 MiB Cold Scan + 64 MiB Hot System32** | `13.12 s` *(Pure ARC)* | **`8.55 s`** | `1,144` -> **`818`** (`-28.5%`, `0.36%` false bypass) | **`1.54x`** |

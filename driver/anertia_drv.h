@@ -62,6 +62,9 @@ C_ASSERT(sizeof(IC_ML_STATS) == 88);
 #define IC_SPINDLE_SLOTS             16u
 #define IC_SPINDLE_MASK              (IC_SPINDLE_SLOTS - 1u)
 #define IC_MAX_POPULATE_QUEUED       128L
+#define IC_POPULATE_MAX_BYTES        (128u * 1024u)
+#define IC_MAX_FREE_POPULATE_ITEMS   16L
+#define IC_MAX_READAHEAD_SLOTS       2u
 #define IC_MAX_INFLIGHT_ASYNC_WRITES 64u
 
 typedef struct _IC_ASYNC_WRITE_SLOT {
@@ -69,6 +72,16 @@ typedef struct _IC_ASYNC_WRITE_SLOT {
     ULONGLONG End;
     BOOLEAN   Active;
 } IC_ASYNC_WRITE_SLOT;
+
+struct _IC_POPULATE_ITEM;
+
+typedef struct _IC_READAHEAD_SLOT {
+    BOOLEAN                   Active;
+    ULONGLONG                 Offset;
+    ULONG                     Length;
+    struct _IC_POPULATE_ITEM *ReadyItem; /* Completed RA staged until consumed by foreground read */
+    KEVENT                    DoneEvent; /* NotificationEvent, initially signaled TRUE */
+} IC_READAHEAD_SLOT;
 
 /* Default registry parameter values */
 #define IC_DEFAULT_DEFER_MS       15000u
@@ -214,11 +227,18 @@ typedef struct _IC_VOLUME_EXT {
     LIST_ENTRY      WriteQueue;         /* Writes & flushes */
     LIST_ENTRY      CmdQueue;           /* Synchronous maintenance / IOCTL commands */
     LIST_ENTRY      PopulateQueue;      /* Completed async clean reads queued for L1 population */
+    LIST_ENTRY      FreePopulateList;   /* Recycled 128 KiB NonPagedPoolNx bounce/populate pool */
     volatile LONG   PendingReads;
     volatile LONG   PopulateQueued;     /* Bounded at IC_MAX_POPULATE_QUEUED */
-    volatile LONG   InflightAsyncReads; /* Concurrent lower-driver NCQ async reads */
+    volatile LONG   FreePopulateCount;  /* Bounded at IC_MAX_FREE_POPULATE_ITEMS (max 2 MiB/vol) */
+    volatile LONG   InflightAsyncReads; /* Concurrent lower-driver NCQ async reads & read-aheads */
     volatile LONG   InflightAsyncWrites;/* Concurrent lower-driver NCQ async bypass writes */
     IC_ASYNC_WRITE_SLOT AsyncWriteSlots[IC_MAX_INFLIGHT_ASYNC_WRITES]; /* Active async write ranges (prevents WAW reordering!) */
+    IC_READAHEAD_SLOT   RaSlots[IC_MAX_READAHEAD_SLOTS];               /* Back-to-back async sequential read-ahead slots */
+    ULONGLONG       SeqNextOff;         /* Worker-thread only: expected next sequential read offset */
+    ULONG           SeqLastLen;         /* Worker-thread only: last sequential read length */
+    ULONG           SeqStreak;          /* Worker-thread only: consecutive sequential read count */
+    ULONGLONG       LastForegroundReadMs; /* Worker-thread only: timestamp of latest foreground read */
     volatile LONG64 WriteGen;           /* Monotonic write epoch guarding async L1 populate */
     KEVENT          WorkEvent;
     KEVENT          AsyncIoDrainEvent;  /* NotificationEvent: signaled when both InflightAsync == 0 */
@@ -322,6 +342,8 @@ void      IcShutdownAllVolumesSync(void);
 void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
 NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);
 void      IcStopVolumeWorker(IC_VOLUME_EXT *Ext);
+void      IcDiscardReadyReadAhead(IC_VOLUME_EXT *Ext);
+void      IcFreePopulatePool(IC_VOLUME_EXT *Ext);
 
 /* mem_watch.c */
 IC_POWER_TIER IcQueryEffectivePowerTier(LONG PrevTier);

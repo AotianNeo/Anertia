@@ -136,10 +136,23 @@ static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     InitializeListHead(&ext->WriteQueue);
     InitializeListHead(&ext->CmdQueue);
     InitializeListHead(&ext->PopulateQueue);
-    ext->PopulateQueued      = 0;
-    ext->InflightAsyncReads  = 0;
-    ext->InflightAsyncWrites = 0;
-    ext->WriteGen            = 0;
+    InitializeListHead(&ext->FreePopulateList);
+    ext->PopulateQueued       = 0;
+    ext->FreePopulateCount    = 0;
+    ext->InflightAsyncReads   = 0;
+    ext->InflightAsyncWrites  = 0;
+    for (ULONG r = 0u; r < IC_MAX_READAHEAD_SLOTS; ++r) {
+        ext->RaSlots[r].Active    = FALSE;
+        ext->RaSlots[r].Offset    = 0ULL;
+        ext->RaSlots[r].Length    = 0u;
+        ext->RaSlots[r].ReadyItem = NULL;
+        KeInitializeEvent(&ext->RaSlots[r].DoneEvent, NotificationEvent, TRUE);
+    }
+    ext->SeqNextOff           = 0ULL;
+    ext->SeqLastLen           = 0u;
+    ext->SeqStreak            = 0u;
+    ext->LastForegroundReadMs = 0ULL;
+    ext->WriteGen             = 0;
     KeInitializeEvent(&ext->WorkEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ext->AsyncIoDrainEvent, NotificationEvent, TRUE);
     IoInitializeRemoveLock(&ext->RemoveLock, IC_DRV_POOL_TAG, 0, 0);
@@ -361,6 +374,8 @@ static NTSTATUS AnertiaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
             /* Wait for all in-flight IRPs before detaching and deleting device object */
             IoReleaseRemoveLockAndWait(&ext->RemoveLock, Irp);
+            IcDiscardReadyReadAhead(ext);
+            IcFreePopulatePool(ext);
             st = IcPassThroughIrp(ext->LowerDeviceObject, Irp);
             IoDetachDevice(ext->LowerDeviceObject);
             IoDeleteDevice(DeviceObject);

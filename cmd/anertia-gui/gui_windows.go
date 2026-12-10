@@ -20,7 +20,7 @@ import (
 	"github.com/AotianNeo/Anertia/internal/peinject"
 )
 
-const appVersion = "1.2.0"
+const appVersion = "1.2.1"
 
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
