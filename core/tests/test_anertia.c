@@ -2409,9 +2409,20 @@ static void test_tc18_crc32c_s8_bit_exact_and_throughput(void) {
     }
     (void)sink;
     free(big);
-    assert(best_mib_s >= 1000.0);
-    printf("[PASS] T-C18 crc32c_s8_bit_exact_and_throughput (RFC3720 0xE3069283 bit-exact, %.1f MiB/s >= 1000 MiB/s)\n",
-           best_mib_s);
+#if defined(__SANITIZE_ADDRESS__)
+    const double min_mib_s = 250.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    const double min_mib_s = 250.0;
+#else
+    const double min_mib_s = 1000.0;
+#endif
+#else
+    const double min_mib_s = 1000.0;
+#endif
+    assert(best_mib_s >= min_mib_s);
+    printf("[PASS] T-C18 crc32c_s8_bit_exact_and_throughput (RFC3720 0xE3069283 bit-exact, %.1f MiB/s >= %.0f MiB/s)\n",
+           best_mib_s, min_mib_s);
 }
 
 /* ==================== T-C19: Multi-HDD Conservative NonPagedPoolNx RAM Budget ==================== */

@@ -4,7 +4,6 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
-	"runtime/debug"
 	"testing"
 	"time"
 
@@ -12,14 +11,7 @@ import (
 )
 
 func isRaceDetectorActive() bool {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "-race" && s.Value == "true" {
-				return true
-			}
-		}
-	}
-	return false
+	return raceDetectorEnabled
 }
 
 // ==================== Synthetic Belady Trace Generators ====================

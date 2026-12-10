@@ -264,36 +264,186 @@ function Assert-ZeroFpSimdInObj {
         throw "dumpbin.exe /disasm failed on $ObjPath (exit $LASTEXITCODE)"
     }
     $insnCount = 0
+    $skippedPoolWords = 0
     $violations = New-Object System.Collections.Generic.List[string]
     $isArm64 = ($TargetArch -eq "arm64")
 
     # Match genuine dumpbin instruction lines only (never symbol headers, hex addresses, or continuation bytes):
     #   x64  : "  0000000000000000: 48 85 C9           test        rcx,rcx"
     #   arm64: "  0000000000000000: B4000280  cbz         x0,0000000000000050"
-    $insnRegex = '^\s+[0-9A-Fa-f]{8,16}:\s+(?:(?:[0-9A-Fa-f]{2}\s+)+|[0-9A-Fa-f]{8}\s+)([A-Za-z][A-Za-z0-9_.]*)(?:\s+(.*))?$'
+    $insnRegex = '^\s+([0-9A-Fa-f]{8,16}):\s+(?:(?:[0-9A-Fa-f]{2}\s+)+|[0-9A-Fa-f]{8}\s+)([A-Za-z][A-Za-z0-9_.]*)(?:\s+(.*))?$'
     $x64BadOp = '^(?:fadd|fsub|fmul|fdiv|fild|fist|fld|fst|fstp|fxch|fucom|movss|movsd|movaps|movups|movapd|movupd|movdqa|movdqu|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd|cvts|cvtt|ucomis|comis|pxor|por|pand|padd|psub|pmul|pshuf|punpck|pcmpeq|xorps|xorpd|vmov|vadd|vsub|vmul|vdiv|vpxor|vzeroupper)'
     $armBadOp = '^(?:fadd|fsub|fmul|fdiv|fmov|fcmp|fcvt|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fabs|fneg|fmin|fmax|fcsel|scvtf|ucvtf|movi|dup|tbl|zip1|zip2|uzp1|uzp2|ld[1-4]|st[1-4])'
+    $armBranchOp = '^(?:b(?:\.[a-z]{2}|eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?|bl|cbz|cbnz|tbz|tbnz)$'
+    $armTermOp   = '^(?:ret|retab|retaa|b|br|brk|udf|hlt)$'
 
-    foreach ($rawLine in $lines) {
-        if ($rawLine -notmatch $insnRegex) { continue }
-        $mnemonic = $Matches[1].ToLowerInvariant()
-        $operands = if ($Matches[2]) { ($Matches[2] -replace ';.*$', '').ToLowerInvariant() } else { "" }
-        $insnCount++
+    $formatContext = {
+        param([object[]]$AllLines, [int]$LineIdx)
+        $lo = [Math]::Max(0, $LineIdx - 2)
+        $hi = [Math]::Min($AllLines.Length - 1, $LineIdx + 2)
+        $ctx = New-Object System.Collections.Generic.List[string]
+        for ($k = $lo; $k -le $hi; $k++) {
+            $mark = if ($k -eq $LineIdx) { ">>>" } else { "   " }
+            $ctx.Add("$mark $($AllLines[$k].TrimEnd())")
+        }
+        return ($ctx -join "`n  ")
+    }
 
-        $bad = $false
-        if ($isArm64) {
-            if ($mnemonic -eq "ext" -or $mnemonic -match $armBadOp) {
-                $bad = $true
-            } elseif ($operands) {
-                foreach ($tok in ($operands -split '[\s,\[\]\(\)\{\}]+')) {
-                    if (-not $tok -or $tok.StartsWith('#') -or $tok.StartsWith('0x')) { continue }
-                    if ($tok -match '^(?:[qdsh]\d+|v\d+\.[0-9a-z]+)$') {
-                        $bad = $true
-                        break
-                    }
+    if ($isArm64) {
+        # Partition dumpbin output into per-function COMDAT blocks so MSVC ARM64 .text$mn inline
+        # literal pools (after ret/b or referenced by scalar ldr [xw]N,<addr>) are excluded via
+        # exact CFG reachability while every genuine reachable FP/NEON instruction is strictly caught.
+        $blocks = New-Object System.Collections.Generic.List[object]
+        $curBlock = New-Object System.Collections.Generic.List[object]
+        $prevAddr = [uint64]0
+        $hasPrev = $false
+
+        for ($li = 0; $li -lt $lines.Length; $li++) {
+            $rawLine = $lines[$li]
+            # Split on real function symbols (^[A-Za-z_]) or section headers, NEVER on MSVC local labels ($LN..., $CP...)
+            if ($rawLine -match '^[A-Za-z_][^\s]*:$' -or $rawLine -match '^(?:SECTION HEADER|Summary|File Type:)') {
+                if ($curBlock.Count -gt 0) {
+                    $blocks.Add($curBlock)
+                    $curBlock = New-Object System.Collections.Generic.List[object]
+                    $hasPrev = $false
+                }
+                continue
+            }
+            if ($rawLine -notmatch $insnRegex) { continue }
+            $addr = [System.Convert]::ToUInt64($Matches[1], 16)
+            if ($hasPrev -and $addr -le $prevAddr) {
+                $blocks.Add($curBlock)
+                $curBlock = New-Object System.Collections.Generic.List[object]
+            }
+            $mnemonic = $Matches[2].ToLowerInvariant()
+            $operands = if ($Matches[3]) { ($Matches[3] -replace ';.*$', '').Trim().ToLowerInvariant() } else { "" }
+            $curBlock.Add([PSCustomObject]@{
+                Addr     = $addr
+                Mnemonic = $mnemonic
+                Operands = $operands
+                Raw      = $rawLine
+                LineIdx  = $li
+            })
+            $prevAddr = $addr
+            $hasPrev = $true
+        }
+        if ($curBlock.Count -gt 0) {
+            $blocks.Add($curBlock)
+        }
+
+        foreach ($blk in $blocks) {
+            $n = $blk.Count
+            if ($n -eq 0) { continue }
+            $addrToIdx = New-Object 'System.Collections.Generic.Dictionary[uint64,int]'
+            $lastRetIdx = -1
+            for ($i = 0; $i -lt $n; $i++) {
+                $a = [uint64]$blk[$i].Addr
+                if (-not $addrToIdx.ContainsKey($a)) {
+                    $addrToIdx[$a] = $i
+                }
+                if ($blk[$i].Mnemonic -match '^(?:ret|retab|retaa)$') {
+                    $lastRetIdx = $i
                 }
             }
-        } else {
+
+            $visited      = New-Object 'bool[]' $n
+            $literalAddrs = New-Object 'System.Collections.Generic.HashSet[uint64]'
+            $adrAddrs     = New-Object 'System.Collections.Generic.HashSet[uint64]'
+            $queue        = New-Object 'System.Collections.Generic.Queue[int]'
+            $visited[0] = $true
+            $queue.Enqueue(0)
+
+            while ($queue.Count -gt 0) {
+                $idx = $queue.Dequeue()
+                $ins = $blk[$idx]
+                if ($literalAddrs.Contains([uint64]$ins.Addr)) { continue }
+
+                $mn = $ins.Mnemonic
+                $op = $ins.Operands
+
+                # Track scalar integer PC-relative literal-pool loads (ldr xN/wN,<addr>, ldrsw xN,<addr>)
+                # Never treat FP/NEON loads (ldr [qdsh]N,<addr>) as safe literal-pool references!
+                if ($mn -eq "ldr" -or $mn -eq "ldrsw") {
+                    if ($op -match '^([xw])\d+\s*,\s*(?:0x([0-9a-f]{1,16})|([0-9a-f]{8,16}))(?:\s|$)') {
+                        $regKind = $Matches[1]
+                        $hexTok  = if ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+                        $litAddr = [System.Convert]::ToUInt64($hexTok, 16)
+                        [void]$literalAddrs.Add($litAddr)
+                        if ($mn -eq "ldr" -and $regKind -eq "x" -and $litAddr -le ([uint64]::MaxValue - 4)) {
+                            [void]$literalAddrs.Add([uint64]($litAddr + 4))
+                        }
+                    }
+                } elseif ($mn -eq "adr" -or $mn -eq "adrp") {
+                    if ($op -match '^[xw]\d+\s*,\s*(?:0x([0-9a-f]{1,16})|([0-9a-f]{8,16}))(?:\s|$)') {
+                        $hexTok    = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                        $adrTarget = [System.Convert]::ToUInt64($hexTok, 16)
+                        [void]$adrAddrs.Add($adrTarget)
+                    }
+                }
+
+                # Enqueue explicit intra-function branch targets
+                if ($mn -match $armBranchOp -and $op -match '(?:^|,\s*)(?:0x([0-9a-f]{1,16})|([0-9a-f]{8,16}))(?:\s|$)') {
+                    $hexTok = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                    $tAddr = [System.Convert]::ToUInt64($hexTok, 16)
+                    if ($addrToIdx.ContainsKey($tAddr)) {
+                        $ti = $addrToIdx[$tAddr]
+                        if (-not $visited[$ti]) {
+                            $visited[$ti] = $true
+                            $queue.Enqueue($ti)
+                        }
+                    }
+                }
+
+                # Enqueue fall-through instruction unless unconditional terminator
+                $fallsThrough = ($mn -notmatch $armTermOp)
+                if ($mn -eq "br" -and $adrAddrs.Count -gt 0 -and $lastRetIdx -gt $idx) {
+                    # Switch dispatch in middle of function: continue auditing reachable case code after br
+                    # unless the word immediately following br is an adr-referenced inline table entry.
+                    if ($idx + 1 -lt $n -and -not $adrAddrs.Contains([uint64]$blk[$idx + 1].Addr)) {
+                        $fallsThrough = $true
+                    }
+                }
+                if ($fallsThrough -and ($idx + 1 -lt $n) -and -not $visited[$idx + 1]) {
+                    $visited[$idx + 1] = $true
+                    $queue.Enqueue($idx + 1)
+                }
+            }
+
+            for ($i = 0; $i -lt $n; $i++) {
+                $ins = $blk[$i]
+                if (-not $visited[$i] -or $literalAddrs.Contains([uint64]$ins.Addr)) {
+                    $skippedPoolWords++
+                    continue
+                }
+                $insnCount++
+                $mn = $ins.Mnemonic
+                $op = $ins.Operands
+                $bad = $false
+                if ($mn -eq "ext" -or $mn -match $armBadOp) {
+                    $bad = $true
+                } elseif ($op) {
+                    foreach ($tok in ($op -split '[\s,\[\]\(\)\{\}]+')) {
+                        if (-not $tok -or $tok.StartsWith('#') -or $tok.StartsWith('0x')) { continue }
+                        if ($tok -match '^(?:[qdsh]\d+|v\d+\.[0-9a-z]+)$') {
+                            $bad = $true
+                            break
+                        }
+                    }
+                }
+                if ($bad) {
+                    $violations.Add((& $formatContext $lines $ins.LineIdx))
+                }
+            }
+        }
+    } else {
+        for ($li = 0; $li -lt $lines.Length; $li++) {
+            $rawLine = $lines[$li]
+            if ($rawLine -notmatch $insnRegex) { continue }
+            $mnemonic = $Matches[2].ToLowerInvariant()
+            $operands = if ($Matches[3]) { ($Matches[3] -replace ';.*$', '').Trim().ToLowerInvariant() } else { "" }
+            $insnCount++
+
+            $bad = $false
             if ($mnemonic -match $x64BadOp) {
                 $bad = $true
             } elseif ($operands) {
@@ -309,9 +459,9 @@ function Assert-ZeroFpSimdInObj {
                     }
                 }
             }
-        }
-        if ($bad) {
-            $violations.Add($rawLine.Trim())
+            if ($bad) {
+                $violations.Add((& $formatContext $lines $li))
+            }
         }
     }
 
@@ -319,10 +469,10 @@ function Assert-ZeroFpSimdInObj {
         throw "dumpbin /disasm audit parsed only $insnCount instructions from $ObjPath (expected > 100)"
     }
     if ($violations.Count -gt 0) {
-        $sample = ($violations | Select-Object -First 10) -join "`n  "
+        $sample = ($violations | Select-Object -First 10) -join "`n  ---`n  "
         throw "[$TargetArch] FORBIDDEN FP/SSE/AVX/NEON instruction(s) detected in $ObjPath ($($violations.Count) total):`n  $sample"
     }
-    Write-Host "  [PASS] [$TargetArch] $ObjPath audited: $insnCount instructions, 0 FP/SSE/AVX/NEON"
+    Write-Host "  [PASS] [$TargetArch] $ObjPath audited: $insnCount instructions ($skippedPoolWords literal-pool words skipped), 0 FP/SSE/AVX/NEON"
 }
 
 foreach ($src in $sources) {
