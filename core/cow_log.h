@@ -101,6 +101,7 @@ void ic_cow_close(IC_COW_LOG *log, int destage_before_close);
 
 /* Returns 1 if byte range [offset, offset+len) overlaps the physical CoW log region itself */
 int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
+int ic_cow_overlaps_range64(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u64 len);
 
 /* Returns 1 if any redirected CoW sector currently intersects [byte_offset, byte_offset+len) */
 int ic_cow_has_active_range(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);

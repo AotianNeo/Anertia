@@ -52,6 +52,49 @@ static int hp_validate_extents(
     return 1;
 }
 
+static int hp_extents_overlap_cow(const IC_COW_LOG *cow, const IC_COW_EXTENT *extents, ic_u32 extent_count) {
+    if (!cow || !extents) return 0;
+    for (ic_u32 i = 0u; i < extent_count; ++i) {
+        if (ic_cow_overlaps_range64(cow, extents[i].start_byte_offset, extents[i].length_bytes)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int hp_extents_are_clean_disk(const IC_CACHE *c, const IC_COW_EXTENT *extents, ic_u32 extent_count) {
+    if (!c || !extents) return 1;
+    for (ic_u32 i = 0u; i < extent_count; ++i) {
+        ic_u64 cur = extents[i].start_byte_offset;
+        ic_u64 rem = extents[i].length_bytes;
+        while (rem > 0ULL) {
+            ic_u32 chunk = (rem > (1024ULL * 1024ULL * 1024ULL))
+                           ? (1024u * 1024u * 1024u) : (ic_u32)rem;
+            if (!ic_cache_range_is_clean_disk(c, cur, chunk)) {
+                return 0;
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+    return 1;
+}
+
+static void hp_invalidate_cache_extents(IC_CACHE *c, const IC_COW_EXTENT *extents, ic_u32 extent_count) {
+    if (!c || !extents) return;
+    for (ic_u32 i = 0u; i < extent_count; ++i) {
+        ic_u64 cur = extents[i].start_byte_offset;
+        ic_u64 rem = extents[i].length_bytes;
+        while (rem > 0ULL) {
+            ic_u32 chunk = (rem > (1024ULL * 1024ULL * 1024ULL))
+                           ? (1024u * 1024u * 1024u) : (ic_u32)rem;
+            ic_cache_invalidate_clean_range(c, cur, chunk);
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+}
+
 static int hp_extents_overlap_block(const IC_COW_EXTENT *extents, ic_u32 extent_count, ic_u64 block_idx) {
     ic_u64 bs = block_idx << IC_BLOCK_SHIFT;
     ic_u64 be = bs + IC_BLOCK_SIZE;
@@ -148,11 +191,11 @@ typedef struct _HP_COUNT_CTX {
 
 static int hp_count_visitor(void *raw_ctx, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k) {
     (void)data_16k;
-    if (valid_mask == 0u) return 1;
+    if (valid_mask == 0u) return -1;
     HP_COUNT_CTX *ctx = (HP_COUNT_CTX *)raw_ctx;
     if (ctx->count >= ctx->max_entries) return 0;
-    if (hp_extents_overlap_block(ctx->extents, ctx->extent_count, block_idx)) return 1;
-    if (ctx->cow && ic_cow_overlaps_region(ctx->cow, block_idx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE)) return 1;
+    if (hp_extents_overlap_block(ctx->extents, ctx->extent_count, block_idx)) return -1;
+    if (ctx->cow && ic_cow_overlaps_region(ctx->cow, block_idx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE)) return -1;
     ctx->count++;
     return 1;
 }
@@ -193,11 +236,11 @@ static int hp_flush_write_chunk(HP_STREAM_CTX *ctx) {
 }
 
 static int hp_stream_visitor(void *raw_ctx, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k) {
-    if (valid_mask == 0u) return 1;
+    if (valid_mask == 0u) return -1;
     HP_STREAM_CTX *ctx = (HP_STREAM_CTX *)raw_ctx;
     if (ctx->count >= ctx->exact_entries) return 0;
-    if (hp_extents_overlap_block(ctx->extents, ctx->extent_count, block_idx)) return 1;
-    if (ctx->cow && ic_cow_overlaps_region(ctx->cow, block_idx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE)) return 1;
+    if (hp_extents_overlap_block(ctx->extents, ctx->extent_count, block_idx)) return -1;
+    if (ctx->cow && ic_cow_overlaps_region(ctx->cow, block_idx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE)) return -1;
 
     ic_u8 *dst = ctx->chunk_buf + ((ic_u64)ctx->chunk_fill * IC_BLOCK_SIZE);
     if (valid_mask == IC_FULL_BLOCK_MASK) {
@@ -246,6 +289,9 @@ IC_RESULT ic_hotpack_save(
     ic_u64 vol_bytes = ic_cache_volume_bytes(c);
     ic_u64 total_region = 0;
     if (!hp_validate_extents(vol_bytes, extents, extent_count, &total_region)) {
+        return IC_ERR_INVALID_ARG;
+    }
+    if (hp_extents_overlap_cow(ic_cache_get_cow_log(c), extents, extent_count)) {
         return IC_ERR_INVALID_ARG;
     }
 
@@ -310,6 +356,7 @@ IC_RESULT ic_hotpack_save(
     }
 
     if (sctx.err != IC_OK) {
+        hp_invalidate_cache_extents(c, extents, extent_count);
         ic_free(entries, IC_POOL_TAG_META);
         ic_free(chunk_buf, IC_POOL_TAG_DATA);
         ic_free(hdr_page, IC_POOL_TAG_META);
@@ -320,6 +367,7 @@ IC_RESULT ic_hotpack_save(
     IC_RESULT wr = hp_logical_io(ops, extents, extent_count, total_region, 1,
                                  IC_HOTPACK_PAGE_SIZE, entries, (ic_u32)index_bytes);
     if (wr != IC_OK) {
+        hp_invalidate_cache_extents(c, extents, extent_count);
         ic_free(entries, IC_POOL_TAG_META);
         ic_free(chunk_buf, IC_POOL_TAG_DATA);
         ic_free(hdr_page, IC_POOL_TAG_META);
@@ -333,6 +381,7 @@ IC_RESULT ic_hotpack_save(
     ic_u32 anchor_crc = 0;
     IC_RESULT ar = hp_compute_anchor_crc(ops, vol_bytes, anchor_offsets, eff_anchors, &anchor_crc);
     if (ar != IC_OK) {
+        hp_invalidate_cache_extents(c, extents, extent_count);
         ic_free(entries, IC_POOL_TAG_META);
         ic_free(chunk_buf, IC_POOL_TAG_DATA);
         ic_free(hdr_page, IC_POOL_TAG_META);
@@ -360,6 +409,7 @@ IC_RESULT ic_hotpack_save(
     if (wr == IC_OK && ops->flush_disk) {
         wr = ops->flush_disk(ops->ctx);
     }
+    hp_invalidate_cache_extents(c, extents, extent_count);
 
     if (out_res && wr == IC_OK) {
         out_res->blocks_processed = sctx.count;
@@ -480,7 +530,7 @@ IC_RESULT ic_hotpack_unfinalize(
     memcpy(&hdr, hdr_page, sizeof(hdr));
     if (memcmp(hdr.magic, IC_HOTPACK_MAGIC, 8) != 0 || hdr.version != 1u ||
         hdr.block_size != IC_BLOCK_SIZE || hdr.entry_count == 0 || hdr.entry_count > 65536u ||
-        hdr.volume_bytes != volume_bytes) {
+        hdr.volume_bytes != volume_bytes || hdr.anchor_count > IC_HOTPACK_MAX_ANCHORS) {
         ic_free(hdr_page, IC_POOL_TAG_META);
         return IC_ERR_CORRUPT;
     }
@@ -545,7 +595,7 @@ IC_RESULT ic_hotpack_finalize(
     memcpy(&hdr, hdr_page, sizeof(hdr));
     if (memcmp(hdr.magic, IC_HOTPACK_MAGIC, 8) != 0 || hdr.version != 1u ||
         hdr.block_size != IC_BLOCK_SIZE || hdr.entry_count == 0 || hdr.entry_count > 65536u ||
-        hdr.volume_bytes != volume_bytes) {
+        hdr.volume_bytes != volume_bytes || hdr.anchor_count > IC_HOTPACK_MAX_ANCHORS) {
         ic_free(hdr_page, IC_POOL_TAG_META);
         return IC_ERR_CORRUPT;
     }
@@ -601,6 +651,24 @@ IC_RESULT ic_hotpack_finalize(
     return wr;
 }
 
+static IC_RESULT hp_consume_header_page(
+    IC_CACHE *c,
+    const IC_DISK_OPS *ops,
+    const IC_COW_EXTENT *extents,
+    ic_u32 extent_count,
+    ic_u64 total_region
+) {
+    IC_RESULT wr = hp_invalidate_header_page(ops, extents, extent_count, total_region);
+    if (c && extents && extent_count > 0u) {
+        ic_cache_invalidate_clean_range(c, extents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+        IC_COW_LOG *cow = ic_cache_get_cow_log(c);
+        if (cow != NULL) {
+            ic_cow_invalidate_range(cow, extents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+        }
+    }
+    return wr;
+}
+
 IC_RESULT ic_hotpack_load_ex(
     IC_CACHE *c,
     const IC_DISK_OPS *ops,
@@ -619,6 +687,14 @@ IC_RESULT ic_hotpack_load_ex(
     if (!hp_validate_extents(vol_bytes, extents, extent_count, &total_region)) {
         return IC_ERR_INVALID_ARG;
     }
+    if (hp_extents_overlap_cow(ic_cache_get_cow_log(c), extents, extent_count)) {
+        return IC_ERR_INVALID_ARG;
+    }
+    /* Ensure direct ops->read_bytes / consume on extents observes latest L1/CoW writes and cannot be resurrected! */
+    if (!hp_extents_are_clean_disk(c, extents, extent_count)) {
+        IC_RESULT fr = ic_cache_flush(c, 1, 1);
+        if (fr != IC_OK) return fr;
+    }
 
     /* 1. Read & verify 4 KiB header (heap-allocated to keep kernel stack lean) */
     ic_u8 *hdr_page = (ic_u8 *)ic_alloc_uninit(IC_HOTPACK_PAGE_SIZE, IC_POOL_TAG_META);
@@ -635,10 +711,11 @@ IC_RESULT ic_hotpack_load_ex(
     int has_magic = (memcmp(hdr.magic, IC_HOTPACK_MAGIC, 8) == 0) ? 1 : 0;
     if (!has_magic || hdr.version != 1u ||
         hdr.block_size != IC_BLOCK_SIZE || hdr.entry_count == 0 || hdr.entry_count > 65536u ||
-        hdr.volume_bytes != vol_bytes || hdr.excluded_count > IC_HOTPACK_MAX_EXCLUDED) {
+        hdr.volume_bytes != vol_bytes || hdr.anchor_count > IC_HOTPACK_MAX_ANCHORS ||
+        hdr.excluded_count > IC_HOTPACK_MAX_EXCLUDED) {
         ic_free(hdr_page, IC_POOL_TAG_META);
         if (has_magic && (load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_corrupt = 1;
         return IC_ERR_CORRUPT;
@@ -650,7 +727,7 @@ IC_RESULT ic_hotpack_load_ex(
     if (calc_hcrc != saved_hcrc) {
         ic_free(hdr_page, IC_POOL_TAG_META);
         if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_corrupt = 1;
         return IC_ERR_CORRUPT;
@@ -675,7 +752,7 @@ IC_RESULT ic_hotpack_load_ex(
         (hdr.flags & IC_HOTPACK_FLAG_FINALIZED) == 0u) {
         ic_free(excl, IC_POOL_TAG_META);
         if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_offline_modified = 1;
         return IC_ERR_CORRUPT;
@@ -687,7 +764,7 @@ IC_RESULT ic_hotpack_load_ex(
     if (payload_base > total_region || payload_bytes > total_region - payload_base) {
         ic_free(excl, IC_POOL_TAG_META);
         if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_corrupt = 1;
         return IC_ERR_CORRUPT;
@@ -703,7 +780,7 @@ IC_RESULT ic_hotpack_load_ex(
     if (live_anchor_crc != hdr.anchor_crc32c) {
         ic_free(excl, IC_POOL_TAG_META);
         if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_offline_modified = 1;
         return IC_ERR_CORRUPT;
@@ -728,7 +805,7 @@ IC_RESULT ic_hotpack_load_ex(
     }
     if (ic_crc32c(entries, (ic_u64)hdr.entry_count * sizeof(IC_HOTPACK_INDEX_ENTRY)) != hdr.index_crc32c) {
         if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-            (void)hp_invalidate_header_page(ops, extents, extent_count, total_region);
+            (void)hp_consume_header_page(c, ops, extents, extent_count, total_region);
         }
         if (out_res) out_res->rejected_corrupt = 1;
         ic_free(excl, IC_POOL_TAG_META);
@@ -742,7 +819,7 @@ IC_RESULT ic_hotpack_load_ex(
      *     across any crash, power loss, Stop-Service, or live upgrade. If the disk refuses
      *     consumption (e.g. read-only media / I/O fault), abort BEFORE populating L1 RAM! */
     if ((load_flags & IC_HOTPACK_LOAD_CONSUME) != 0u) {
-        IC_RESULT cr = hp_invalidate_header_page(ops, extents, extent_count, total_region);
+        IC_RESULT cr = hp_consume_header_page(c, ops, extents, extent_count, total_region);
         if (cr != IC_OK) {
             ic_free(excl, IC_POOL_TAG_META);
             ic_free(entries, IC_POOL_TAG_META);

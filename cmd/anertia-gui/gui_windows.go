@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/AotianNeo/Anertia/internal/ioctl"
@@ -35,6 +35,7 @@ var (
 	procGetCurrentProcess        = modkernel32.NewProc("GetCurrentProcess")
 	procGetUserDefaultUILanguage = modkernel32.NewProc("GetUserDefaultUILanguage")
 	procGlobalAlloc              = modkernel32.NewProc("GlobalAlloc")
+	procGlobalFree               = modkernel32.NewProc("GlobalFree")
 	procGlobalLock               = modkernel32.NewProc("GlobalLock")
 	procGlobalUnlock             = modkernel32.NewProc("GlobalUnlock")
 	procRtlMoveMemory            = modkernel32.NewProc("RtlMoveMemory")
@@ -45,6 +46,7 @@ var (
 	procDestroyWindow             = moduser32.NewProc("DestroyWindow")
 	procShowWindow                = moduser32.NewProc("ShowWindow")
 	procMoveWindow                = moduser32.NewProc("MoveWindow")
+	procSetWindowPos              = moduser32.NewProc("SetWindowPos")
 	procUpdateWindow              = moduser32.NewProc("UpdateWindow")
 	procGetMessageW               = moduser32.NewProc("GetMessageW")
 	procTranslateMessage          = moduser32.NewProc("TranslateMessage")
@@ -64,6 +66,7 @@ var (
 	procSystemParametersInfoW     = moduser32.NewProc("SystemParametersInfoW")
 	procLoadCursorW               = moduser32.NewProc("LoadCursorW")
 	procLoadImageW                = moduser32.NewProc("LoadImageW")
+	procDestroyIcon               = moduser32.NewProc("DestroyIcon")
 	procGetDpiForWindow           = moduser32.NewProc("GetDpiForWindow")
 	procGetDpiForSystem           = moduser32.NewProc("GetDpiForSystem")
 	procSetProcessDpiAwarenessCtx = moduser32.NewProc("SetProcessDpiAwarenessContext")
@@ -98,6 +101,7 @@ var (
 	procSHBrowseForFolderW   = modshell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW = modshell32.NewProc("SHGetPathFromIDListW")
 	procCoInitializeEx       = modole32.NewProc("CoInitializeEx")
+	procCoUninitialize       = modole32.NewProc("CoUninitialize")
 	procCoTaskMemFree        = modole32.NewProc("CoTaskMemFree")
 )
 
@@ -115,8 +119,17 @@ const (
 	wmMouseMove  = 0x0200
 	wmMouseWheel = 0x020A
 	wmMouseLeave = 0x02A3
+	wmDpiChanged = 0x02E0
 	wmAppLog     = 0x8001
 	wmAppOpDone  = 0x8002
+
+	swpNoMove     = 0x0002
+	swpNoZOrder   = 0x0004
+	swpNoActivate = 0x0010
+
+	windowClientW = int32(660)
+	windowClientH = int32(652)
+	windowStyle   = uint32(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren)
 
 	wsOverlapped   = 0x00000000
 	wsCaption      = 0x00C00000
@@ -509,8 +522,14 @@ type guiApp struct {
 	hBtnClose     uintptr
 	hBtnGitHub    uintptr
 
-	hIconBig   uintptr
-	hIconSmall uintptr
+	hIconBig        uintptr
+	hIconSmall      uintptr
+	hClassIconBig   uintptr
+	hClassIconSmall uintptr
+
+	// Device-loss repaint retry guards (reset on successful EndDC)
+	paintRetryCount int
+	drawItemRetries map[int32]int
 
 	// DirectWrite-rendered scrollable console log
 	logMu       sync.Mutex
@@ -705,36 +724,35 @@ func copyTextToClipboard(hwnd uintptr, text string) {
 	if text == "" {
 		return
 	}
-	u16 := syscall.StringToUTF16(text)
+	u16 := append(utf16.Encode([]rune(text)), 0)
 	nbytes := uintptr(len(u16) * 2)
 	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, nbytes)
 	if hMem == 0 {
 		return
 	}
+	owned := true
+	defer func() {
+		if owned {
+			procGlobalFree.Call(hMem)
+		}
+	}()
+
 	ptr, _, _ := procGlobalLock.Call(hMem)
 	if ptr == 0 {
 		return
 	}
-	if len(u16) > 0 {
-		procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), nbytes)
-	}
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), nbytes)
 	procGlobalUnlock.Call(hMem)
 
-	if ok, _, _ := procOpenClipboard.Call(hwnd); ok != 0 {
-		procEmptyClipboard.Call()
-		procSetClipboardData.Call(cfUnicodeText, hMem)
-		procCloseClipboard.Call()
+	if ok, _, _ := procOpenClipboard.Call(hwnd); ok == 0 {
+		return
 	}
-}
+	defer procCloseClipboard.Call()
 
-func runQuietCmd(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000,
+	procEmptyClipboard.Call()
+	if ret, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem); ret != 0 {
+		owned = false
 	}
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
 }
 
 func (a *guiApp) queryLiveTelemetry() liveTelemetry {
@@ -775,31 +793,124 @@ func (a *guiApp) queryLiveTelemetry() liveTelemetry {
 	return st
 }
 
-func (a *guiApp) rescanOfflineDrives(preserve string) {
-	a.detectedDrives = peinject.AutoDetectWindowsTargets()
-	if preserve != "" {
-		a.offlineTarget = ExtractTargetPath(preserve)
-	} else if a.offlineTarget == "" && len(a.detectedDrives) > 0 {
-		pick := a.detectedDrives[0]
-		if !a.inWinPE {
-			sysDrive := strings.ToUpper(filepath.VolumeName(os.Getenv("SystemRoot")))
-			for _, d := range a.detectedDrives {
-				if !strings.EqualFold(d, sysDrive) {
-					pick = d
-					break
-				}
+func (a *guiApp) isWinPESystemDrive(cleanPath string) bool {
+	if !a.inWinPE || !IsDriveRootPath(cleanPath) {
+		return false
+	}
+	if strings.EqualFold(cleanPath, "X:") {
+		return true
+	}
+	sysDrive := strings.ToUpper(filepath.VolumeName(os.Getenv("SystemRoot")))
+	return sysDrive != "" && strings.EqualFold(cleanPath, sysDrive)
+}
+
+func (a *guiApp) pickBestOfflineDrive() string {
+	if len(a.detectedDrives) == 0 {
+		return ""
+	}
+	if a.inWinPE {
+		for _, d := range a.detectedDrives {
+			info := InspectOfflineTarget(d, a.installerMachine)
+			if info.HasSystemHive && !info.ArchMismatch {
+				return d
 			}
 		}
-		a.offlineTarget = pick
+		return a.detectedDrives[0]
 	}
+	sysDrive := strings.ToUpper(filepath.VolumeName(os.Getenv("SystemRoot")))
+	for _, d := range a.detectedDrives {
+		if !strings.EqualFold(d, sysDrive) {
+			return d
+		}
+	}
+	return a.detectedDrives[0]
+}
+
+func (a *guiApp) rescanOfflineDrives(preserve string) {
+	rawDrives := peinject.AutoDetectWindowsTargets()
+	a.detectedDrives = a.detectedDrives[:0]
+	for _, d := range rawDrives {
+		clean := ExtractTargetPath(d)
+		if a.isWinPESystemDrive(clean) {
+			continue
+		}
+		a.detectedDrives = append(a.detectedDrives, clean)
+	}
+
+	cliPinned := ExtractTargetPath(a.cli.Target)
+	cand := ExtractTargetPath(preserve)
+	if cand == "" {
+		cand = ExtractTargetPath(a.offlineTarget)
+	}
+
+	if cand != "" {
+		if cliPinned != "" && strings.EqualFold(cand, cliPinned) {
+			a.offlineTarget = cand
+		} else {
+			candInfo := InspectOfflineTarget(cand, a.installerMachine)
+			if candInfo.HasSystemHive && !a.isWinPESystemDrive(cand) {
+				a.offlineTarget = cand
+			} else if best := a.pickBestOfflineDrive(); best != "" {
+				a.offlineTarget = best
+			} else if a.isWinPESystemDrive(cand) {
+				a.offlineTarget = ""
+			} else {
+				a.offlineTarget = cand
+			}
+		}
+	} else {
+		a.offlineTarget = a.pickBestOfflineDrive()
+	}
+
 	a.targetInfo = InspectOfflineTarget(a.offlineTarget, a.installerMachine)
 }
 
+func (a *guiApp) calcOuterWindowSize(dpi int32) (int32, int32) {
+	scale := func(px int32) int32 {
+		return int32(math.Round(float64(px) * float64(dpi) / 96.0))
+	}
+	wr := rect{0, 0, scale(windowClientW), scale(windowClientH)}
+	if procAdjustWindowRectExForDpi.Find() == nil {
+		procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&wr)), uintptr(windowStyle), 0, 0, uintptr(dpi))
+	} else {
+		procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&wr)), uintptr(windowStyle), 0, 0)
+	}
+	return wr.Right - wr.Left, wr.Bottom - wr.Top
+}
+
+func (a *guiApp) reloadWindowIcons(hwnd uintptr) {
+	if a.hInstance == 0 || hwnd == 0 {
+		return
+	}
+	if newBig, _, _ := procLoadImageW.Call(a.hInstance, 1, imageIcon, uintptr(a.s(32)), uintptr(a.s(32)), lrDefaultColor); newBig != 0 {
+		oldBig := a.hIconBig
+		a.hIconBig = newBig
+		procSendMessageW.Call(hwnd, wmSetIcon, 1, newBig)
+		if oldBig != 0 && oldBig != a.hClassIconBig && procDestroyIcon.Find() == nil {
+			procDestroyIcon.Call(oldBig)
+		}
+	}
+	if newSmall, _, _ := procLoadImageW.Call(a.hInstance, 1, imageIcon, uintptr(a.s(16)), uintptr(a.s(16)), lrDefaultColor); newSmall != 0 {
+		oldSmall := a.hIconSmall
+		a.hIconSmall = newSmall
+		procSendMessageW.Call(hwnd, wmSetIcon, 0, newSmall)
+		if oldSmall != 0 && oldSmall != a.hClassIconSmall && procDestroyIcon.Find() == nil {
+			procDestroyIcon.Call(oldSmall)
+		}
+	}
+}
+
 func (a *guiApp) createControls(hwnd uintptr) {
+	initialDPI := a.dpi
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
 			a.dpi = int32(d)
 		}
+	}
+	if a.dpi != initialDPI {
+		winW, winH := a.calcOuterWindowSize(a.dpi)
+		procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(winW), uintptr(winH), swpNoMove|swpNoZOrder|swpNoActivate)
+		a.reloadWindowIcons(hwnd)
 	}
 
 	hasSubclass := procSetWindowSubclass.Find() == nil
@@ -912,6 +1023,87 @@ func (a *guiApp) layoutModeControls() {
 	a.invalidateAll()
 }
 
+func (a *guiApp) repositionControls() {
+	move := func(h uintptr, x, y, w, hgt int32) {
+		if h != 0 {
+			procMoveWindow.Call(h, uintptr(a.s(x)), uintptr(a.s(y)), uintptr(a.s(w)), uintptr(a.s(hgt)), 1)
+		}
+	}
+
+	// Hero & Card 1
+	move(a.hBtnLang, 540, 24, 100, 28)
+	move(a.hBtnRefresh, 574, 108, 54, 24)
+
+	// Card 2 Mode Segmented Tabs & Offline Target Row
+	move(a.hSegLive, 35, 271, 294, 26)
+	move(a.hSegOffline, 331, 271, 294, 26)
+	move(a.hBtnTarget, 122, 310, 334, 28)
+	move(a.hBtnBrowse, 462, 310, 78, 28)
+	move(a.hBtnRescan, 546, 310, 82, 28)
+
+	// Live-only checkbox
+	move(a.hChkTestSign, 32, 392, 596, 24)
+
+	// Action Bar
+	move(a.hBtnInstall, 18, 466, 194, 40)
+	move(a.hBtnUninstall, 220, 466, 134, 40)
+	move(a.hBtnDiagnose, 362, 466, 136, 40)
+	move(a.hBtnClose, 506, 466, 136, 40)
+
+	// Footer GitHub Link
+	move(a.hBtnGitHub, 444, 624, 198, 22)
+
+	// Mode-dependent Power Profile pills + Secondary/Force checkboxes + invalidateAll
+	a.layoutModeControls()
+}
+
+func (a *guiApp) onDpiChanged(hwnd, wParam, lParam uintptr) {
+	newDPI := int32((wParam >> 16) & 0xFFFF)
+	if newDPI == 0 {
+		newDPI = int32(wParam & 0xFFFF)
+	}
+	if newDPI < 96 || newDPI > 480 {
+		if procGetDpiForWindow.Find() == nil {
+			if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 && d <= 480 {
+				newDPI = int32(d)
+			}
+		}
+	}
+	if newDPI < 96 || newDPI > 480 {
+		return
+	}
+
+	oldDPI := a.dpi
+	a.dpi = newDPI
+	if oldDPI > 0 && !a.logAutoTail {
+		a.logScrollY = a.logScrollY * float32(newDPI) / float32(oldDPI)
+	}
+
+	if lParam != 0 {
+		suggested := *(**rect)(unsafe.Pointer(&lParam))
+		if suggested != nil {
+			winW := suggested.Right - suggested.Left
+			winH := suggested.Bottom - suggested.Top
+			if procAdjustWindowRectExForDpi.Find() == nil {
+				winW, winH = a.calcOuterWindowSize(newDPI)
+			}
+			procSetWindowPos.Call(
+				hwnd, 0,
+				uintptr(suggested.Left), uintptr(suggested.Top),
+				uintptr(winW), uintptr(winH),
+				swpNoZOrder|swpNoActivate,
+			)
+		}
+	} else {
+		winW, winH := a.calcOuterWindowSize(newDPI)
+		procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(winW), uintptr(winH), swpNoMove|swpNoZOrder|swpNoActivate)
+	}
+
+	a.repositionControls()
+	a.reloadWindowIcons(hwnd)
+	a.invalidateAll()
+}
+
 func (a *guiApp) invalidateAll() {
 	if a.hwnd != 0 {
 		procInvalidateRect.Call(a.hwnd, 0, 0)
@@ -979,6 +1171,10 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		dis := *(**drawItemStruct)(unsafe.Pointer(&lParam))
 		a.onDrawItem(dis)
 		return 1
+
+	case wmDpiChanged:
+		a.onDpiChanged(hwnd, wParam, lParam)
+		return 0
 
 	case wmMouseWheel:
 		delta := int16((wParam >> 16) & 0xFFFF)
@@ -1065,6 +1261,14 @@ func mainWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDestroy:
+		if a.hIconBig != 0 && a.hIconBig != a.hClassIconBig && procDestroyIcon.Find() == nil {
+			procDestroyIcon.Call(a.hIconBig)
+			a.hIconBig = 0
+		}
+		if a.hIconSmall != 0 && a.hIconSmall != a.hClassIconSmall && procDestroyIcon.Find() == nil {
+			procDestroyIcon.Call(a.hIconSmall)
+			a.hIconSmall = 0
+		}
 		procPostQuitMessage.Call(uintptr(a.exitCode))
 		return 0
 	}
@@ -1138,7 +1342,11 @@ func (a *guiApp) setBusy(busy bool) {
 
 func (a *guiApp) refreshAllStatus() {
 	a.liveStat = a.queryLiveTelemetry()
-	a.targetInfo = InspectOfflineTarget(a.offlineTarget, a.installerMachine)
+	if a.isOfflineMode || a.inWinPE {
+		a.rescanOfflineDrives(a.offlineTarget)
+	} else {
+		a.targetInfo = InspectOfflineTarget(a.offlineTarget, a.installerMachine)
+	}
 	a.osDisplayName = queryOSDisplayName(a.inWinPE, a.str)
 	a.invalidateAll()
 }
@@ -1240,7 +1448,10 @@ func (a *guiApp) browseOfflineFolder() {
 		return
 	}
 	if procCoInitializeEx.Find() == nil {
-		procCoInitializeEx.Call(0, 2)
+		hr, _, _ := procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
+		if (uint32(hr) == 0 || uint32(hr) == 1) && procCoUninitialize.Find() == nil {
+			defer procCoUninitialize.Call()
+		}
 	}
 	dispBuf := make([]uint16, 260)
 	var bi browseInfoW
@@ -1331,6 +1542,29 @@ func (a *guiApp) showPopup(title, body string, flags uint32) {
 	procMessageBoxW.Call(a.hwnd, uintptr(unsafe.Pointer(utf16Ptr(body))), uintptr(unsafe.Pointer(utf16Ptr(title))), uintptr(flags))
 }
 
+func (a *guiApp) logInjectReport(rep peinject.InjectReport) {
+	if rep.TargetRoot != "" || rep.ControlSet != "" {
+		cs := rep.ControlSet
+		if cs == "" {
+			cs = "-"
+		}
+		a.pushLog(fmt.Sprintf("Target: %s | ControlSet: %s", rep.TargetRoot, cs))
+	}
+	if rep.TargetRoot != "" || len(rep.UpperFiltersNow) > 0 {
+		filters := "(none)"
+		if len(rep.UpperFiltersNow) > 0 {
+			filters = strings.Join(rep.UpperFiltersNow, ", ")
+		}
+		a.pushLog("UpperFilters: " + filters)
+	}
+	if len(rep.BCDPathsPatched) > 0 {
+		a.pushLog("BCD: " + strings.Join(rep.BCDPathsPatched, ", "))
+	}
+	for _, w := range rep.Warnings {
+		a.pushLog("[!] " + w)
+	}
+}
+
 func (a *guiApp) startInstallOrInject() {
 	if a.busy {
 		return
@@ -1344,11 +1578,24 @@ func (a *guiApp) startInstallOrInject() {
 
 	var targetInfo OfflineTargetInfo
 	if isOffline {
+		if a.cli.Target == "" {
+			cur := ExtractTargetPath(a.offlineTarget)
+			if cur == "" || a.isWinPESystemDrive(cur) || !InspectOfflineTarget(cur, a.installerMachine).HasSystemHive {
+				a.rescanOfflineDrives("")
+				a.invalidateAll()
+			}
+		}
 		targetInfo = InspectOfflineTarget(a.offlineTarget, a.installerMachine)
 		a.targetInfo = targetInfo
-		if err := targetInfo.ValidateForInjectLocalized(str); err != nil {
-			a.pushLog("[!] " + err.Error())
-			a.showPopup(str.popupErrTitle, err.Error(), mbOK|mbIconError)
+		var valErr error
+		if a.isWinPESystemDrive(targetInfo.CleanRoot) {
+			valErr = fmt.Errorf(str.errMissingHive, targetInfo.CleanRoot)
+		} else {
+			valErr = targetInfo.ValidateForInjectLocalized(str)
+		}
+		if valErr != nil {
+			a.pushLog("[!] " + valErr.Error())
+			a.showPopup(str.popupErrTitle, valErr.Error(), mbOK|mbIconError)
 			if a.cli.AutoInstall {
 				a.exitCode = 1
 				if a.cli.AutoCloseMs > 0 {
@@ -1394,18 +1641,14 @@ func (a *guiApp) startInstallOrInject() {
 
 		if !isOffline {
 			a.pushLog(str.logLiveInstalling)
-			_, _ = runQuietCmd("sc.exe", "stop", peinject.UserService)
-			time.Sleep(350 * time.Millisecond)
-
 			rep, ierr := peinject.InstallLive(opts)
 			if ierr != nil {
 				opErr = ierr
+				a.logInjectReport(rep)
 				a.pushLog(fmt.Sprintf(str.logLiveFail, ierr))
 				return
 			}
-			for _, w := range rep.Warnings {
-				a.pushLog("[!] " + w)
-			}
+			a.logInjectReport(rep)
 			a.pushLog("[+] " + str.logLiveDone)
 		} else {
 			opts.TargetRoot = targetInfo.CleanRoot
@@ -1418,12 +1661,11 @@ func (a *guiApp) startInstallOrInject() {
 			rep, ierr := peinject.InjectOffline(opts)
 			if ierr != nil {
 				opErr = ierr
+				a.logInjectReport(rep)
 				a.pushLog(fmt.Sprintf(str.logOfflineFail, ierr))
 				return
 			}
-			for _, w := range rep.Warnings {
-				a.pushLog("[!] " + w)
-			}
+			a.logInjectReport(rep)
 			a.pushLog("[+] " + str.logOfflineDone)
 		}
 	}()
@@ -1434,13 +1676,24 @@ func (a *guiApp) startUninstallOrRemove() {
 		return
 	}
 	isOffline := a.isOfflineMode
+	if isOffline && a.cli.Target == "" {
+		cur := ExtractTargetPath(a.offlineTarget)
+		if cur == "" || a.isWinPESystemDrive(cur) || !InspectOfflineTarget(cur, a.installerMachine).HasSystemHive {
+			a.rescanOfflineDrives("")
+			a.invalidateAll()
+		}
+	}
 	cleanTarget := ExtractTargetPath(a.offlineTarget)
 	str := a.str
 
 	if isOffline {
 		info := InspectOfflineTarget(cleanTarget, a.installerMachine)
-		if !info.HasSystemHive {
-			msg := fmt.Sprintf(str.errMissingHive, cleanTarget)
+		a.targetInfo = info
+		if cleanTarget == "" || !info.HasSystemHive || a.isWinPESystemDrive(cleanTarget) {
+			msg := str.errMissingTarget
+			if cleanTarget != "" {
+				msg = fmt.Sprintf(str.errMissingHive, cleanTarget)
+			}
 			a.pushLog("[!] " + msg)
 			a.showPopup(str.popupErrTitle, msg, mbOK|mbIconError)
 			if a.cli.AutoUninstall {
@@ -1491,11 +1744,14 @@ func (a *guiApp) startUninstallOrRemove() {
 				}
 				_ = cli.Close()
 			}
-			if _, uerr := peinject.UninstallLive(a.cli.DisableTestSigning); uerr != nil {
+			rep, uerr := peinject.UninstallLive(a.cli.DisableTestSigning)
+			if uerr != nil {
 				opErr = uerr
+				a.logInjectReport(rep)
 				a.pushLog(fmt.Sprintf(str.logUninstallFail, uerr))
 				return
 			}
+			a.logInjectReport(rep)
 			a.pushLog("[+] " + str.logUninstallDone)
 		} else {
 			a.pushLog(fmt.Sprintf(str.logRemovingOffline, cleanTarget))
@@ -1503,11 +1759,14 @@ func (a *guiApp) startUninstallOrRemove() {
 				TargetRoot:      cleanTarget,
 				DisableTestSign: a.cli.DisableTestSigning && IsDriveRootPath(cleanTarget),
 			}
-			if _, uerr := peinject.UninjectOffline(uopts); uerr != nil {
+			rep, uerr := peinject.UninjectOffline(uopts)
+			if uerr != nil {
 				opErr = uerr
+				a.logInjectReport(rep)
 				a.pushLog(fmt.Sprintf(str.logRemoveFail, uerr))
 				return
 			}
+			a.logInjectReport(rep)
 			a.pushLog("[+] " + fmt.Sprintf(str.logRemoveDone, cleanTarget))
 		}
 	}()
@@ -1544,7 +1803,13 @@ func (a *guiApp) runDiagnostics() {
 func (a *guiApp) onPaint(hwnd uintptr) {
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-	defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	recreateRepaint := false
+	defer func() {
+		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if recreateRepaint {
+			procInvalidateRect.Call(hwnd, 0, 0)
+		}
+	}()
 
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
@@ -1580,7 +1845,14 @@ func (a *guiApp) onPaint(hwnd uintptr) {
 		hAlignLeft, vAlignCenter, false, true,
 	)
 
-	a.d2d.EndDC()
+	if !a.d2d.EndDC() {
+		if a.paintRetryCount < 4 {
+			a.paintRetryCount++
+			recreateRepaint = true
+		}
+	} else {
+		a.paintRetryCount = 0
+	}
 }
 
 func (a *guiApp) drawHeroBanner(clientW float32) {
@@ -2026,7 +2298,17 @@ func (a *guiApp) onDrawItem(dis *drawItemStruct) {
 			0, 0, fw, fh, hAlignRight, vAlignCenter, false, false)
 	}
 
-	a.d2d.EndDC()
+	if !a.d2d.EndDC() {
+		if dis.HwndItem != 0 && a.drawItemRetries[id] < 4 {
+			if a.drawItemRetries == nil {
+				a.drawItemRetries = make(map[int32]int)
+			}
+			a.drawItemRetries[id]++
+			procInvalidateRect.Call(dis.HwndItem, 0, 0)
+		}
+	} else if a.drawItemRetries != nil {
+		delete(a.drawItemRetries, id)
+	}
 }
 
 func (a *guiApp) drawSecondaryButton(w, h float32, text string, fontSize float32, weight int, hover, pressed, disabled bool, radius float32) {
@@ -2194,6 +2476,7 @@ func main() {
 		optTestSigning:   !cliOpts.SkipBCD,
 		optForceAll:      cliOpts.ForceAllDisks,
 		hovered:          make(map[int32]bool),
+		drawItemRetries:  make(map[int32]int),
 		logAutoTail:      true,
 	}
 	if inPE || cliOpts.Mode == "offline" {
@@ -2214,6 +2497,8 @@ func main() {
 	// Window taskbar/titlebar icons from embedded .rsrc (RT_GROUP_ICON ID 1)
 	app.hIconBig, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, uintptr(app.s(32)), uintptr(app.s(32)), lrDefaultColor)
 	app.hIconSmall, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, uintptr(app.s(16)), uintptr(app.s(16)), lrDefaultColor)
+	app.hClassIconBig = app.hIconBig
+	app.hClassIconSmall = app.hIconSmall
 
 	hCursor, _, _ := procLoadCursorW.Call(0, idcArrow)
 	clsName := utf16Ptr("AnertiaDirect2DSetupWindow")
@@ -2223,27 +2508,15 @@ func main() {
 		Style:         0x0003,
 		LpfnWndProc:   syscall.NewCallback(mainWndProc),
 		HInstance:     hInst,
-		HIcon:         app.hIconBig,
+		HIcon:         app.hClassIconBig,
 		HCursor:       hCursor,
 		HbrBackground: 0,
 		LpszClassName: clsName,
-		HIconSm:       app.hIconSmall,
+		HIconSm:       app.hClassIconSmall,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	const (
-		clientW = 660
-		clientH = 652
-	)
-	style := uint32(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren)
-	wr := rect{0, 0, app.s(clientW), app.s(clientH)}
-	if procAdjustWindowRectExForDpi.Find() == nil {
-		procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&wr)), uintptr(style), 0, 0, uintptr(app.dpi))
-	} else {
-		procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&wr)), uintptr(style), 0, 0)
-	}
-	winW := wr.Right - wr.Left
-	winH := wr.Bottom - wr.Top
+	winW, winH := app.calcOuterWindowSize(app.dpi)
 
 	var workArea rect
 	posX, posY := int32(80), int32(60)
@@ -2262,7 +2535,7 @@ func main() {
 		0,
 		uintptr(unsafe.Pointer(clsName)),
 		uintptr(unsafe.Pointer(utf16Ptr(app.str.winTitle))),
-		uintptr(style),
+		uintptr(windowStyle),
 		uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH),
 		0, 0, hInst, 0,
 	)

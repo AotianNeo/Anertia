@@ -2,6 +2,7 @@ package tuner
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,5 +104,46 @@ func TestBootTraceRoundTrip(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got[%d] = %d, want %d", i, got[i], want[i])
 		}
+	}
+}
+
+func TestU05_PrepareCowResizeOrPreserveProtectsPreCrashJournal(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Existing 4 KiB-aligned container >= autoMB (8 MiB + 4 KiB, NOT an exact 1 MiB multiple!)
+	//    MUST skip EnsurePreallocatedFile so O_TRUNC never wipes an unrecovered pre-crash CoW journal!
+	cow1 := filepath.Join(dir, "cow_non_mib.bin")
+	if err := os.WriteFile(cow1, make([]byte, 8*1024*1024+4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skip, targetMB, err := prepareCowResizeOrPreserve(cow1, 8, false, func() error {
+		t.Fatal("recoverBeforeResize should not be called when container >= autoMB")
+		return nil
+	})
+	if err != nil || !skip || targetMB != 0 {
+		t.Fatalf("non-1MiB 4KiB-aligned >= autoMB got (skip=%v, targetMB=%d, err=%v), want (true, 0, nil)", skip, targetMB, err)
+	}
+
+	// 2. Smaller existing container (< autoMB) where recovery fails MUST return error and NEVER O_TRUNC!
+	cow2 := filepath.Join(dir, "cow_small.bin")
+	if err := os.WriteFile(cow2, make([]byte, 8*1024*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("destage failed")
+	skip, targetMB, err = prepareCowResizeOrPreserve(cow2, 16, false, func() error {
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) || skip {
+		t.Fatalf("failed recovery must abort resize: got (skip=%v, targetMB=%d, err=%v)", skip, targetMB, err)
+	}
+
+	// 3. Smaller existing container (< autoMB) where recovery succeeds cleanly upgrades to autoMB.
+	recovered := false
+	skip, targetMB, err = prepareCowResizeOrPreserve(cow2, 16, false, func() error {
+		recovered = true
+		return nil
+	})
+	if err != nil || skip || targetMB != 16 || !recovered {
+		t.Fatalf("successful recovery upgrade got (skip=%v, targetMB=%d, recovered=%v, err=%v)", skip, targetMB, recovered, err)
 	}
 }

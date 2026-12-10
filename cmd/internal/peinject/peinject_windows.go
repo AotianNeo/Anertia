@@ -27,7 +27,82 @@ var (
 	procRegDeleteTreeW  = advapi32.NewProc("RegDeleteTreeW")
 	procRegFlushKey     = advapi32.NewProc("RegFlushKey")
 	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
+
+	procOpenSCManagerW     = advapi32.NewProc("OpenSCManagerW")
+	procOpenServiceW       = advapi32.NewProc("OpenServiceW")
+	procCloseServiceHandle = advapi32.NewProc("CloseServiceHandle")
+	procQueryServiceStatus = advapi32.NewProc("QueryServiceStatus")
+	procControlService     = advapi32.NewProc("ControlService")
+	procDeleteService      = advapi32.NewProc("DeleteService")
+
+	procOpenProcessToken      = advapi32.NewProc("OpenProcessToken")
+	procLookupPrivilegeValueW = advapi32.NewProc("LookupPrivilegeValueW")
+	procAdjustTokenPrivileges = advapi32.NewProc("AdjustTokenPrivileges")
+
+	kernel32        = syscall.NewLazyDLL("kernel32.dll")
+	procMoveFileExW = kernel32.NewProc("MoveFileExW")
 )
+
+const (
+	movefileDelayUntilReboot = 0x00000004
+
+	scManagerConnect    = 0x0001
+	serviceQueryStatus  = 0x0004
+	serviceStopAccess   = 0x0020
+	serviceDeleteAccess = 0x00010000
+
+	svcStateStopped      = 0x00000001
+	svcStateStartPending = 0x00000002
+	svcStateStopPending  = 0x00000003
+	svcStateRunning      = 0x00000004
+
+	svcControlStop = 0x00000001
+
+	tokenQuery            = 0x0008
+	tokenAdjustPrivileges = 0x0020
+	sePrivilegeEnabled    = 0x00000002
+
+	errFileNotFound            = syscall.Errno(2)
+	errPathNotFound            = syscall.Errno(3)
+	errAccessDenied            = syscall.Errno(5)
+	errNoMoreItems             = syscall.Errno(259)
+	errKeyDeleted              = syscall.Errno(1018)
+	errServiceDoesNotExist     = syscall.Errno(1060)
+	errServiceCannotAcceptCtrl = syscall.Errno(1061)
+	errServiceNotActive        = syscall.Errno(1062)
+	errServiceMarkedForDelete  = syscall.Errno(1072)
+
+	regOptionBackupRestore = 0x00000004
+	regCreatedNewKey       = 1
+
+	offlineSysMount = "AN_OFFLINE_SYS"
+	offlineSwMount  = "AN_OFFLINE_SW"
+)
+
+type winLUID struct {
+	LowPart  uint32
+	HighPart int32
+}
+
+type winLUIDAndAttributes struct {
+	Luid       winLUID
+	Attributes uint32
+}
+
+type winTokenPrivileges struct {
+	PrivilegeCount uint32
+	Privileges     [1]winLUIDAndAttributes
+}
+
+type scmServiceStatus struct {
+	ServiceType             uint32
+	CurrentState            uint32
+	ControlsAccepted        uint32
+	Win32ExitCode           uint32
+	ServiceSpecificExitCode uint32
+	CheckPoint              uint32
+	WaitHint                uint32
+}
 
 const (
 	hkeyLocalMachine = syscall.Handle(0x80000002)
@@ -45,6 +120,68 @@ const (
 	liveDriverParamsKey = `SYSTEM\CurrentControlSet\Services\` + DriverService + `\Parameters`
 )
 
+func enableProcessPrivilege(token syscall.Handle, privName string) error {
+	namePtr, err := syscall.UTF16PtrFromString(privName)
+	if err != nil {
+		return err
+	}
+	var luid winLUID
+	r, _, e1 := procLookupPrivilegeValueW.Call(0, uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(&luid)))
+	if r == 0 {
+		return e1
+	}
+	tp := winTokenPrivileges{
+		PrivilegeCount: 1,
+		Privileges: [1]winLUIDAndAttributes{
+			{
+				Luid:       luid,
+				Attributes: sePrivilegeEnabled,
+			},
+		},
+	}
+	r2, _, e2 := procAdjustTokenPrivileges.Call(
+		uintptr(token),
+		0,
+		uintptr(unsafe.Pointer(&tp)),
+		0,
+		0,
+		0,
+	)
+	if r2 == 0 {
+		return e2
+	}
+	if errno, ok := e2.(syscall.Errno); ok && errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// enableBackupRestorePrivileges enables SeBackupPrivilege and SeRestorePrivilege on the current
+// process token (best-effort, matching reg.exe) so offline hive operations and protected system
+// registry keys (e.g. Enum\STORAGE\Volume\*) can be read, modified, deleted, and flushed cleanly.
+func enableBackupRestorePrivileges() {
+	proc, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return
+	}
+	var token syscall.Handle
+	r, _, _ := procOpenProcessToken.Call(
+		uintptr(proc),
+		uintptr(tokenAdjustPrivileges|tokenQuery),
+		uintptr(unsafe.Pointer(&token)),
+	)
+	if r == 0 || token == 0 {
+		return
+	}
+	defer syscall.CloseHandle(token)
+	_ = enableProcessPrivilege(token, "SeBackupPrivilege")
+	_ = enableProcessPrivilege(token, "SeRestorePrivilege")
+}
+
+func isRegNotFound(err error) bool {
+	return err == errFileNotFound || err == errPathNotFound
+}
+
 func regOpenKey(root syscall.Handle, subkey string, access uint32) (syscall.Handle, error) {
 	p, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
@@ -56,6 +193,77 @@ func regOpenKey(root syscall.Handle, subkey string, access uint32) (syscall.Hand
 		return 0, syscall.Errno(r)
 	}
 	return h, nil
+}
+
+// regOpenExistingBackupRestore opens an already-existing key using REG_OPTION_BACKUP_RESTORE
+// when standard ACL-checked RegOpenKeyExW returns ERROR_ACCESS_DENIED (requires SeBackup/SeRestore).
+func regOpenExistingBackupRestore(root syscall.Handle, subkey string) (syscall.Handle, error) {
+	p, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return 0, err
+	}
+	var h syscall.Handle
+	var disp uint32
+	r, _, _ := procRegCreateKeyExW.Call(
+		uintptr(root), uintptr(unsafe.Pointer(p)), 0, 0, uintptr(regOptionBackupRestore),
+		uintptr(keyRead|keyWrite), 0, uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(&disp)),
+	)
+	if r != 0 {
+		return 0, syscall.Errno(r)
+	}
+	if disp == regCreatedNewKey {
+		regCloseKey(h)
+		_, _, _ = procRegDeleteTreeW.Call(uintptr(root), uintptr(unsafe.Pointer(p)))
+		return 0, errFileNotFound
+	}
+	return h, nil
+}
+
+func regOpenKeyForRead(root syscall.Handle, subkey string) (syscall.Handle, error) {
+	h, err := regOpenKey(root, subkey, keyRead)
+	if err == errAccessDenied {
+		return regOpenExistingBackupRestore(root, subkey)
+	}
+	return h, err
+}
+
+func regOpenKeyForWrite(root syscall.Handle, subkey string) (syscall.Handle, error) {
+	h, err := regOpenKey(root, subkey, keyRead|keyWrite)
+	if err == errAccessDenied {
+		return regOpenExistingBackupRestore(root, subkey)
+	}
+	return h, err
+}
+
+func regKeyExists(root syscall.Handle, subkey string) bool {
+	h, err := regOpenKey(root, subkey, keyRead)
+	if err == nil {
+		regCloseKey(h)
+		return true
+	}
+	if isRegNotFound(err) {
+		return false
+	}
+	return err == errAccessDenied
+}
+
+func verifyKeyAbsent(subkey string, allowKeyDeleted bool) (exists bool, err error) {
+	h, oerr := regOpenKey(hkeyLocalMachine, subkey, keyRead)
+	if oerr == nil {
+		regCloseKey(h)
+		return true, nil
+	}
+	if isRegNotFound(oerr) {
+		return false, nil
+	}
+	if allowKeyDeleted && oerr == errKeyDeleted {
+		return false, nil
+	}
+	if oerr == errAccessDenied {
+		// Key exists (or ACL blocks read): fail closed as surviving key.
+		return true, nil
+	}
+	return false, fmt.Errorf("verify key absent HKLM\\%s: %w", subkey, oerr)
 }
 
 func regCreateKey(root syscall.Handle, subkey string) (syscall.Handle, error) {
@@ -81,31 +289,63 @@ func regCloseKey(h syscall.Handle) {
 	}
 }
 
-func regDeleteTree(root syscall.Handle, subkey string) {
+func regDeleteTree(root syscall.Handle, subkey string) error {
+	return regDeleteTreeEx(root, subkey, false)
+}
+
+func regDeleteTreeEx(root syscall.Handle, subkey string, allowKeyDeleted bool) error {
 	p, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
-		return
+		return err
 	}
-	procRegDeleteTreeW.Call(uintptr(root), uintptr(unsafe.Pointer(p)))
+	r, _, _ := procRegDeleteTreeW.Call(uintptr(root), uintptr(unsafe.Pointer(p)))
+	if r == 0 {
+		return nil
+	}
+	firstErr := syscall.Errno(r)
+	if isRegNotFound(firstErr) || (allowKeyDeleted && firstErr == errKeyDeleted) {
+		return nil
+	}
+	if root == hkeyLocalMachine {
+		out, cmdErr := runCmd("reg.exe", "delete", `HKLM\`+subkey, "/f")
+		if cmdErr == nil {
+			return nil
+		}
+		if exists, verr := verifyKeyAbsent(subkey, allowKeyDeleted); verr == nil && !exists {
+			return nil
+		}
+		return fmt.Errorf("delete registry tree HKLM\\%s failed (RegDeleteTreeW: %w; reg.exe delete: %s (%v))", subkey, firstErr, out, cmdErr)
+	}
+	return fmt.Errorf("delete registry tree %s failed: %w", subkey, firstErr)
 }
 
-func regDeleteValue(h syscall.Handle, name string) {
+func regDeleteValue(h syscall.Handle, name string) error {
 	np, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return
+		return err
 	}
-	procRegDeleteValueW.Call(uintptr(h), uintptr(unsafe.Pointer(np)))
+	r, _, _ := procRegDeleteValueW.Call(uintptr(h), uintptr(unsafe.Pointer(np)))
+	if r == 0 {
+		return nil
+	}
+	if isRegNotFound(syscall.Errno(r)) {
+		return nil
+	}
+	return syscall.Errno(r)
 }
 
-func regEnumSubkeys(root syscall.Handle, subkey string) []string {
-	h, err := regOpenKey(root, subkey, keyRead)
+func regEnumSubkeysChecked(root syscall.Handle, subkey string) ([]string, error) {
+	h, err := regOpenKeyForRead(root, subkey)
 	if err != nil {
-		return nil
+		if isRegNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	defer regCloseKey(h)
 
 	var out []string
-	var nameBuf [256]uint16
+	var nameBuf [260]uint16
 	for idx := uint32(0); ; idx++ {
 		nameLen := uint32(len(nameBuf))
 		r, _, _ := procRegEnumKeyExW.Call(
@@ -115,12 +355,15 @@ func regEnumSubkeys(root syscall.Handle, subkey string) []string {
 			uintptr(unsafe.Pointer(&nameLen)),
 			0, 0, 0, 0,
 		)
-		if r != 0 {
+		if r == uintptr(errNoMoreItems) {
 			break
+		}
+		if r != 0 {
+			return out, fmt.Errorf("RegEnumKeyExW(%s, idx=%d): %w", subkey, idx, syscall.Errno(r))
 		}
 		out = append(out, syscall.UTF16ToString(nameBuf[:nameLen]))
 	}
-	return out
+	return out, nil
 }
 
 func regQueryDwordChecked(h syscall.Handle, name string) (uint32, bool) {
@@ -145,19 +388,32 @@ func regQueryString(h syscall.Handle, name string) string {
 
 // stripDeviceVolumeUpperFilters enumerates Enum\STORAGE\Volume\* subkeys and strips any residual
 // device-level UpperFilters entry matching filterName to prevent 0x7B INACCESSIBLE_BOOT_DEVICE on uninstall.
-func stripDeviceVolumeUpperFilters(csBase string, filterName string) int {
+func stripDeviceVolumeUpperFilters(csBase string, filterName string) (int, error) {
 	enumBase := csBase + `\Enum\STORAGE\Volume`
-	subkeys := regEnumSubkeys(hkeyLocalMachine, enumBase)
+	subkeys, err := regEnumSubkeysChecked(hkeyLocalMachine, enumBase)
+	if err != nil {
+		return 0, fmt.Errorf("enumerate HKLM\\%s: %w", enumBase, err)
+	}
 	cleanedCount := 0
+	var errs []string
 	for _, sub := range subkeys {
 		devPath := enumBase + `\` + sub
-		hRead, rerr := regOpenKey(hkeyLocalMachine, devPath, keyRead)
+		hRead, rerr := regOpenKeyForRead(hkeyLocalMachine, devPath)
 		if rerr != nil {
+			if !isRegNotFound(rerr) {
+				errs = append(errs, fmt.Sprintf("open HKLM\\%s: %v", devPath, rerr))
+			}
 			continue
 		}
 		raw, vtype, qerr := regQueryBytes(hRead, "UpperFilters")
 		regCloseKey(hRead)
-		if qerr != nil || vtype != regMultiSZ {
+		if qerr != nil {
+			if !isRegNotFound(qerr) {
+				errs = append(errs, fmt.Sprintf("query HKLM\\%s\\UpperFilters: %v", devPath, qerr))
+			}
+			continue
+		}
+		if vtype != regMultiSZ && vtype != regSZ && vtype != regExpandSZ {
 			continue
 		}
 		existing := DecodeMultiSZ(raw)
@@ -165,20 +421,40 @@ func stripDeviceVolumeUpperFilters(csBase string, filterName string) int {
 		if !changed {
 			continue
 		}
-		hWrite, werr := regOpenKey(hkeyLocalMachine, devPath, keyRead|keyWrite)
+
+		var writeErr error
+		hWrite, werr := regOpenKeyForWrite(hkeyLocalMachine, devPath)
 		if werr != nil {
-			continue
-		}
-		if deleteVal {
-			regDeleteValue(hWrite, "UpperFilters")
+			writeErr = werr
 		} else {
-			_ = regSetBytes(hWrite, "UpperFilters", regMultiSZ, EncodeMultiSZ(updated))
+			if deleteVal {
+				writeErr = regDeleteValue(hWrite, "UpperFilters")
+			} else {
+				writeErr = regSetBytes(hWrite, "UpperFilters", regMultiSZ, EncodeMultiSZ(updated))
+			}
+			_ = regFlushKey(hWrite)
+			regCloseKey(hWrite)
 		}
-		regFlushKey(hWrite)
-		regCloseKey(hWrite)
+
+		if writeErr != nil {
+			var cmdOut string
+			var cmdErr error
+			if deleteVal {
+				cmdOut, cmdErr = runCmd("reg.exe", "delete", `HKLM\`+devPath, "/v", "UpperFilters", "/f")
+			} else {
+				cmdOut, cmdErr = runCmd("reg.exe", "add", `HKLM\`+devPath, "/v", "UpperFilters", "/t", "REG_MULTI_SZ", "/d", strings.Join(updated, `\0`), "/f")
+			}
+			if cmdErr != nil {
+				errs = append(errs, fmt.Sprintf("scrub HKLM\\%s\\UpperFilters failed (%v; reg.exe fallback: %s (%v))", devPath, writeErr, cmdOut, cmdErr))
+				continue
+			}
+		}
 		cleanedCount++
 	}
-	return cleanedCount
+	if len(errs) > 0 {
+		return cleanedCount, fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return cleanedCount, nil
 }
 
 func regSetDword(h syscall.Handle, name string, val uint32) error {
@@ -199,10 +475,15 @@ func regSetQword(h syscall.Handle, name string, val uint64) error {
 	return nil
 }
 
-func regFlushKey(h syscall.Handle) {
-	if h != 0 {
-		procRegFlushKey.Call(uintptr(h))
+func regFlushKey(h syscall.Handle) error {
+	if h == 0 {
+		return nil
 	}
+	r, _, _ := procRegFlushKey.Call(uintptr(h))
+	if r != 0 {
+		return syscall.Errno(r)
+	}
+	return nil
 }
 
 func regSetString(h syscall.Handle, name string, val string, expand bool) error {
@@ -278,6 +559,325 @@ func copyFile(src, dst string) error {
 	return out.Sync()
 }
 
+func scheduleDeleteOnReboot(path string) {
+	if path == "" {
+		return
+	}
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return
+	}
+	_, _, _ = procMoveFileExW.Call(uintptr(unsafe.Pointer(p)), 0, uintptr(movefileDelayUntilReboot))
+}
+
+func removeOrScheduleDelete(path string) {
+	if path == "" {
+		return
+	}
+	err := os.Remove(path)
+	if err != nil && !os.IsNotExist(err) {
+		scheduleDeleteOnReboot(path)
+	}
+}
+
+// copyFileReplaceLocked copies src -> dst, falling back to renaming an in-use destination
+// (e.g. self-invoked System32\anertia-ctl.exe or a mapped image) to dst+".old" with
+// MOVEFILE_DELAY_UNTIL_REBOOT cleanup so live upgrades never silently leave stale binaries.
+func copyFileReplaceLocked(src, dst string) error {
+	if sfi, err1 := os.Stat(src); err1 == nil {
+		if dfi, err2 := os.Stat(dst); err2 == nil && os.SameFile(sfi, dfi) {
+			return nil
+		}
+	}
+	firstErr := copyFile(src, dst)
+	if firstErr == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(dst); statErr != nil {
+		return firstErr
+	}
+	oldPath := dst + ".old"
+	_ = os.Remove(oldPath)
+	if _, exists := os.Stat(oldPath); exists == nil {
+		oldPath = fmt.Sprintf("%s.old.%d", dst, time.Now().UnixNano())
+	}
+	if rerr := os.Rename(dst, oldPath); rerr != nil {
+		return fmt.Errorf("replace locked %s failed (copy: %v; rename: %w)", dst, firstErr, rerr)
+	}
+	scheduleDeleteOnReboot(oldPath)
+	if retryErr := copyFile(src, dst); retryErr != nil {
+		_ = os.Rename(oldPath, dst)
+		return fmt.Errorf("stage %s after rotating locked target failed: %w", dst, retryErr)
+	}
+	return nil
+}
+
+// stopUserServiceAndWait synchronously stops AnertiaSvc via direct Win32 SCM APIs
+// (locale-independent, zero conhost.exe flashes over the Direct2D GUI) and polls
+// QueryServiceStatus until SERVICE_STOPPED before HotPack disarm or binary staging.
+func stopUserServiceAndWait(timeout time.Duration) error {
+	scm, _, e1 := procOpenSCManagerW.Call(0, 0, uintptr(scManagerConnect))
+	if scm == 0 {
+		return fmt.Errorf("OpenSCManagerW failed: %w", e1)
+	}
+	defer procCloseServiceHandle.Call(scm)
+
+	namePtr, err := syscall.UTF16PtrFromString(UserService)
+	if err != nil {
+		return err
+	}
+	svc, _, e2 := procOpenServiceW.Call(scm, uintptr(unsafe.Pointer(namePtr)), uintptr(serviceQueryStatus|serviceStopAccess))
+	if svc == 0 {
+		if e2 == errServiceDoesNotExist {
+			return nil
+		}
+		return fmt.Errorf("OpenServiceW(%s) failed: %w", UserService, e2)
+	}
+	defer procCloseServiceHandle.Call(svc)
+
+	var st scmServiceStatus
+	deadline := time.Now().Add(timeout)
+	for {
+		if r, _, qerr := procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st))); r == 0 {
+			return fmt.Errorf("QueryServiceStatus(%s) failed: %w", UserService, qerr)
+		}
+		switch st.CurrentState {
+		case svcStateStopped:
+			return nil
+		case svcStateStartPending, svcStateStopPending:
+			// Wait for pending transition to settle before sending/re-checking stop.
+		default:
+			cr, _, cerr := procControlService.Call(svc, uintptr(svcControlStop), uintptr(unsafe.Pointer(&st)))
+			if cr == 0 {
+				if cerr == errServiceNotActive {
+					return nil
+				}
+				if cerr != errServiceCannotAcceptCtrl {
+					return fmt.Errorf("ControlService(%s, STOP) failed: %w", UserService, cerr)
+				}
+			} else if st.CurrentState == svcStateStopped {
+				return nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if r, _, qerr := procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st))); r == 0 {
+		return fmt.Errorf("QueryServiceStatus(%s) failed: %w", UserService, qerr)
+	}
+	if st.CurrentState == svcStateStopped {
+		return nil
+	}
+	return fmt.Errorf("timed out after %v waiting for %s to stop (state=%d)", timeout, UserService, st.CurrentState)
+}
+
+// deleteUserService cleanly unregisters AnertiaSvc from the live Windows SCM so services.exe
+// releases its registry handle on Services\AnertiaSvc immediately upon live uninstall.
+func deleteUserService() error {
+	scm, _, e1 := procOpenSCManagerW.Call(0, 0, uintptr(scManagerConnect))
+	if scm == 0 {
+		return fmt.Errorf("OpenSCManagerW failed: %w", e1)
+	}
+	defer procCloseServiceHandle.Call(scm)
+
+	namePtr, err := syscall.UTF16PtrFromString(UserService)
+	if err != nil {
+		return err
+	}
+	svc, _, e2 := procOpenServiceW.Call(scm, uintptr(unsafe.Pointer(namePtr)), uintptr(serviceDeleteAccess))
+	if svc == 0 {
+		if e2 == errServiceDoesNotExist {
+			return nil
+		}
+		return fmt.Errorf("OpenServiceW(%s, DELETE) failed: %w", UserService, e2)
+	}
+	defer procCloseServiceHandle.Call(svc)
+
+	if r, _, derr := procDeleteService.Call(svc); r == 0 && derr != errServiceMarkedForDelete {
+		return fmt.Errorf("DeleteService(%s) failed: %w", UserService, derr)
+	}
+	return nil
+}
+
+// loadOfflineHive enables SeBackup/SeRestore privileges, proactively clears any stale mount
+// at HKLM\<mountName> left by an earlier crashed run, and loads hivePath at HKLM\<mountName>.
+func loadOfflineHive(mountName, hivePath string) error {
+	enableBackupRestorePrivileges()
+	_, _ = runCmd("reg.exe", "unload", `HKLM\`+mountName)
+	out, err := runCmd("reg.exe", "load", `HKLM\`+mountName, hivePath)
+	if err != nil {
+		return fmt.Errorf("reg load HKLM\\%s (%s) failed: %s (%w)", mountName, hivePath, out, err)
+	}
+	return nil
+}
+
+// flushAndUnloadOfflineHive explicitly flushes HKLM\<mountName>, closes its root handle, and
+// retries `reg.exe unload` up to 5 times (150ms backoff) so offline hive modifications are
+// committed back to disk and unlocked before DISM or reboot. Returns an error on failure.
+func flushAndUnloadOfflineHive(mountName string) error {
+	var flushErr error
+	if hRoot, err := regOpenKeyForRead(hkeyLocalMachine, mountName); err == nil {
+		flushErr = regFlushKey(hRoot)
+		regCloseKey(hRoot)
+	}
+
+	var lastOut string
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		out, err := runCmd("reg.exe", "unload", `HKLM\`+mountName)
+		if err == nil {
+			if flushErr != nil {
+				return fmt.Errorf("RegFlushKey(HKLM\\%s) failed prior to unload: %w", mountName, flushErr)
+			}
+			return nil
+		}
+		lastOut, lastErr = out, err
+		if attempt < 4 {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	if flushErr != nil {
+		return fmt.Errorf("flush (err=%v) and reg unload HKLM\\%s failed after 5 attempts: %s (%w)", flushErr, mountName, lastOut, lastErr)
+	}
+	return fmt.Errorf("reg unload HKLM\\%s failed after 5 attempts: %s (%w)", mountName, lastOut, lastErr)
+}
+
+func readSelectControlSetNumbers(hivePrefix string) (defNum uint32, hasDef bool, curNum uint32, hasCur bool, lkgNum uint32, hasLkg bool) {
+	hSel, err := regOpenKeyForRead(hkeyLocalMachine, hivePrefix+`\Select`)
+	if err != nil {
+		return 0, false, 0, false, 0, false
+	}
+	defer regCloseKey(hSel)
+	defNum, hasDef = regQueryDwordChecked(hSel, "Default")
+	curNum, hasCur = regQueryDwordChecked(hSel, "Current")
+	lkgNum, hasLkg = regQueryDwordChecked(hSel, "LastKnownGood")
+	return defNum, hasDef, curNum, hasCur, lkgNum, hasLkg
+}
+
+// discoverControlSetsToScrub enumerates every ControlSet* subkey under HKLM\<hivePrefix> plus
+// existing ControlSets referenced by Select\{Default,Current,LastKnownGood} (and CurrentControlSet on live Windows).
+func discoverControlSetsToScrub(hivePrefix string, includeCurrentControlSet bool) ([]string, error) {
+	subkeys, err := regEnumSubkeysChecked(hkeyLocalMachine, hivePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate ControlSets under HKLM\\%s: %w", hivePrefix, err)
+	}
+	defNum, hasDef, curNum, hasCur, lkgNum, hasLkg := readSelectControlSetNumbers(hivePrefix)
+	var selectNums []uint32
+	for _, cand := range []struct {
+		num uint32
+		ok  bool
+	}{
+		{defNum, hasDef},
+		{curNum, hasCur},
+		{lkgNum, hasLkg},
+	} {
+		if !cand.ok || cand.num == 0 {
+			continue
+		}
+		csPath := fmt.Sprintf("%s\\ControlSet%03d", hivePrefix, cand.num)
+		if regKeyExists(hkeyLocalMachine, csPath) {
+			selectNums = append(selectNums, cand.num)
+		}
+	}
+	controlSets := CollectControlSetsToScrub(subkeys, selectNums, includeCurrentControlSet)
+	if len(controlSets) == 0 {
+		return nil, fmt.Errorf("no ControlSet* subkeys found under HKLM\\%s", hivePrefix)
+	}
+	return controlSets, nil
+}
+
+func readControlSetAuditSnapshot(hivePrefix string, cs string, allowKeyDeleted bool) (ControlSetAuditSnapshot, error) {
+	snap := ControlSetAuditSnapshot{ControlSet: cs}
+	csBase := hivePrefix + `\` + cs
+
+	// 1. Volume class UpperFilters
+	classPath := csBase + `\Control\Class\` + VolumeClassGUID
+	if hClass, err := regOpenKeyForRead(hkeyLocalMachine, classPath); err == nil {
+		raw, vtype, qerr := regQueryBytes(hClass, "UpperFilters")
+		regCloseKey(hClass)
+		if qerr == nil {
+			if vtype == regMultiSZ || vtype == regSZ || vtype == regExpandSZ {
+				snap.ClassUpperFilters = DecodeMultiSZ(raw)
+			}
+		} else if !isRegNotFound(qerr) {
+			return snap, fmt.Errorf("verify HKLM\\%s\\UpperFilters: %w", classPath, qerr)
+		}
+	} else if !isRegNotFound(err) {
+		return snap, fmt.Errorf("verify open HKLM\\%s: %w", classPath, err)
+	}
+
+	// 2. Services\Anertia
+	drvExists, derr := verifyKeyAbsent(csBase+`\Services\`+DriverService, allowKeyDeleted)
+	if derr != nil {
+		return snap, derr
+	}
+	snap.DriverServiceExists = drvExists
+
+	// 3. Services\AnertiaSvc
+	svcExists, serr := verifyKeyAbsent(csBase+`\Services\`+UserService, allowKeyDeleted)
+	if serr != nil {
+		return snap, serr
+	}
+	snap.UserServiceExists = svcExists
+
+	// 4. Enum\STORAGE\Volume\*\UpperFilters
+	enumBase := csBase + `\Enum\STORAGE\Volume`
+	vols, eerr := regEnumSubkeysChecked(hkeyLocalMachine, enumBase)
+	if eerr != nil {
+		return snap, fmt.Errorf("verify enumerate HKLM\\%s: %w", enumBase, eerr)
+	}
+	for _, vol := range vols {
+		devPath := enumBase + `\` + vol
+		hDev, oerr := regOpenKeyForRead(hkeyLocalMachine, devPath)
+		if oerr != nil {
+			if isRegNotFound(oerr) {
+				continue
+			}
+			return snap, fmt.Errorf("verify open HKLM\\%s: %w", devPath, oerr)
+		}
+		raw, vtype, qerr := regQueryBytes(hDev, "UpperFilters")
+		regCloseKey(hDev)
+		if qerr != nil {
+			if isRegNotFound(qerr) {
+				continue
+			}
+			return snap, fmt.Errorf("verify query HKLM\\%s\\UpperFilters: %w", devPath, qerr)
+		}
+		if vtype == regMultiSZ || vtype == regSZ || vtype == regExpandSZ {
+			if snap.VolumeUpperFilters == nil {
+				snap.VolumeUpperFilters = make(map[string][]string)
+			}
+			snap.VolumeUpperFilters[vol] = DecodeMultiSZ(raw)
+		}
+	}
+	return snap, nil
+}
+
+// verifyControlSetsCleaned performs fail-closed readback verification across every ControlSet
+// BEFORE unloading offline hives (or completing live uninstall). Any residual key/filter entry
+// fails with an explicit error listing every surviving registry path.
+func verifyControlSetsCleaned(hivePrefix string, controlSets []string, allowKeyDeleted bool) error {
+	if len(controlSets) == 0 {
+		return fmt.Errorf("post-cleanup verification failed: no ControlSets to verify under HKLM\\%s", hivePrefix)
+	}
+	snapshots := make([]ControlSetAuditSnapshot, 0, len(controlSets))
+	for _, cs := range controlSets {
+		snap, err := readControlSetAuditSnapshot(hivePrefix, cs, allowKeyDeleted)
+		if err != nil {
+			return fmt.Errorf("post-cleanup verification readback failed on %s: %w", cs, err)
+		}
+		snapshots = append(snapshots, snap)
+	}
+	residuals := VerifyControlSetsClean(`HKLM\`+hivePrefix, snapshots)
+	if len(residuals) > 0 {
+		return fmt.Errorf("post-cleanup verification failed; residual Anertia registry entries remain: %s", strings.Join(residuals, ", "))
+	}
+	return nil
+}
+
 // AutoDetectWindowsTargets scans C:..Z: (skipping WinPE RAM drive X:) for offline Windows installations.
 func AutoDetectWindowsTargets() []string {
 	var found []string
@@ -312,52 +912,133 @@ func resolvePackageDir(pkgDir string) string {
 
 func runCmd(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
-func configureSystemHive(hivePrefix string, controlSet string, opts InjectOptions, add bool) ([]string, error) {
+func configureSystemHive(hivePrefix string, controlSet string, opts InjectOptions, add bool, allowKeyDeleted bool) ([]string, error) {
 	csBase := hivePrefix + `\` + controlSet
 
 	// Clean up any stale typo class key if present
-	regDeleteTree(hkeyLocalMachine, csBase+`\Control\Class\{71A27CDD-812A-11D0-BEC7-08002B2EF92F}`)
+	if err := regDeleteTreeEx(hkeyLocalMachine, csBase+`\Control\Class\{71A27CDD-812A-11D0-BEC7-08002B2EF92F}`, allowKeyDeleted); err != nil {
+		return nil, err
+	}
+
+	classPath := csBase + `\Control\Class\` + VolumeClassGUID
+
+	if !add {
+		// 1. Scrub Volume Class UpperFilters safely without creating missing keys
+		var updated []string
+		hClass, err := regOpenKeyForWrite(hkeyLocalMachine, classPath)
+		if err != nil {
+			if !isRegNotFound(err) {
+				return nil, fmt.Errorf("open Volume class key HKLM\\%s: %w", classPath, err)
+			}
+		} else {
+			raw, vtype, qerr := regQueryBytes(hClass, "UpperFilters")
+			if qerr != nil {
+				_ = regFlushKey(hClass)
+				regCloseKey(hClass)
+				if !isRegNotFound(qerr) {
+					return nil, fmt.Errorf("query UpperFilters in HKLM\\%s: %w", classPath, qerr)
+				}
+			} else if vtype == regMultiSZ || vtype == regSZ || vtype == regExpandSZ {
+				existing := DecodeMultiSZ(raw)
+				var changed, deleteVal bool
+				updated, changed, deleteVal = PlanDeviceUpperFiltersScrub(existing, DriverService)
+				if changed {
+					var werr error
+					if deleteVal {
+						werr = regDeleteValue(hClass, "UpperFilters")
+					} else {
+						werr = regSetBytes(hClass, "UpperFilters", regMultiSZ, EncodeMultiSZ(updated))
+					}
+					_ = regFlushKey(hClass)
+					regCloseKey(hClass)
+					if werr != nil {
+						var cmdOut string
+						var cmdErr error
+						if deleteVal {
+							cmdOut, cmdErr = runCmd("reg.exe", "delete", `HKLM\`+classPath, "/v", "UpperFilters", "/f")
+						} else {
+							cmdOut, cmdErr = runCmd("reg.exe", "add", `HKLM\`+classPath, "/v", "UpperFilters", "/t", "REG_MULTI_SZ", "/d", strings.Join(updated, `\0`), "/f")
+						}
+						if cmdErr != nil {
+							return nil, fmt.Errorf("update UpperFilters in HKLM\\%s failed (%w; reg.exe fallback: %s (%v))", classPath, werr, cmdOut, cmdErr)
+						}
+					}
+				} else {
+					_ = regFlushKey(hClass)
+					regCloseKey(hClass)
+				}
+			} else {
+				_ = regFlushKey(hClass)
+				regCloseKey(hClass)
+			}
+		}
+
+		// 2. Scrub any residual device-level Enum\STORAGE\Volume\* UpperFilters entries (P0-4 0x7B guard)
+		if _, serr := stripDeviceVolumeUpperFilters(csBase, DriverService); serr != nil {
+			return nil, serr
+		}
+
+		// 3. Remove VSS FilesNotToSnapshot exclusion entry
+		vssPath := csBase + `\Control\BackupRestore\FilesNotToSnapshot`
+		if hVss, verr := regOpenKeyForWrite(hkeyLocalMachine, vssPath); verr == nil {
+			derr := regDeleteValue(hVss, DriverService)
+			_ = regFlushKey(hVss)
+			regCloseKey(hVss)
+			if derr != nil {
+				if out, cmdErr := runCmd("reg.exe", "delete", `HKLM\`+vssPath, "/v", DriverService, "/f"); cmdErr != nil {
+					return nil, fmt.Errorf("delete FilesNotToSnapshot\\%s in HKLM\\%s failed (%w; reg.exe fallback: %s (%v))", DriverService, vssPath, derr, out, cmdErr)
+				}
+			}
+		} else if !isRegNotFound(verr) {
+			return nil, fmt.Errorf("open HKLM\\%s: %w", vssPath, verr)
+		}
+
+		// 4. Restore Windows SysMain (SuperFetch) service back to Automatic (Start = 2)
+		if hSysMain, serr := regOpenKeyForWrite(hkeyLocalMachine, csBase+`\Services\SysMain`); serr == nil {
+			_ = regSetDword(hSysMain, "Start", 2)
+			_ = regFlushKey(hSysMain)
+			regCloseKey(hSysMain)
+		}
+
+		// 5. Delete driver & companion service keys — never swallow deletion errors
+		if err := regDeleteTreeEx(hkeyLocalMachine, csBase+`\Services\`+DriverService, allowKeyDeleted); err != nil {
+			return nil, err
+		}
+		if err := regDeleteTreeEx(hkeyLocalMachine, csBase+`\Services\`+UserService, allowKeyDeleted); err != nil {
+			return nil, err
+		}
+		if hSvcs, serr := regOpenKeyForRead(hkeyLocalMachine, csBase+`\Services`); serr == nil {
+			_ = regFlushKey(hSvcs)
+			regCloseKey(hSvcs)
+		}
+		return updated, nil
+	}
 
 	// 1. Update Volume Class UpperFilters safely preserving volsnap, fvevol, rdyboost, etc.
-	classPath := csBase + `\Control\Class\` + VolumeClassGUID
 	hClass, err := regCreateKey(hkeyLocalMachine, classPath)
 	if err != nil {
-		return nil, fmt.Errorf("open Volume class key %s: %w", classPath, err)
+		return nil, fmt.Errorf("open Volume class key HKLM\\%s: %w", classPath, err)
 	}
 	var existing []string
-	if raw, vtype, qerr := regQueryBytes(hClass, "UpperFilters"); qerr == nil && vtype == regMultiSZ {
+	if raw, vtype, qerr := regQueryBytes(hClass, "UpperFilters"); qerr == nil && (vtype == regMultiSZ || vtype == regSZ || vtype == regExpandSZ) {
 		existing = DecodeMultiSZ(raw)
 	}
-	updated := MergeUpperFilters(existing, DriverService, add)
+	updated := MergeUpperFilters(existing, DriverService, true)
 	if err := regSetBytes(hClass, "UpperFilters", regMultiSZ, EncodeMultiSZ(updated)); err != nil {
 		regCloseKey(hClass)
 		return nil, fmt.Errorf("write UpperFilters: %w", err)
 	}
+	_ = regFlushKey(hClass)
 	regCloseKey(hClass)
 
 	// Always scrub any residual device-level Enum\STORAGE\Volume\* UpperFilters entries (P0-4 0x7B guard)
-	stripDeviceVolumeUpperFilters(csBase, DriverService)
-
-	if !add {
-		// Remove VSS FilesNotToSnapshot exclusion entry
-		if hVss, verr := regOpenKey(hkeyLocalMachine, csBase+`\Control\BackupRestore\FilesNotToSnapshot`, keyWrite); verr == nil {
-			regDeleteValue(hVss, DriverService)
-			regFlushKey(hVss)
-			regCloseKey(hVss)
-		}
-		// Restore Windows SysMain (SuperFetch) service back to Automatic (Start = 2)
-		if hSysMain, serr := regOpenKey(hkeyLocalMachine, csBase+`\Services\SysMain`, keyWrite); serr == nil {
-			_ = regSetDword(hSysMain, "Start", 2)
-			regFlushKey(hSysMain)
-			regCloseKey(hSysMain)
-		}
-		regDeleteTree(hkeyLocalMachine, csBase+`\Services\`+DriverService)
-		regDeleteTree(hkeyLocalMachine, csBase+`\Services\`+UserService)
-		return updated, nil
+	if _, serr := stripDeviceVolumeUpperFilters(csBase, DriverService); serr != nil {
+		return nil, serr
 	}
 
 	// 2. Register Boot-Start Kernel Volume Filter Service (Start=0, Type=1, Group="PnP Filter")
@@ -372,6 +1053,7 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 	_ = regSetString(hSvc, "Group", "PnP Filter", false)
 	_ = regSetString(hSvc, "DisplayName", "Anertia Zero-Inertia Volume Accelerator Driver", false)
 	_ = regSetString(hSvc, "ImagePath", `\SystemRoot\System32\drivers\`+DriverFileName, true)
+	_ = regFlushKey(hSvc)
 	regCloseKey(hSvc)
 
 	hParam, err := regCreateKey(hkeyLocalMachine, svcPath+`\Parameters`)
@@ -399,7 +1081,7 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 		}
 		// Never leave Phase-0 HotPack armed across fresh install / live upgrade / offline inject!
 		_ = regSetDword(hParam, "BootHotPackArmed", 0)
-		regFlushKey(hParam)
+		_ = regFlushKey(hParam)
 		regCloseKey(hParam)
 	}
 
@@ -415,6 +1097,7 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 			_ = regSetString(hUSvc, "Description", "Manages Phase-0 HotPack cold-boot cache, pinned Sequential CoW write journal, and power-aware HDD optimizations.", false)
 			_ = regSetString(hUSvc, "ImagePath", `%SystemRoot%\System32\`+SvcExeName, true)
 			_ = regSetString(hUSvc, "ObjectName", "LocalSystem", false)
+			_ = regFlushKey(hUSvc)
 			regCloseKey(hUSvc)
 		}
 	}
@@ -422,13 +1105,14 @@ func configureSystemHive(hivePrefix string, controlSet string, opts InjectOption
 	// 4. Register Anertia CoW/HotPack backing containers in VSS FilesNotToSnapshot (prevents volsnap.sys double write amp)
 	if hVss, verr := regCreateKey(hkeyLocalMachine, csBase+`\Control\BackupRestore\FilesNotToSnapshot`); verr == nil {
 		_ = regSetBytes(hVss, DriverService, regMultiSZ, EncodeMultiSZ(FilesNotToSnapshotEntries()))
-		regFlushKey(hVss)
+		_ = regFlushKey(hVss)
 		regCloseKey(hVss)
 	}
 
 	// 5. Safe offline NTFS HDD optimization: suppress unnecessary LastAccess timestamp writes (Windows system-managed)
 	if hFs, ferr := regCreateKey(hkeyLocalMachine, csBase+`\Control\FileSystem`); ferr == nil {
 		_ = regSetDword(hFs, "NtfsDisableLastAccessUpdate", 0x80000001)
+		_ = regFlushKey(hFs)
 		regCloseKey(hFs)
 	}
 
@@ -457,15 +1141,23 @@ func injectCertIntoSoftwareHive(hivePrefix string, certPath string) (string, err
 			regCloseKey(h)
 			return thumb, fmt.Errorf("write cert blob %s: %w", sp, err)
 		}
+		_ = regFlushKey(h)
 		regCloseKey(h)
 	}
 	return thumb, nil
 }
 
-func removeCertFromSoftwareHive(hivePrefix string, thumb string) {
+func removeCertFromSoftwareHive(hivePrefix string, thumb string) error {
+	var errs []string
 	for _, key := range CertStoreSubkeysForThumbprint(hivePrefix, thumb) {
-		regDeleteTree(hkeyLocalMachine, key)
+		if err := regDeleteTree(hkeyLocalMachine, key); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func saveInstallAuditMetadata(csBase string, certThumb string, priorTestSigningKnown bool, priorTestSigningOn bool) {
@@ -487,14 +1179,26 @@ func saveInstallAuditMetadata(csBase string, certThumb string, priorTestSigningK
 			_ = regSetDword(hParam, "PriorTestSigning", val)
 		}
 	}
-	regFlushKey(hParam)
+	_ = regFlushKey(hParam)
 }
 
-func readInstallAuditMetadata(csBase string, fallbackCertFile string) (certThumb string, priorTS uint32, priorTSKnown bool) {
-	if hParam, err := regOpenKey(hkeyLocalMachine, csBase+`\Services\`+DriverService+`\Parameters`, keyRead); err == nil {
-		certThumb = regQueryString(hParam, "InstalledCertThumbprint")
-		priorTS, priorTSKnown = regQueryDwordChecked(hParam, "PriorTestSigning")
-		regCloseKey(hParam)
+func readInstallAuditMetadataAcrossControlSets(hivePrefix string, controlSets []string, fallbackCertFile string) (certThumb string, priorTS uint32, priorTSKnown bool) {
+	for _, cs := range controlSets {
+		paramPath := hivePrefix + `\` + cs + `\Services\` + DriverService + `\Parameters`
+		if hParam, err := regOpenKeyForRead(hkeyLocalMachine, paramPath); err == nil {
+			if certThumb == "" {
+				if t := strings.TrimSpace(regQueryString(hParam, "InstalledCertThumbprint")); IsValidSHA1Thumbprint(t) {
+					certThumb = strings.ToUpper(t)
+				}
+			}
+			if ts, ok := regQueryDwordChecked(hParam, "PriorTestSigning"); ok {
+				if !priorTSKnown || ts != 0 {
+					priorTS = ts
+					priorTSKnown = true
+				}
+			}
+			regCloseKey(hParam)
+		}
 	}
 	if certThumb == "" && fallbackCertFile != "" {
 		if raw, err := os.ReadFile(fallbackCertFile); err == nil {
@@ -508,11 +1212,7 @@ func readInstallAuditMetadata(csBase string, fallbackCertFile string) (certThumb
 
 func removeAnertiaBackingFiles(rootPrefix string) {
 	dataDir := filepath.Join(rootPrefix, "ProgramData", "Anertia")
-	for _, name := range []string{"anertia_cow.bin", "anertia_hotpack.bin"} {
-		fp := filepath.Join(dataDir, name)
-		ioctl.ClearSystemHiddenAttrs(fp)
-		_ = os.Remove(fp)
-	}
+	CleanAnertiaStateDir(dataDir, ioctl.ClearSystemHiddenAttrs)
 }
 
 func queryOfflineBcdTestSigning(targetDrive string) (enabled bool, found bool) {
@@ -607,6 +1307,7 @@ func patchOfflineBCDTestSigning(targetDrive string, enable bool) ([]string, []st
 // directly into an offline Windows 10/11 image right after WinPE applies a WIM!
 func InjectOffline(opts InjectOptions) (InjectReport, error) {
 	var rep InjectReport
+	enableBackupRestorePrivileges()
 	target := NormalizeDriveRoot(opts.TargetRoot)
 	if target == "" {
 		found := AutoDetectWindowsTargets()
@@ -663,21 +1364,22 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 	}
 
 	// 3. Load offline SYSTEM hive -> register Boot-Start driver + Volume UpperFilters + Companion Service
-	const sysMount = "AN_OFFLINE_SYS"
-	if out, err := runCmd("reg.exe", "load", `HKLM\`+sysMount, sysHivePath); err != nil {
-		return rep, fmt.Errorf("reg load offline SYSTEM hive failed: %s (%w)", out, err)
+	if err := loadOfflineHive(offlineSysMount, sysHivePath); err != nil {
+		return rep, err
 	}
-	defer runCmd("reg.exe", "unload", `HKLM\`+sysMount)
+	sysLoaded := true
+	defer func() {
+		if sysLoaded {
+			_ = flushAndUnloadOfflineHive(offlineSysMount)
+		}
+	}()
 
-	csNum := uint32(1)
-	if hSel, err := regOpenKey(hkeyLocalMachine, sysMount+`\Select`, keyRead); err == nil {
-		csNum = regQueryDword(hSel, "Current", 1)
-		regCloseKey(hSel)
-	}
-	csName := fmt.Sprintf("ControlSet%03d", csNum)
+	subkeys, _ := regEnumSubkeysChecked(hkeyLocalMachine, offlineSysMount)
+	defNum, hasDef, curNum, hasCur, _, _ := readSelectControlSetNumbers(offlineSysMount)
+	csName := SelectOfflineControlSet(defNum, hasDef, curNum, hasCur, subkeys)
 	rep.ControlSet = csName
 
-	filters, err := configureSystemHive(sysMount, csName, opts, true)
+	filters, err := configureSystemHive(offlineSysMount, csName, opts, true, false)
 	if err != nil {
 		return rep, err
 	}
@@ -687,17 +1389,19 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 	certPath := filepath.Join(pkgDir, CertFileName)
 	if _, err := os.Stat(certPath); err == nil {
 		if _, serr := os.Stat(swHivePath); serr == nil {
-			const swMount = "AN_OFFLINE_SW"
-			if out, lerr := runCmd("reg.exe", "load", `HKLM\`+swMount, swHivePath); lerr == nil {
-				thumb, cerr := injectCertIntoSoftwareHive(swMount, certPath)
-				_, _ = runCmd("reg.exe", "unload", `HKLM\`+swMount)
+			if lerr := loadOfflineHive(offlineSwMount, swHivePath); lerr == nil {
+				thumb, cerr := injectCertIntoSoftwareHive(offlineSwMount, certPath)
+				uerr := flushAndUnloadOfflineHive(offlineSwMount)
 				if cerr != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("cert inject warning: %v", cerr))
 				} else {
 					rep.CertThumbprint = thumb
 				}
+				if uerr != nil {
+					return rep, uerr
+				}
 			} else {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reg load SOFTWARE skipped: %s", out))
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reg load SOFTWARE skipped: %v", lerr))
 			}
 		}
 	}
@@ -717,7 +1421,13 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 			rep.Warnings = append(rep.Warnings, "BCD not auto-located; run 'bcdedit /store <ESP>\\EFI\\Microsoft\\Boot\\BCD /set {default} testsigning on' if using test-signed build")
 		}
 	}
-	saveInstallAuditMetadata(sysMount+`\`+csName, rep.CertThumbprint, priorTSKnown, priorTSOn)
+	saveInstallAuditMetadata(offlineSysMount+`\`+csName, rep.CertThumbprint, priorTSKnown, priorTSOn)
+
+	// Explicitly flush & unload offline SYSTEM hive and propagate any unload error!
+	sysLoaded = false
+	if uerr := flushAndUnloadOfflineHive(offlineSysMount); uerr != nil {
+		return rep, uerr
+	}
 
 	// Pre-create & lock down offline C:\ProgramData\Anertia directory with SYSTEM+Admin-only DACL
 	anertiaDataDir := filepath.Join(target+`\`, "ProgramData", "Anertia")
@@ -731,6 +1441,8 @@ func InjectOffline(opts InjectOptions) (InjectReport, error) {
 // UninjectOffline cleanly removes Anertia from an offline Windows 10/11 image in WinPE.
 func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 	var rep InjectReport
+	enableBackupRestorePrivileges()
+
 	target := NormalizeDriveRoot(opts.TargetRoot)
 	if target == "" {
 		found := AutoDetectWindowsTargets()
@@ -743,47 +1455,84 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 
 	sysHivePath := filepath.Join(target+`\`, "Windows", "System32", "config", "SYSTEM")
 	swHivePath := filepath.Join(target+`\`, "Windows", "System32", "config", "SOFTWARE")
-	const sysMount = "AN_OFFLINE_SYS"
-	if out, err := runCmd("reg.exe", "load", `HKLM\`+sysMount, sysHivePath); err != nil {
-		return rep, fmt.Errorf("reg load offline SYSTEM hive failed: %s (%w)", out, err)
+	if _, err := os.Stat(sysHivePath); err != nil {
+		return rep, fmt.Errorf("target %s does not look like a Windows installation (missing %s)", target, sysHivePath)
 	}
-	defer runCmd("reg.exe", "unload", `HKLM\`+sysMount)
 
-	csNum := uint32(1)
-	if hSel, err := regOpenKey(hkeyLocalMachine, sysMount+`\Select`, keyRead); err == nil {
-		csNum = regQueryDword(hSel, "Current", 1)
-		regCloseKey(hSel)
+	// 1. Load offline SYSTEM hive (with proactive stale-mount cleanup)
+	if err := loadOfflineHive(offlineSysMount, sysHivePath); err != nil {
+		return rep, err
 	}
-	csName := fmt.Sprintf("ControlSet%03d", csNum)
-	rep.ControlSet = csName
+	sysLoaded := true
+	defer func() {
+		if sysLoaded {
+			_ = flushAndUnloadOfflineHive(offlineSysMount)
+		}
+	}()
 
-	// Read our saved cert thumbprint & original testsigning state BEFORE configureSystemHive deletes Services\Anertia
-	fallbackCert := filepath.Join(target+`\`, "Windows", "System32", "Anertia", CertFileName)
-	certThumb, priorTS, priorTSKnown := readInstallAuditMetadata(sysMount+`\`+csName, fallbackCert)
-
-	filters, err := configureSystemHive(sysMount, csName, opts, false)
+	// 2. Discover EVERY ControlSet* subkey (plus Select\Default, Current, LastKnownGood)
+	controlSets, err := discoverControlSetsToScrub(offlineSysMount, false)
 	if err != nil {
 		return rep, err
 	}
-	rep.UpperFiltersNow = filters
+	rep.ControlSet = strings.Join(controlSets, ", ")
 
-	// Remove ONLY our own AnertiaTest certificate thumbprint from offline SOFTWARE hive
+	// 3. Read install audit metadata across ALL ControlSets BEFORE deleting Services\Anertia
+	fallbackCert := filepath.Join(target+`\`, "Windows", "System32", "Anertia", CertFileName)
+	certThumb, priorTS, priorTSKnown := readInstallAuditMetadataAcrossControlSets(offlineSysMount, controlSets, fallbackCert)
+	rep.CertThumbprint = certThumb
+
+	// 4. Scrub EVERY ControlSet* (UpperFilters, Enum\STORAGE\Volume\*, FilesNotToSnapshot, SysMain, Services\Anertia*)
+	for i, cs := range controlSets {
+		filters, cerr := configureSystemHive(offlineSysMount, cs, opts, false, false)
+		if cerr != nil {
+			return rep, fmt.Errorf("clean %s: %w", cs, cerr)
+		}
+		if i == 0 {
+			rep.UpperFiltersNow = filters
+		}
+	}
+
+	// 5. Fail-closed post-cleanup verification BEFORE unloading offline SYSTEM hive
+	if verr := verifyControlSetsCleaned(offlineSysMount, controlSets, false); verr != nil {
+		return rep, verr
+	}
+
+	// 6. Explicitly flush & unload offline SYSTEM hive BEFORE touching SOFTWARE or running DISM!
+	sysLoaded = false
+	if uerr := flushAndUnloadOfflineHive(offlineSysMount); uerr != nil {
+		return rep, uerr
+	}
+
+	// 7. Remove ONLY our own AnertiaTest certificate thumbprint from offline SOFTWARE hive,
+	// then explicitly flush & unload offline SOFTWARE hive BEFORE running DISM!
 	if certThumb != "" {
 		if _, serr := os.Stat(swHivePath); serr == nil {
-			const swMount = "AN_OFFLINE_SW"
-			if _, lerr := runCmd("reg.exe", "load", `HKLM\`+swMount, swHivePath); lerr == nil {
-				removeCertFromSoftwareHive(swMount, certThumb)
-				_, _ = runCmd("reg.exe", "unload", `HKLM\`+swMount)
+			if lerr := loadOfflineHive(offlineSwMount, swHivePath); lerr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reg load SOFTWARE skipped: %v", lerr))
+			} else {
+				cerr := removeCertFromSoftwareHive(offlineSwMount, certThumb)
+				uerr := flushAndUnloadOfflineHive(offlineSwMount)
+				if cerr != nil {
+					return rep, fmt.Errorf("remove Anertia cert from offline SOFTWARE hive: %w", cerr)
+				}
+				if uerr != nil {
+					return rep, uerr
+				}
 			}
 		}
 	}
 
-	// Best-effort offline DISM driver store cleanup when targeting a volume root
-	if len(target) == 2 {
+	// 8. Offline DISM driver store cleanup (runs ONLY AFTER both SYSTEM and SOFTWARE hives are unloaded!)
+	if len(target) == 2 && !opts.SkipDism {
 		if out, derr := runCmd("dism.exe", "/Image:"+target+`\`, "/Get-Drivers"); derr == nil {
 			for _, oem := range FindAnertiaOemInfs(out) {
-				_, _ = runCmd("dism.exe", "/Image:"+target+`\`, "/Remove-Driver", "/Driver:"+oem)
+				if rout, rerr := runCmd("dism.exe", "/Image:"+target+`\`, "/Remove-Driver", "/Driver:"+oem); rerr != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("DISM /Remove-Driver %s warning: %s (%v)", oem, rout, rerr))
+				}
 			}
+		} else {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("DISM /Get-Drivers warning: %s (%v)", out, derr))
 		}
 	}
 
@@ -807,6 +1556,7 @@ func UninjectOffline(opts InjectOptions) (InjectReport, error) {
 // InstallLive installs Anertia into the currently running Windows 10/11 system (Administrator required).
 func InstallLive(opts InjectOptions) (InjectReport, error) {
 	var rep InjectReport
+	enableBackupRestorePrivileges()
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
@@ -829,28 +1579,39 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 		}
 	}
 
-	// Disarm any previously armed Phase-0 HotPack BEFORE overwriting driver/service binaries so
-	// an in-place live upgrade can never replay pre-upgrade NTFS MFT/binary blocks on reboot!
+	// 1. Synchronously stop any running AnertiaSvc BEFORE disarming HotPack or overwriting binaries
+	// so shutdown checkpoint/SaveHotPackLocked cannot race to re-arm BootHotPackArmed=1 or hold
+	// sharing locks on System32\anertia-svc.exe across an in-place live upgrade!
+	if serr := stopUserServiceAndWait(30 * time.Second); serr != nil {
+		return rep, fmt.Errorf("cannot safely upgrade while %s is still running: %w", UserService, serr)
+	}
+
+	// Disarm any previously armed Phase-0 HotPack AFTER AnertiaSvc has stopped and BEFORE overwriting
+	// driver/service binaries so an in-place live upgrade can never replay pre-upgrade MFT blocks!
 	_ = DisarmBootPhase0HotPack()
 
-	if err := copyFile(sysSrc, filepath.Join(sysRoot, "System32", "drivers", DriverFileName)); err != nil {
-		return rep, err
+	if err := copyFileReplaceLocked(sysSrc, filepath.Join(sysRoot, "System32", "drivers", DriverFileName)); err != nil {
+		return rep, fmt.Errorf("stage %s failed: %w", DriverFileName, err)
 	}
 	stageDir := filepath.Join(sysRoot, "System32", "Anertia")
 	for _, extra := range []string{InfFileName, CatFileName, CertFileName} {
 		p := filepath.Join(pkgDir, extra)
 		if _, err := os.Stat(p); err == nil {
-			_ = copyFile(p, filepath.Join(stageDir, extra))
+			if cerr := copyFile(p, filepath.Join(stageDir, extra)); cerr != nil {
+				return rep, fmt.Errorf("stage %s failed: %w", extra, cerr)
+			}
 		}
 	}
 	for _, bin := range []string{CtlExeName, SvcExeName} {
 		p := filepath.Join(pkgDir, bin)
 		if _, err := os.Stat(p); err == nil {
-			_ = copyFile(p, filepath.Join(sysRoot, "System32", bin))
+			if cerr := copyFileReplaceLocked(p, filepath.Join(sysRoot, "System32", bin)); cerr != nil {
+				return rep, fmt.Errorf("stage %s failed: %w", bin, cerr)
+			}
 		}
 	}
 
-	filters, err := configureSystemHive("SYSTEM", "CurrentControlSet", opts, true)
+	filters, err := configureSystemHive("SYSTEM", "CurrentControlSet", opts, true, true)
 	if err != nil {
 		return rep, err
 	}
@@ -881,61 +1642,100 @@ func InstallLive(opts InjectOptions) (InjectReport, error) {
 }
 
 // UninstallLive removes Anertia from the currently running Windows 10/11 system (reboot to finish unload).
-// Performs complete P0-4 cleanup: stops AnertiaSvc, strips both Class and device-level Enum\STORAGE\Volume\*
-// UpperFilters, deletes published OEM INF packages via pnputil, restores SysMain=auto, removes ONLY our own
-// test cert thumbprint, deletes CoW/HotPack backing files, and restores original PriorTestSigning state.
+// Performs complete P0-4 cleanup across CurrentControlSet and every ControlSet*: stops and unregisters
+// AnertiaSvc, strips both Class and device-level Enum\STORAGE\Volume\* UpperFilters, verifies zero
+// residual registry entries, deletes published OEM INF packages via pnputil, restores SysMain=auto,
+// removes ONLY our own test cert thumbprint, deletes CoW/HotPack backing files, and restores PriorTestSigning.
 func UninstallLive(disableTestSign bool) (InjectReport, error) {
 	var rep InjectReport
+	enableBackupRestorePrivileges()
+
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
 	}
 	rep.TargetRoot = filepath.VolumeName(sysRoot)
-	rep.ControlSet = "CurrentControlSet"
 
-	// 1. Stop AnertiaSvc cleanly and wait briefly so backing-file locks & CoW detach finish cleanly
-	_, _ = runCmd("sc.exe", "stop", UserService)
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		out, err := runCmd("sc.exe", "query", UserService)
-		if err != nil || strings.Contains(out, ": 1 ") {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
+	// 1. Stop AnertiaSvc cleanly and wait so backing-file locks & CoW detach finish cleanly
+	if serr := stopUserServiceAndWait(25 * time.Second); serr != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("stop %s warning: %v", UserService, serr))
 	}
 
-	// 2. Capture our own cert thumbprint and original PriorTestSigning state BEFORE deleting Services\Anertia
-	fallbackCert := filepath.Join(sysRoot, "System32", "Anertia", CertFileName)
-	certThumb, priorTS, priorTSKnown := readInstallAuditMetadata(`SYSTEM\CurrentControlSet`, fallbackCert)
-
-	// 3. Remove Class & Enum\STORAGE\Volume\* UpperFilters, VSS FilesNotToSnapshot, restore SysMain=2, delete service keys
-	filters, err := configureSystemHive("SYSTEM", "CurrentControlSet", InjectOptions{}, false)
+	// 2. Discover CurrentControlSet plus every ControlSet* under live HKLM\SYSTEM
+	controlSets, err := discoverControlSetsToScrub("SYSTEM", true)
 	if err != nil {
 		return rep, err
 	}
-	rep.UpperFiltersNow = filters
+	rep.ControlSet = strings.Join(controlSets, ", ")
 
-	// 4. Remove any published Anertia oem*.inf packages from Windows Driver Store via pnputil
-	if out, perr := runCmd("pnputil.exe", "/enum-drivers"); perr == nil {
-		for _, oem := range FindAnertiaOemInfs(out) {
-			_, _ = runCmd("pnputil.exe", "/delete-driver", oem, "/uninstall", "/force")
+	// 3. Capture our own cert thumbprint and original PriorTestSigning state across all ControlSets BEFORE deletion
+	fallbackCert := filepath.Join(sysRoot, "System32", "Anertia", CertFileName)
+	certThumb, priorTS, priorTSKnown := readInstallAuditMetadataAcrossControlSets("SYSTEM", controlSets, fallbackCert)
+	rep.CertThumbprint = certThumb
+
+	// 4. Unregister AnertiaSvc from SCM so services.exe releases its Services\AnertiaSvc handle immediately
+	if derr := deleteUserService(); derr != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("delete SCM service %s warning: %v", UserService, derr))
+	}
+
+	// 5. Remove Class & Enum\STORAGE\Volume\* UpperFilters, VSS FilesNotToSnapshot, restore SysMain=2,
+	//    and delete service keys across EVERY ControlSet*
+	for i, cs := range controlSets {
+		filters, cerr := configureSystemHive("SYSTEM", cs, InjectOptions{}, false, true)
+		if cerr != nil {
+			return rep, fmt.Errorf("clean %s: %w", cs, cerr)
+		}
+		if i == 0 {
+			rep.UpperFiltersNow = filters
 		}
 	}
 
-	// 5. Restore SysMain service cleanly on live Windows
+	// 6. Fail-closed post-cleanup verification across EVERY ControlSet*
+	if verr := verifyControlSetsCleaned("SYSTEM", controlSets, true); verr != nil {
+		return rep, verr
+	}
+
+	// 7. Remove any published Anertia oem*.inf packages from Windows Driver Store via pnputil
+	if out, perr := runCmd("pnputil.exe", "/enum-drivers"); perr == nil {
+		for _, oem := range FindAnertiaOemInfs(out) {
+			if dout, derr := runCmd("pnputil.exe", "/delete-driver", oem, "/uninstall", "/force"); derr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil /delete-driver %s warning: %s (%v)", oem, dout, derr))
+			}
+		}
+	} else {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("pnputil /enum-drivers warning: %s (%v)", out, perr))
+	}
+
+	// 8. Restore SysMain service cleanly on live Windows
 	_, _ = runCmd("sc.exe", "config", "SysMain", "start=", "auto")
 	_, _ = runCmd("sc.exe", "start", "SysMain")
 
-	// 6. Remove ONLY our own AnertiaTest certificate thumbprint from ROOT & TrustedPublisher
+	// 9. Remove ONLY our own AnertiaTest certificate thumbprint from ROOT & TrustedPublisher
 	if certThumb != "" {
-		removeCertFromSoftwareHive("SOFTWARE", certThumb)
+		if cerr := removeCertFromSoftwareHive("SOFTWARE", certThumb); cerr != nil {
+			return rep, fmt.Errorf("remove Anertia cert from SOFTWARE hive: %w", cerr)
+		}
 	}
 
-	// 7. Delete Anertia CoW/HotPack backing containers and staged metadata
+	// 10. Delete Anertia backing containers, ML models, relief markers, staged metadata, and System32 binaries
 	removeAnertiaBackingFiles(rep.TargetRoot + `\`)
 	_ = os.RemoveAll(filepath.Join(sysRoot, "System32", "Anertia"))
+	removeOrScheduleDelete(filepath.Join(sysRoot, "System32", SvcExeName))
+	removeOrScheduleDelete(filepath.Join(sysRoot, "System32", CtlExeName))
+	removeOrScheduleDelete(filepath.Join(sysRoot, "System32", "drivers", DriverFileName))
+	for _, oldPat := range []string{
+		filepath.Join(sysRoot, "System32", SvcExeName+".old*"),
+		filepath.Join(sysRoot, "System32", CtlExeName+".old*"),
+		filepath.Join(sysRoot, "System32", "drivers", DriverFileName+".old*"),
+	} {
+		if matches, gerr := filepath.Glob(oldPat); gerr == nil {
+			for _, fp := range matches {
+				removeOrScheduleDelete(fp)
+			}
+		}
+	}
 
-	// 8. Restore machine's original testsigning state rather than blindly flipping testsigning off!
+	// 11. Restore machine's original testsigning state rather than blindly flipping testsigning off!
 	disableTS, preserveNote := ShouldDisableTestSigningOnUninstall(priorTS, priorTSKnown, disableTestSign)
 	if preserveNote != "" {
 		rep.Warnings = append(rep.Warnings, preserveNote)
@@ -961,7 +1761,7 @@ func SetPowerPolicyMode(mode uint32) error {
 	if err := regSetDword(h, "PowerPolicyMode", mode); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }
 
@@ -993,7 +1793,7 @@ func SetSimulatePowerTier(tier uint32) error {
 	if err := regSetDword(h, "SimulatePowerTier", tier); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }
 
@@ -1016,7 +1816,7 @@ func ArmBootPhase0Cow(volumeBytes, ntfsSerial, offset, length uint64) error {
 	if err := regSetDword(h, "BootCowArmed", 1); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }
 
@@ -1030,7 +1830,7 @@ func DisarmBootPhase0Cow() error {
 	if err := regSetDword(h, "BootCowArmed", 0); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }
 
@@ -1053,7 +1853,7 @@ func ArmBootPhase0HotPack(volumeBytes, ntfsSerial, offset, length uint64) error 
 	if err := regSetDword(h, "BootHotPackArmed", 1); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }
 
@@ -1067,6 +1867,6 @@ func DisarmBootPhase0HotPack() error {
 	if err := regSetDword(h, "BootHotPackArmed", 0); err != nil {
 		return err
 	}
-	regFlushKey(h)
+	_ = regFlushKey(h)
 	return nil
 }

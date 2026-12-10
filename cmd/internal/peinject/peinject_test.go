@@ -243,3 +243,164 @@ func TestTG01_MultiInstanceVolumeScrubPriorTestSigningCertAndVSS(t *testing.T) {
 		t.Fatalf("stock Windows FilesNotToSnapshot entries damaged: %v", vssReg)
 	}
 }
+
+func TestU06_CleanAnertiaStateDirRemovesAllStateAndMarkerFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ProgramData", "Anertia")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		"anertia_cow.bin",
+		"anertia_hotpack.bin",
+		"ml_model.bin",
+		"ml_model_d0_p4.bin",
+		"ml_model.bin.tmp.1234",
+		"boot_trace_v0.bin",
+		"boot_trace_v2.bin",
+		".tuned_v1",
+		"anertia-svc.log",
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	CleanAnertiaStateDir(dir, nil)
+
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		entries, _ := os.ReadDir(dir)
+		t.Fatalf("expected %s completely removed, still exists (entries=%v, err=%v)", dir, entries, err)
+	}
+}
+
+func TestSelectOfflineControlSet(t *testing.T) {
+	subkeys := []string{"MountedDevices", "Select", "ControlSet001", "ControlSet002", "Setup"}
+
+	// 1. Select\Default wins over Select\Current (Windows boots Default)
+	if got := SelectOfflineControlSet(2, true, 1, true, subkeys); got != "ControlSet002" {
+		t.Fatalf("Default=2, Current=1 -> got %q, want ControlSet002", got)
+	}
+	// 2. Falls back to Select\Current when Select\Default is absent or 0
+	if got := SelectOfflineControlSet(0, false, 2, true, subkeys); got != "ControlSet002" {
+		t.Fatalf("Default missing, Current=2 -> got %q, want ControlSet002", got)
+	}
+	if got := SelectOfflineControlSet(0, true, 1, true, subkeys); got != "ControlSet001" {
+		t.Fatalf("Default=0, Current=1 -> got %q, want ControlSet001", got)
+	}
+	// 3. Falls back to existing Select\Current when Select\Default points to non-existent ControlSet
+	if got := SelectOfflineControlSet(3, true, 1, true, subkeys); got != "ControlSet001" {
+		t.Fatalf("Default=3 (missing), Current=1 (exists) -> got %q, want ControlSet001", got)
+	}
+	// 4. Falls back to first sorted existing ControlSet* when Select values missing
+	if got := SelectOfflineControlSet(0, false, 0, false, []string{"Select", "ControlSet004", "ControlSet002"}); got != "ControlSet002" {
+		t.Fatalf("Select missing -> got %q, want ControlSet002", got)
+	}
+	// 5. Honors Select\Default directly when no subkey list supplied, or defaults to ControlSet001
+	if got := SelectOfflineControlSet(2, true, 1, true, nil); got != "ControlSet002" {
+		t.Fatalf("Default=2 with nil subkeys -> got %q, want ControlSet002", got)
+	}
+	if got := SelectOfflineControlSet(0, false, 0, false, nil); got != "ControlSet001" {
+		t.Fatalf("empty fallback -> got %q, want ControlSet001", got)
+	}
+	// 6. Case-insensitive subkey match preserves existing hive casing
+	if got := SelectOfflineControlSet(2, true, 1, true, []string{"controlset002", "ControlSet001"}); got != "controlset002" {
+		t.Fatalf("case-insensitive match -> got %q, want controlset002", got)
+	}
+}
+
+func TestCollectControlSetsToScrub(t *testing.T) {
+	enum := []string{"RNG", "Select", "MountedDevices", "ControlSet", "ControlSet003", "ControlSet001", "controlset002", "Setup"}
+
+	// Offline mode: Default=2, Current=1, LastKnownGood=2 -> deduplicated, prioritized, includes ControlSet003
+	offline := CollectControlSetsToScrub(enum, []uint32{2, 1, 2}, false)
+	wantOffline := []string{"controlset002", "ControlSet001", "ControlSet003"}
+	if !reflect.DeepEqual(offline, wantOffline) {
+		t.Fatalf("offline CollectControlSetsToScrub = %v, want %v", offline, wantOffline)
+	}
+
+	// Live mode: includes CurrentControlSet first, then Select + every enumerated ControlSet*
+	live := CollectControlSetsToScrub([]string{"Select", "ControlSet001", "ControlSet002"}, []uint32{1, 1, 2}, true)
+	wantLive := []string{"CurrentControlSet", "ControlSet001", "ControlSet002"}
+	if !reflect.DeepEqual(live, wantLive) {
+		t.Fatalf("live CollectControlSetsToScrub = %v, want %v", live, wantLive)
+	}
+
+	// Select number not present in enumSubkeys is still preserved if caller verified it
+	extra := CollectControlSetsToScrub([]string{"ControlSet001"}, []uint32{2}, false)
+	wantExtra := []string{"ControlSet002", "ControlSet001"}
+	if !reflect.DeepEqual(extra, wantExtra) {
+		t.Fatalf("extra select CollectControlSetsToScrub = %v, want %v", extra, wantExtra)
+	}
+}
+
+func TestVerifyControlSetsCleanFailClosed(t *testing.T) {
+	// 1. Clean multi-ControlSet hive passes with 0 residuals
+	clean := []ControlSetAuditSnapshot{
+		{
+			ControlSet:        "ControlSet001",
+			ClassUpperFilters: []string{"volsnap", "fvevol"},
+			VolumeUpperFilters: map[string][]string{
+				`Volume{aaaa}`: {"volsnap"},
+			},
+		},
+		{
+			ControlSet:        "ControlSet002",
+			ClassUpperFilters: []string{"volsnap"},
+		},
+	}
+	if res := VerifyControlSetsClean(`HKLM\AN_OFFLINE_SYS`, clean); len(res) != 0 {
+		t.Fatalf("expected 0 residuals on clean hive, got %v", res)
+	}
+
+	// 2. Residual entries across ControlSet001 and ControlSet002 are ALL reported with exact key paths
+	dirty := []ControlSetAuditSnapshot{
+		{
+			ControlSet:          "ControlSet001",
+			ClassUpperFilters:   []string{"volsnap", "ANERTIA"},
+			DriverServiceExists: true,
+			UserServiceExists:   false,
+			VolumeUpperFilters: map[string][]string{
+				`Volume{2222}`: {" anertia "},
+				`Volume{1111}`: {"volsnap", "Anertia"},
+				`Volume{3333}`: {"volsnap"},
+			},
+		},
+		{
+			ControlSet:          "ControlSet002",
+			ClassUpperFilters:   []string{"volsnap"},
+			DriverServiceExists: false,
+			UserServiceExists:   true,
+		},
+	}
+	got := VerifyControlSetsClean(`HKLM\AN_OFFLINE_SYS`, dirty)
+	want := []string{
+		`HKLM\AN_OFFLINE_SYS\ControlSet001\Control\Class\` + VolumeClassGUID + `\UpperFilters`,
+		`HKLM\AN_OFFLINE_SYS\ControlSet001\Services\Anertia`,
+		`HKLM\AN_OFFLINE_SYS\ControlSet001\Enum\STORAGE\Volume\Volume{1111}\UpperFilters`,
+		`HKLM\AN_OFFLINE_SYS\ControlSet001\Enum\STORAGE\Volume\Volume{2222}\UpperFilters`,
+		`HKLM\AN_OFFLINE_SYS\ControlSet002\Services\AnertiaSvc`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("VerifyControlSetsClean residuals:\n got: %v\nwant: %v", got, want)
+	}
+}
+
+func TestFindAnertiaOemInfsDismWhitespaceAndTableFormats(t *testing.T) {
+	// Blank separator line containing spaces must still isolate blocks
+	dismWithSpaces := "Published Name : oem4.inf\r\nOriginal File Name : other.inf\r\n   \r\n" +
+		"Published Name : oem9.inf\r\nOriginal File Name : anertia.inf\r\n \t \r\n" +
+		"Published Name : oem10.inf\r\nOriginal File Name : third.inf\r\n"
+	if got := FindAnertiaOemInfs(dismWithSpaces); !reflect.DeepEqual(got, []string{"oem9.inf"}) {
+		t.Fatalf("DISM space-blank-line parse = %v, want [oem9.inf]", got)
+	}
+
+	// Tabular output without blank lines between rows must only capture the anertia.inf row
+	dismTable := "Published Name | Original File Name | Provider\r\n" +
+		"oem1.inf       | other.inf          | Contoso\r\n" +
+		"oem7.inf       | anertia.inf        | Anertia Project\r\n" +
+		"oem8.inf       | storage.inf        | Vendor\r\n"
+	if got := FindAnertiaOemInfs(dismTable); !reflect.DeepEqual(got, []string{"oem7.inf"}) {
+		t.Fatalf("DISM table parse = %v, want [oem7.inf]", got)
+	}
+}

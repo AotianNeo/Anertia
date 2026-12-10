@@ -644,13 +644,16 @@ static void IcInvalidateSealedHotPackInWorker(IC_VOLUME_EXT *Ext) {
     Ext->HotPackPostSealCount   = 0u;
     if (hadSealed && extCnt > 0u && extCnt <= IC_MAX_COW_EXTENTS) {
         (void)ic_hotpack_invalidate(&Ext->DiskOps, Ext->VolumeBytes, Ext->HotPackExtents, extCnt);
+        if (Ext->Cache != NULL) {
+            ic_cache_invalidate_clean_range(Ext->Cache, Ext->HotPackExtents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+        }
     }
 }
 
-static BOOLEAN IcRangeOverlapsHotPackExtents(const IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG Len) {
-    if (!Ext || Len == 0u || Ext->HotPackExtentCount == 0u) return FALSE;
-    if (Off > (~0ULL) - (ULONGLONG)Len) return TRUE;
-    ULONGLONG end = Off + (ULONGLONG)Len;
+static BOOLEAN IcRangeOverlapsHotPackExtents(const IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONGLONG Len) {
+    if (!Ext || Len == 0ULL || Ext->HotPackExtentCount == 0u) return FALSE;
+    if (Off > (~0ULL) - Len) return TRUE;
+    ULONGLONG end = Off + Len;
     for (ULONG i = 0u; i < Ext->HotPackExtentCount && i < IC_MAX_COW_EXTENTS; ++i) {
         ULONGLONG es = Ext->HotPackExtents[i].start_byte_offset;
         ULONGLONG ee = es + Ext->HotPackExtents[i].length_bytes;
@@ -659,6 +662,17 @@ static BOOLEAN IcRangeOverlapsHotPackExtents(const IC_VOLUME_EXT *Ext, ULONGLONG
         }
     }
     return FALSE;
+}
+
+static BOOLEAN IcExtentsEqual(const IC_COW_EXTENT *A, ULONG CountA, const IC_COW_EXTENT *B, ULONG CountB) {
+    if (!A || !B || CountA == 0u || CountA != CountB || CountA > IC_MAX_COW_EXTENTS) return FALSE;
+    for (ULONG i = 0u; i < CountA; ++i) {
+        if (A[i].start_byte_offset != B[i].start_byte_offset ||
+            A[i].length_bytes != B[i].length_bytes) {
+            return FALSE;
+        }
+    }
+    return TRUE;
 }
 
 static void IcHotPackTrackPostSealWrite(IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG Len) {
@@ -672,7 +686,7 @@ static void IcHotPackTrackPostSealWrite(IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG
     /* If NTFS/OS writes into the HotPack container extents themselves (e.g. file deletion/rewrite),
      * immediately invalidate & disarm sealed state BEFORE the write executes so shutdown never
      * touches reassigned clusters! */
-    if (IcRangeOverlapsHotPackExtents(Ext, Off, Len)) {
+    if (IcRangeOverlapsHotPackExtents(Ext, Off, (ULONGLONG)Len)) {
         IcDrainAsyncIo(Ext);
         IcInvalidateSealedHotPackInWorker(Ext);
         return;
@@ -685,6 +699,9 @@ static void IcHotPackTrackPostSealWrite(IC_VOLUME_EXT *Ext, ULONGLONG Off, ULONG
         IcDrainAsyncIo(Ext);
         IC_RESULT ur = ic_hotpack_unfinalize(
             &Ext->DiskOps, Ext->VolumeBytes, Ext->HotPackExtents, Ext->HotPackExtentCount);
+        if (Ext->Cache != NULL && Ext->HotPackExtentCount > 0u) {
+            ic_cache_invalidate_clean_range(Ext->Cache, Ext->HotPackExtents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+        }
         if (ur != IC_OK) {
             IcInvalidateSealedHotPackInWorker(Ext);
             return;
@@ -751,11 +768,6 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                 IcMaybeRefreshVolumeLengthInWorker(Ext);
             }
 
-            /* Track every post-seal write across ALL write paths (async bypass, paging, WT, deferred, OOM) */
-            if (Ext->HotPackSealed) {
-                IcHotPackTrackPostSealWrite(Ext, off, len);
-            }
-
             /* 1. Fast Large Sequential Read-Around (>= 256 KiB, clean disk):
              *    Forward ORIGINAL IRP asynchronously at full QD=32 NCQ (zero copy, zero PTE map, zero read-back!) */
             if (len >= (256u * 1024u) && ic_cache_range_is_clean_disk(Ext->Cache, off, len)) {
@@ -813,6 +825,7 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                     }
                 }
                 if (IcForwardAsyncPassThrough(Ext, Irp, off, len, FALSE)) {
+                    ic_cache_record_async_read_bypass(Ext->Cache, off, len, 0);
                     return; /* Pure uncached pass-through: NEVER reads OrigIrp->MdlAddress! */
                 }
             }
@@ -850,8 +863,8 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                     ic_free(bounce, IC_DRV_POOL_TAG);
                     info = NT_SUCCESS(status) ? len : 0;
                 } else {
-                    /* Extreme OOM fallback: flush dirty L1 + CoW using pre-allocated flush_buf, then pass through */
-                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                    /* Extreme OOM fallback: strictly flush dirty L1 + destage CoW, then pass through */
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
                     if (fr != IC_OK) {
                         status = IcResultToNtStatus(fr);
                         info = 0;
@@ -933,8 +946,8 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                     }
                 } else {
                     /* Zero-alloc low-memory fallback (critical for IRP_PAGING_IO writes under memory pressure!):
-                     * flush dirty L1 + destage CoW using pre-allocated flush_buf, then pass ORIGINAL IRP through! */
-                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                     * strictly flush dirty L1 + destage CoW using pre-allocated flush_buf, then pass ORIGINAL IRP through! */
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
                     if (fr != IC_OK) {
                         status = IcResultToNtStatus(fr);
                         info = 0;
@@ -947,8 +960,8 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                 }
             } else if (isBypassWrite || !aligned) {
                 /* Large bypass write (> 256 KiB, e.g., >= 1 MiB write-around overlapping dirty L1/CoW):
-                 * flush dirty L1 + CoW first, then forward ORIGINAL IRP directly (zero large alloc!). */
-                IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                 * strictly flush dirty L1 + destage CoW first, then forward ORIGINAL IRP directly (zero large alloc!). */
+                IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
                 if (fr != IC_OK) {
                     status = IcResultToNtStatus(fr);
                     info = 0;
@@ -986,7 +999,7 @@ static void IcProcessSingleIrp(IC_VOLUME_EXT *Ext, PIRP Irp) {
                     ic_free(bounce, IC_DRV_POOL_TAG);
                     info = NT_SUCCESS(status) ? len : 0;
                 } else {
-                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 0, 1);
+                    IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
                     if (fr != IC_OK) {
                         status = IcResultToNtStatus(fr);
                         info = 0;
@@ -1180,6 +1193,7 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                     Ext->HotPackPostSealCount
                 );
                 if (hfr == IC_OK) {
+                    ic_cache_invalidate_clean_range(Ext->Cache, Ext->HotPackExtents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
                     Ext->HotPackFinalizedOnDisk = TRUE;
                 } else {
                     IcInvalidateSealedHotPackInWorker(Ext);
@@ -1225,13 +1239,42 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                     Ext->MinRamMb = (ULONG)(((ULONGLONG)b.min_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
                 } else {
                     Ext->UserCustomMaxRam = TRUE;
-                    ic_u32 targetBlks = (ic_u32)(((ULONGLONG)req->max_ram_mb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
+                    ULONGLONG rawTarget = ((ULONGLONG)req->max_ram_mb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE;
+                    if (rawTarget > 0x00FFFFFFULL) rawTarget = 0x00FFFFFFULL;
+                    ic_u32 targetBlks = (ic_u32)rawTarget;
                     if (targetBlks < 32u) targetBlks = 32u;
                     ic_u32 minBlks = (Ext->MinRamMb > 0)
                         ? (ic_u32)(((ULONGLONG)Ext->MinRamMb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE) : 32u;
+                    if (minBlks < 32u) minBlks = 32u;
                     if (minBlks > targetBlks) minBlks = targetBlks;
                     st = IcResultToNtStatus(ic_cache_set_limits(Ext->Cache, targetBlks, targetBlks, minBlks));
                     Ext->MaxRamMb = (ULONG)(((ULONGLONG)targetBlks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+                    Ext->MinRamMb = (ULONG)(((ULONGLONG)minBlks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+                }
+            }
+            if (req->set_mask & IC_POLICY_SET_MIN_RAM) {
+                IC_STATS curSt;
+                ic_cache_get_stats(Ext->Cache, &curSt);
+                ic_u32 minBlks;
+                if (req->min_ram_mb == 0u) {
+                    LONG activeCnt = InterlockedCompareExchange(&g_Ic.ActiveHddCount, 0, 0);
+                    IC_RAM_BUDGET b = ic_compute_auto_ram_budget(
+                        g_Ic.TotalPhysicalRamBytes,
+                        (ic_u32)(activeCnt > 0 ? activeCnt : 1)
+                    );
+                    minBlks = b.min_blocks;
+                } else {
+                    ULONGLONG rawMin = ((ULONGLONG)req->min_ram_mb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE;
+                    minBlks = (rawMin > (ULONGLONG)curSt.target_blocks) ? curSt.target_blocks : (ic_u32)rawMin;
+                }
+                if (minBlks < 32u) minBlks = 32u;
+                if (minBlks > curSt.target_blocks) minBlks = curSt.target_blocks;
+                NTSTATUS minSt = IcResultToNtStatus(
+                    ic_cache_set_limits(Ext->Cache, curSt.max_blocks, curSt.target_blocks, minBlks));
+                if (!NT_SUCCESS(minSt)) {
+                    st = minSt;
+                } else {
+                    Ext->MinRamMb = (ULONG)(((ULONGLONG)minBlks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
                 }
             }
             break;
@@ -1260,6 +1303,10 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
         }
 
         case IC_CMD_PREFETCH: {
+            if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) {
+                st = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
             const ic_u64 *blocks = (const ic_u64 *)Cmd->InPtr;
             st = IcResultToNtStatus(ic_cache_prefetch_blocks(Ext->Cache, blocks, Cmd->UlongArg1));
             break;
@@ -1267,6 +1314,14 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
 
         case IC_CMD_ATTACH_COW: {
             const IC_COW_ATTACH_REQUEST *req = (const IC_COW_ATTACH_REQUEST *)Cmd->InPtr;
+            if (Ext->HotPackSealed || Ext->HotPackFinalizedOnDisk) {
+                for (ULONG i = 0u; i < req->extent_count && i < IC_MAX_COW_EXTENTS; ++i) {
+                    if (IcRangeOverlapsHotPackExtents(Ext, req->extents[i].start_byte_offset, req->extents[i].length_bytes)) {
+                        IcInvalidateSealedHotPackInWorker(Ext);
+                        break;
+                    }
+                }
+            }
             if (Ext->CowLog != NULL) {
                 (void)ic_cache_flush(Ext->Cache, 1, 1);
                 ic_cache_set_cow_log(Ext->Cache, NULL);
@@ -1284,6 +1339,15 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
             if (cow == NULL) {
                 st = IcResultToNtStatus(cerr);
             } else {
+                if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) {
+                    /* Paused volume bypasses WAW tombstones: destage any recovered CoW entries immediately so active_blocks == 0! */
+                    IC_RESULT dr = ic_cow_destage(cow, 1, 0);
+                    if (dr != IC_OK) {
+                        ic_cow_close(cow, 0);
+                        st = IcResultToNtStatus(dr);
+                        break;
+                    }
+                }
                 Ext->CowLog = cow;
                 ic_cache_set_cow_log(Ext->Cache, cow);
                 InterlockedExchangePointer((PVOID volatile *)&Ext->CowBackingFileObj, Cmd->PtrArg1);
@@ -1315,6 +1379,12 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
         case IC_CMD_HOTPACK_SAVE: {
             const IC_HOTPACK_REQUEST *req = (const IC_HOTPACK_REQUEST *)Cmd->InPtr;
             IC_HOTPACK_RESPONSE *resp = (IC_HOTPACK_RESPONSE *)Cmd->OutPtr;
+            if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) {
+                IcInvalidateSealedHotPackInWorker(Ext);
+                if (resp) RtlZeroMemory(resp, sizeof(*resp));
+                st = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
             IC_HOTPACK_RESULT hr;
             RtlZeroMemory(&hr, sizeof(hr));
             IcInvalidateSealedHotPackInWorker(Ext);
@@ -1329,6 +1399,9 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
                     req->extent_count == 0u || req->extent_count > IC_MAX_COW_EXTENTS) {
                     /* Fail closed: never leave an untracked sealed HotPack on disk! */
                     (void)ic_hotpack_invalidate(&Ext->DiskOps, Ext->VolumeBytes, req->extents, req->extent_count);
+                    if (req->extent_count > 0u) {
+                        ic_cache_invalidate_clean_range(Ext->Cache, req->extents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+                    }
                     Ext->HotPackSealed          = FALSE;
                     Ext->HotPackFinalizedOnDisk = FALSE;
                     Ext->HotPackPostSealCount   = 0u;
@@ -1357,14 +1430,49 @@ static void IcProcessWorkerCommand(IC_VOLUME_EXT *Ext, IC_WORKER_CMD *Cmd) {
         case IC_CMD_HOTPACK_LOAD: {
             const IC_HOTPACK_REQUEST *req = (const IC_HOTPACK_REQUEST *)Cmd->InPtr;
             IC_HOTPACK_RESPONSE *resp = (IC_HOTPACK_RESPONSE *)Cmd->OutPtr;
+            if (InterlockedCompareExchange(&Ext->Paused, 0, 0) != 0) {
+                if (resp) RtlZeroMemory(resp, sizeof(*resp));
+                st = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
             IC_HOTPACK_RESULT hr;
             RtlZeroMemory(&hr, sizeof(hr));
-            Ext->HotPackSealed          = FALSE;
-            Ext->HotPackFinalizedOnDisk = FALSE;
-            Ext->HotPackPostSealCount   = 0u;
-            /* Single-use Consume-on-Load: durably zeros Page 0 before returning! */
+            if (Ext->HotPackSealed &&
+                IcExtentsEqual(req->extents, req->extent_count, Ext->HotPackExtents, Ext->HotPackExtentCount)) {
+                /* Same-boot load of our sealed HotPack: flush & finalize with exact post-seal exclusions first! */
+                IC_RESULT fr = ic_cache_flush(Ext->Cache, 1, 1);
+                if (fr == IC_OK && !Ext->HotPackFinalizedOnDisk) {
+                    IC_RESULT hfr = ic_hotpack_finalize(
+                        &Ext->DiskOps,
+                        Ext->VolumeBytes,
+                        Ext->HotPackExtents,
+                        Ext->HotPackExtentCount,
+                        Ext->HotPackPostSealDirty,
+                        Ext->HotPackPostSealCount
+                    );
+                    if (hfr == IC_OK) {
+                        ic_cache_invalidate_clean_range(Ext->Cache, Ext->HotPackExtents[0].start_byte_offset, IC_HOTPACK_PAGE_SIZE);
+                        Ext->HotPackFinalizedOnDisk = TRUE;
+                    } else {
+                        IcInvalidateSealedHotPackInWorker(Ext);
+                    }
+                } else if (fr != IC_OK) {
+                    IcInvalidateSealedHotPackInWorker(Ext);
+                }
+                Ext->HotPackSealed          = FALSE;
+                Ext->HotPackFinalizedOnDisk = FALSE;
+                Ext->HotPackPostSealCount   = 0u;
+            } else if (Ext->HotPackSealed) {
+                for (ULONG i = 0u; i < req->extent_count && i < IC_MAX_COW_EXTENTS; ++i) {
+                    if (IcRangeOverlapsHotPackExtents(Ext, req->extents[i].start_byte_offset, req->extents[i].length_bytes)) {
+                        IcInvalidateSealedHotPackInWorker(Ext);
+                        break;
+                    }
+                }
+            }
+            /* Single-use Consume-on-Load + Mandatory Finalization Gate: rejects any unfinalized pre-crash snapshot! */
             IC_RESULT r = ic_hotpack_load_ex(Ext->Cache, &Ext->DiskOps, req->extents, req->extent_count,
-                                             IC_HOTPACK_LOAD_CONSUME, &hr);
+                                             IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &hr);
             if (resp) {
                 resp->blocks_processed = hr.blocks_processed;
                 resp->rejected_offline_modified = hr.rejected_offline_modified;

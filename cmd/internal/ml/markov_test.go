@@ -1,6 +1,7 @@
 package ml
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 )
@@ -281,5 +282,201 @@ func TestMarkovSeqStreamFilterAndGlobalDecayProtectsFreshAppLaunch(t *testing.T)
 	preds := m.ObserveRead(launch[0], base.Add(300*time.Second))
 	if len(preds) != 32 {
 		t.Fatalf("fresh app launch wiped after seq stream + decay: emitted %d preds, want 32", len(preds))
+	}
+}
+
+func TestU08_MarkovUnmarshalBinaryRejectsCorruptPayloads(t *testing.T) {
+	mkO1Payload := func(states []struct {
+		key    uint64
+		visits uint16
+		edges  []struct {
+			blk uint64
+			cnt uint16
+		}
+	}, trailing int) []byte {
+		sz := 16 + trailing
+		for _, s := range states {
+			sz += 12 + len(s.edges)*10
+		}
+		buf := make([]byte, sz)
+		binary.LittleEndian.PutUint32(buf[0:4], markovBinaryVersion)
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(len(states)))
+		off := 16
+		for _, s := range states {
+			binary.LittleEndian.PutUint64(buf[off:off+8], s.key)
+			binary.LittleEndian.PutUint16(buf[off+8:off+10], s.visits)
+			binary.LittleEndian.PutUint16(buf[off+10:off+12], uint16(len(s.edges)))
+			off += 12
+			for _, e := range s.edges {
+				binary.LittleEndian.PutUint64(buf[off:off+8], e.blk)
+				binary.LittleEndian.PutUint16(buf[off+8:off+10], e.cnt)
+				off += 10
+			}
+		}
+		return buf
+	}
+
+	type edgeSpec struct {
+		blk uint64
+		cnt uint16
+	}
+	type stateSpec struct {
+		key    uint64
+		visits uint16
+		edges  []struct {
+			blk uint64
+			cnt uint16
+		}
+	}
+	_ = edgeSpec{}
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "duplicate_o1_key",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{
+				{key: 100, visits: 3, edges: []struct {
+					blk uint64
+					cnt uint16
+				}{{200, 3}}},
+				{key: 100, visits: 3, edges: []struct {
+					blk uint64
+					cnt uint16
+				}{{300, 3}}},
+			}, 0),
+		},
+		{
+			name: "visits_zero",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 0}}, 0),
+		},
+		{
+			name: "visits_65535_wrap_risk",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 65535, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{200, 3}}}}, 0),
+		},
+		{
+			name: "edge_count_exceeds_visits",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 3, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{200, 4}}}}, 0),
+		},
+		{
+			name: "edge_count_zero",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 3, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{200, 0}}}}, 0),
+		},
+		{
+			name: "self_edge",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 3, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{100, 3}}}}, 0),
+		},
+		{
+			name: "duplicate_edge_target",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 3, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{200, 3}, {200, 3}}}}, 0),
+		},
+		{
+			name: "trailing_bytes",
+			data: mkO1Payload([]struct {
+				key    uint64
+				visits uint16
+				edges  []struct {
+					blk uint64
+					cnt uint16
+				}
+			}{{key: 100, visits: 3, edges: []struct {
+				blk uint64
+				cnt uint16
+			}{{200, 3}}}}, 4),
+		},
+	}
+
+	_ = stateSpec{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMarkovPrefetcher(DefaultMarkovConfig())
+			if err := m.UnmarshalBinary(tc.data); err == nil {
+				t.Fatalf("expected UnmarshalBinary to reject %s", tc.name)
+			}
+		})
+	}
+
+	// Verify MaxTotalEdges cap enforcement
+	cfg := DefaultMarkovConfig()
+	cfg.MaxTotalEdges = 2
+	mCap := NewMarkovPrefetcher(cfg)
+	overCap := mkO1Payload([]struct {
+		key    uint64
+		visits uint16
+		edges  []struct {
+			blk uint64
+			cnt uint16
+		}
+	}{{key: 100, visits: 3, edges: []struct {
+		blk uint64
+		cnt uint16
+	}{{200, 3}, {201, 3}, {202, 3}}}}, 0)
+	if err := mCap.UnmarshalBinary(overCap); err == nil {
+		t.Fatalf("expected UnmarshalBinary to reject payload exceeding MaxTotalEdges")
 	}
 }

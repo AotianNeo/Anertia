@@ -256,6 +256,33 @@ func FindDriveForVolume(v ioctl.VolumeInfo) string {
 	return ""
 }
 
+// prepareCowResizeOrPreserve decides whether an existing CoW backing container can be preserved
+// in-place without O_TRUNC (when 4 KiB-aligned and already >= autoMB) or must first be recovered
+// and destaged via recoverBeforeResize before an adaptive O_TRUNC upgrade.
+func prepareCowResizeOrPreserve(
+	cowPath string,
+	autoMB uint32,
+	forceFormat bool,
+	recoverBeforeResize func() error,
+) (skipPrealloc bool, targetSizeMB uint32, err error) {
+	st, serr := os.Stat(cowPath)
+	if serr != nil || st.Size() < int64(MinBackingSizeMB)*1024*1024 || (st.Size()%4096) != 0 {
+		return false, autoMB, nil
+	}
+	wantBytes := int64(autoMB) * 1024 * 1024
+	if st.Size() >= wantBytes {
+		// Already >= autoMB and 4 KiB-aligned (even if not an exact 1 MiB multiple):
+		// NEVER truncate via EnsurePreallocatedFile so an unrecovered pre-crash journal stays intact.
+		return true, 0, nil
+	}
+	if !forceFormat && recoverBeforeResize != nil {
+		if rerr := recoverBeforeResize(); rerr != nil {
+			return false, 0, rerr
+		}
+	}
+	return false, autoMB, nil
+}
+
 // AttachLockedCowForDrive preallocates anertia_cow.bin, relocates it to the outermost contiguous
 // platter LCN, locks its clusters exclusively with FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS),
 // queries physical extents AFTER locking (TOC-TOU safe!), and attaches it to anertia.sys with
@@ -279,38 +306,47 @@ func AttachLockedCowForDrive(
 	}
 
 	cowPath := filepath.Join(DataDirForDrive(dinfo.DriveLetter), CowFileName)
+	var created bool
+	skipPrealloc := false
 	if sizeMB == 0 {
 		autoMB := AutoCowSizeMB(c, dinfo.DriveLetter)
-		if st, serr := os.Stat(cowPath); serr == nil &&
-			st.Size() >= int64(MinBackingSizeMB)*1024*1024 &&
-			(st.Size()%4096) == 0 {
-			if st.Size() >= int64(autoMB)*1024*1024 {
-				sizeMB = uint32(st.Size() / (1024 * 1024))
-			} else {
-				// Recover & destage any dirty crash journal from the smaller container using a pinned handle before upgrading its size!
-				if !forceFormat {
-					if oldLocked, lerr := ioctl.OpenAndLockFileClusters(dinfo.DriveLetter, cowPath); lerr == nil {
-						var recReq ioctl.CowAttachRequest
-						recReq.VolumeID = vol.VolumeID
-						recReq.ExtentCount = uint32(len(oldLocked.Metrics.Extents))
-						recReq.Flags = ioctl.CowAttachAutoDetachOnClose
-						recReq.BackingFileHandle = uint64(oldLocked.Handle)
-						copy(recReq.Extents[:], oldLocked.Metrics.Extents)
-						if c.AttachCowLog(recReq) == nil {
-							_ = c.DetachCowLog(vol.VolumeID, true)
-						}
-						_ = oldLocked.Close()
-					}
-				}
-				sizeMB = autoMB
+		skipPrealloc, sizeMB, err = prepareCowResizeOrPreserve(cowPath, autoMB, forceFormat, func() error {
+			oldLocked, lerr := ioctl.OpenAndLockFileClusters(dinfo.DriveLetter, cowPath)
+			if lerr != nil {
+				return fmt.Errorf("lock existing CoW container before adaptive upgrade: %w", lerr)
 			}
-		} else {
-			sizeMB = autoMB
+			var recReq ioctl.CowAttachRequest
+			recReq.VolumeID = vol.VolumeID
+			recReq.ExtentCount = uint32(len(oldLocked.Metrics.Extents))
+			recReq.Flags = ioctl.CowAttachAutoDetachOnClose
+			recReq.BackingFileHandle = uint64(oldLocked.Handle)
+			copy(recReq.Extents[:], oldLocked.Metrics.Extents)
+			aerr := c.AttachCowLog(recReq)
+			var derr error
+			if aerr == nil {
+				derr = c.DetachCowLog(vol.VolumeID, true)
+			}
+			_ = oldLocked.Close()
+			if aerr != nil {
+				return fmt.Errorf("recover existing CoW journal before adaptive upgrade: %w", aerr)
+			}
+			if derr != nil {
+				return fmt.Errorf("destage existing CoW journal before adaptive upgrade: %w", derr)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
-	created, err := EnsurePreallocatedFile(cowPath, sizeMB)
-	if err != nil {
-		return nil, err
+	if !skipPrealloc {
+		created, err = EnsurePreallocatedFile(cowPath, sizeMB)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		_ = ioctl.LockdownPathSystemAdminOnly(filepath.Dir(cowPath))
+		_ = ioctl.LockdownPathSystemAdminOnly(cowPath)
 	}
 	relocMetrics, err := ioctl.EnsureContiguousOuterTrack(dinfo.DriveLetter, cowPath, ioctl.DefaultMaxOuterSplits, false)
 	if err != nil {

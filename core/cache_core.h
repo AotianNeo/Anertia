@@ -133,7 +133,8 @@ IC_RESULT ic_cache_invalidate_clean(IC_CACHE *c);
 ic_u32    ic_cache_copy_boot_trace(const IC_CACHE *c, ic_u64 *out_blocks, ic_u32 max_entries);
 IC_RESULT ic_cache_prefetch_blocks(IC_CACHE *c, const ic_u64 *block_indices, ic_u32 count);
 
-/* Persistent HotPack helpers (export hottest clean boot-trace/T2/T1 blocks with exact valid_mask & fast T2 cold-boot preload) */
+/* Persistent HotPack helpers (export hottest clean boot-trace/T2/T1 blocks with exact valid_mask & fast T2 cold-boot preload).
+ * Visitor return value: >0 = accepted (counted & marked sealed), 0 = stop, <0 = skipped (continue without counting). */
 typedef int (*IC_HOT_BLOCK_VISITOR)(void *ctx, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k);
 ic_u32    ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BLOCK_VISITOR visitor, void *ctx);
 void      ic_cache_hotpack_seal_begin(IC_CACHE *c);

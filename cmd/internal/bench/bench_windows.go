@@ -502,7 +502,19 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	// =========================================================================
 	// PHASE 2B: Anertia Active Warm-Cache & Defer-Write Acceleration
 	// =========================================================================
-	if err := warmSequentialUnbuffered(benchFile, totalBytes); err != nil {
+	// Temporarily disable ML admission gating around the single-pass 128 KiB sequential warm-up
+	// so unseen blocks aren't bypassed as a cold sequential scan once L1 fill >= 85%, while
+	// keeping ML active during all measured benchmark phases!
+	if err := func() error {
+		if mst, merr := c.GetMLStats(vol.VolumeID); merr == nil && mst.MLEnabled != 0 {
+			if terr := c.ToggleML(vol.VolumeID, false); terr == nil {
+				defer func() {
+					_ = c.ToggleML(vol.VolumeID, true)
+				}()
+			}
+		}
+		return warmSequentialUnbuffered(benchFile, totalBytes)
+	}(); err != nil {
 		return rep, fmt.Errorf("warm pass failed: %w", err)
 	}
 

@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -291,6 +294,44 @@ func ShouldDisableTestSigningOnUninstall(priorTS uint32, priorKnown bool, disabl
 	return false, ""
 }
 
+// CleanAnertiaStateDir removes all Anertia backing containers, persisted ML models/temp files,
+// boot traces, relief-tweak markers (`.tuned_v1`), and service logs under dataDir, then removes
+// dataDir itself if empty. Used on Windows uninstall & WinPE uninject so reinstalls start clean.
+func CleanAnertiaStateDir(dataDir string, clearAttrs func(string)) {
+	if dataDir == "" {
+		return
+	}
+	removeOne := func(fp string) {
+		if clearAttrs != nil {
+			clearAttrs(fp)
+		}
+		_ = os.Remove(fp)
+	}
+	for _, name := range []string{
+		"anertia_cow.bin",
+		"anertia_hotpack.bin",
+		"ml_model.bin",
+		".tuned_v1",
+		"anertia-svc.log",
+	} {
+		removeOne(filepath.Join(dataDir, name))
+	}
+	for _, pat := range []string{
+		"ml_model*.bin*",
+		"boot_trace_v*.bin",
+	} {
+		if matches, err := filepath.Glob(filepath.Join(dataDir, pat)); err == nil {
+			for _, fp := range matches {
+				removeOne(fp)
+			}
+		}
+	}
+	if clearAttrs != nil {
+		clearAttrs(dataDir)
+	}
+	_ = os.Remove(dataDir)
+}
+
 // IsValidSHA1Thumbprint validates a 40-character hexadecimal SHA-1 certificate thumbprint
 // so uninstall can NEVER construct a malformed or parent-deleting registry path.
 func IsValidSHA1Thumbprint(thumb string) bool {
@@ -344,22 +385,19 @@ func ParseBcdTestSigningEnabled(bcdOutput string) (enabled bool, found bool) {
 	return false, false
 }
 
-var oemInfPattern = regexp.MustCompile(`(?i)\boem[0-9]+\.inf\b`)
+var (
+	oemInfPattern = regexp.MustCompile(`(?i)\boem[0-9]+\.inf\b`)
+	blankLineRe   = regexp.MustCompile(`\n[ \t]*\n+`)
+)
 
 // FindAnertiaOemInfs extracts all published `oemN.inf` names associated with `anertia.inf`
-// from `pnputil /enum-drivers` output (locale-independent across all Windows display languages).
+// from `pnputil /enum-drivers` or `dism /Get-Drivers` output (locale-independent across all Windows display languages).
 func FindAnertiaOemInfs(pnputilOutput string) []string {
 	var found []string
 	seen := make(map[string]bool)
 
-	normalized := strings.ReplaceAll(pnputilOutput, "\r\n", "\n")
-	blocks := strings.Split(normalized, "\n\n")
-	for _, blk := range blocks {
-		lower := strings.ToLower(blk)
-		if !strings.Contains(lower, "anertia.inf") {
-			continue
-		}
-		for _, m := range oemInfPattern.FindAllString(blk, -1) {
+	addMatches := func(text string) {
+		for _, m := range oemInfPattern.FindAllString(text, -1) {
 			oem := strings.ToLower(m)
 			if !seen[oem] {
 				seen[oem] = true
@@ -367,5 +405,205 @@ func FindAnertiaOemInfs(pnputilOutput string) []string {
 			}
 		}
 	}
+
+	normalized := strings.ReplaceAll(pnputilOutput, "\r\n", "\n")
+	blocks := blankLineRe.Split(normalized, -1)
+	for _, blk := range blocks {
+		lower := strings.ToLower(blk)
+		if !strings.Contains(lower, "anertia.inf") {
+			continue
+		}
+		// If a single block contains multiple oem*.inf lines (e.g. tabular DISM output),
+		// filter line-by-line so unrelated OEM drivers are never captured.
+		lines := strings.Split(blk, "\n")
+		oemLines := 0
+		for _, ln := range lines {
+			if oemInfPattern.MatchString(ln) {
+				oemLines++
+			}
+		}
+		if oemLines > 1 {
+			for _, ln := range lines {
+				if strings.Contains(strings.ToLower(ln), "anertia.inf") {
+					addMatches(ln)
+				}
+			}
+			continue
+		}
+		addMatches(blk)
+	}
 	return found
+}
+
+// isControlSetSubkey reports whether name is a Windows SYSTEM ControlSet* subkey (case-insensitive),
+// e.g. ControlSet001, ControlSet002 (excluding CurrentControlSet symlink which is handled explicitly).
+func isControlSetSubkey(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return len(trimmed) > len("controlset") && strings.HasPrefix(strings.ToLower(trimmed), "controlset")
+}
+
+// SelectOfflineControlSet resolves the active boot ControlSet for offline hive injection.
+// Windows boots Select\Default first (falling back to Select\Current), and when existingSubkeys
+// contains ControlSet* entries, prefers an actually-existing ControlSet before defaulting to ControlSet001.
+func SelectOfflineControlSet(selectDefault uint32, hasDefault bool, selectCurrent uint32, hasCurrent bool, existingSubkeys []string) string {
+	existingMap := make(map[string]string)
+	var existingList []string
+	for _, sub := range existingSubkeys {
+		if !isControlSetSubkey(sub) {
+			continue
+		}
+		trimmed := strings.TrimSpace(sub)
+		low := strings.ToLower(trimmed)
+		if _, dup := existingMap[low]; !dup {
+			existingMap[low] = trimmed
+			existingList = append(existingList, trimmed)
+		}
+	}
+	sort.Slice(existingList, func(i, j int) bool {
+		return strings.ToLower(existingList[i]) < strings.ToLower(existingList[j])
+	})
+
+	resolveNum := func(n uint32) (string, bool) {
+		if n == 0 {
+			return "", false
+		}
+		canon := fmt.Sprintf("ControlSet%03d", n)
+		if len(existingMap) == 0 {
+			return canon, true
+		}
+		if orig, ok := existingMap[strings.ToLower(canon)]; ok {
+			return orig, true
+		}
+		return "", false
+	}
+
+	if hasDefault {
+		if cs, ok := resolveNum(selectDefault); ok {
+			return cs
+		}
+	}
+	if hasCurrent {
+		if cs, ok := resolveNum(selectCurrent); ok {
+			return cs
+		}
+	}
+	if len(existingList) > 0 {
+		return existingList[0]
+	}
+	if hasDefault && selectDefault > 0 {
+		return fmt.Sprintf("ControlSet%03d", selectDefault)
+	}
+	if hasCurrent && selectCurrent > 0 {
+		return fmt.Sprintf("ControlSet%03d", selectCurrent)
+	}
+	return "ControlSet001"
+}
+
+// CollectControlSetsToScrub returns every ControlSet key name that uninstall/uninject must scrub,
+// deduplicated case-insensitively in deterministic priority order:
+// CurrentControlSet (when includeCurrentControlSet is true for live Windows), followed by
+// Select\{Default,Current,LastKnownGood} numbers in order, followed by every enumerated ControlSet* subkey.
+func CollectControlSetsToScrub(enumSubkeys []string, selectNums []uint32, includeCurrentControlSet bool) []string {
+	existingMap := make(map[string]string)
+	var existingList []string
+	for _, sub := range enumSubkeys {
+		if !isControlSetSubkey(sub) {
+			continue
+		}
+		trimmed := strings.TrimSpace(sub)
+		low := strings.ToLower(trimmed)
+		if _, dup := existingMap[low]; !dup {
+			existingMap[low] = trimmed
+			existingList = append(existingList, trimmed)
+		}
+	}
+	sort.Slice(existingList, func(i, j int) bool {
+		return strings.ToLower(existingList[i]) < strings.ToLower(existingList[j])
+	})
+
+	var out []string
+	seen := make(map[string]bool)
+	add := func(name string) {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return
+		}
+		low := strings.ToLower(trimmed)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, trimmed)
+	}
+
+	if includeCurrentControlSet {
+		add("CurrentControlSet")
+	}
+	for _, n := range selectNums {
+		if n == 0 {
+			continue
+		}
+		canon := fmt.Sprintf("ControlSet%03d", n)
+		if orig, ok := existingMap[strings.ToLower(canon)]; ok {
+			add(orig)
+		} else {
+			add(canon)
+		}
+	}
+	for _, cs := range existingList {
+		add(cs)
+	}
+	return out
+}
+
+// ContainsFilterFold reports whether list contains filterName (case-insensitive, whitespace-trimmed).
+func ContainsFilterFold(list []string, filterName string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), filterName) {
+			return true
+		}
+	}
+	return false
+}
+
+// ControlSetAuditSnapshot captures post-cleanup registry readback state for one ControlSet
+// so uninstall/uninject can perform fail-closed verification before unloading offline hives.
+type ControlSetAuditSnapshot struct {
+	ControlSet          string
+	ClassUpperFilters   []string
+	DriverServiceExists bool
+	UserServiceExists   bool
+	VolumeUpperFilters  map[string][]string // Enum\STORAGE\Volume\<instance> -> UpperFilters values
+}
+
+// VerifyControlSetsClean validates post-cleanup snapshots across all scrubbed ControlSets and
+// returns the exact surviving registry key paths (prefixed with rootLabel, e.g. `HKLM\AN_OFFLINE_SYS`
+// or `HKLM\SYSTEM`) for any residual Anertia entry. An empty slice confirms clean removal.
+func VerifyControlSetsClean(rootLabel string, snapshots []ControlSetAuditSnapshot) []string {
+	var residuals []string
+	for _, snap := range snapshots {
+		csPrefix := rootLabel + `\` + snap.ControlSet
+		if ContainsFilterFold(snap.ClassUpperFilters, DriverService) {
+			residuals = append(residuals, csPrefix+`\Control\Class\`+VolumeClassGUID+`\UpperFilters`)
+		}
+		if snap.DriverServiceExists {
+			residuals = append(residuals, csPrefix+`\Services\`+DriverService)
+		}
+		if snap.UserServiceExists {
+			residuals = append(residuals, csPrefix+`\Services\`+UserService)
+		}
+		if len(snap.VolumeUpperFilters) > 0 {
+			vols := make([]string, 0, len(snap.VolumeUpperFilters))
+			for v := range snap.VolumeUpperFilters {
+				vols = append(vols, v)
+			}
+			sort.Strings(vols)
+			for _, vol := range vols {
+				if ContainsFilterFold(snap.VolumeUpperFilters[vol], DriverService) {
+					residuals = append(residuals, csPrefix+`\Enum\STORAGE\Volume\`+vol+`\UpperFilters`)
+				}
+			}
+		}
+	}
+	return residuals
 }

@@ -1132,16 +1132,22 @@ static int token_is_fp_or_simd(const char *tok, int is_arm64, int tok_idx) {
 
     /* Exact forbidden mnemonics (x86 FP/SSE/AVX + ARM64 FP/NEON) checked on opcode token */
     if (tok_idx == 0) {
+        /* Exact match for NEON "ext" so ARM64 scalar integer "extr" is never flagged */
+        if (strcmp(tok, "ext") == 0) {
+            return 1;
+        }
         static const char *const k_bad_prefix[] = {
             "fadd", "fsub", "fmul", "fdiv", "fmov", "fcmp", "fcvt", "fmadd", "fmsub",
             "fnmadd", "fnmsub", "fsqrt", "fabs", "fneg", "fmin", "fmax", "scvtf", "ucvtf",
             "movss", "movsd", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
             "addss", "addsd", "subss", "subsd", "mulss", "mulsd", "divss", "divsd",
             "cvtsi2", "cvtsd2", "cvtss2", "cvttsd", "cvttss", "ucomis", "comis",
-            "pxor", "por", "pand", "padd", "psub", "pmul", "pshuf", "punpck",
+            "pxor", "por", "pand", "padd", "psub", "pmul", "pshuf", "punpck", "pcmpeq",
+            "xorps", "xorpd",
             "vmov", "vadd", "vsub", "vmul", "vdiv", "vpxor", "vzeroupper",
             "fld", "fst", "fstp", "fild", "fist", "fxch", "fucom",
-            "fcsel", "dup", "ext", "tbl", "zip1", "zip2", "uzp1", "uzp2", "ld1", "st1",
+            "fcsel", "movi", "dup", "tbl", "zip1", "zip2", "uzp1", "uzp2",
+            "ld1", "ld2", "ld3", "ld4", "st1", "st2", "st3", "st4",
             NULL
         };
         for (int i = 0; k_bad_prefix[i] != NULL; ++i) {
@@ -1247,13 +1253,15 @@ static int audit_object_disasm(const char *objdump_bin, const char *obj_path) {
         int tok_idx = 0;
         while (*p) {
             while (*p && (*p == ' ' || *p == '\t' || *p == ',' || *p == '[' || *p == ']' ||
-                          *p == '(' || *p == ')' || *p == '\r' || *p == '\n' || *p == '%')) {
+                          *p == '{' || *p == '}' || *p == '(' || *p == ')' ||
+                          *p == '\r' || *p == '\n' || *p == '%')) {
                 p++;
             }
             if (!*p) break;
             char *start = p;
             while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != '[' && *p != ']' &&
-                   *p != '(' && *p != ')' && *p != '\r' && *p != '\n') {
+                   *p != '{' && *p != '}' && *p != '(' && *p != ')' &&
+                   *p != '\r' && *p != '\n') {
                 p++;
             }
             char saved = *p;
@@ -1302,8 +1310,93 @@ static ML_TEST_NOINLINE void test_ml11_zero_fp_simd_disassembly(void) {
         printf("  [AUDIT] build/mac_obj_arm64/ml_cache.obj (Win ARM64): %d instructions, 0 FP/NEON\n", n);
         audited++;
     }
-    assert(audited >= 1);
+    assert(audited >= 2);
     printf("[PASS] T-ML11: Zero FP/SSE/AVX/NEON disassembly audit passed across %d compiled ml_cache object(s)\n", audited);
+}
+
+/* ==================== T-ML12 (K-08 / U-02 / K-02): Async Populate Partial-Hit, Trace Parent io_blocks & Range Clamp ==================== */
+
+static ML_TEST_NOINLINE void test_ml12_async_populate_partial_hit_and_trace_io_blocks(void) {
+    const ic_u64 vol_size = 8ULL * 1024ULL * 1024ULL;
+    ML_MOCK_DISK *disk = mock_disk_create(vol_size);
+    IC_DISK_OPS ops = make_mock_ops(disk);
+    IC_CONFIG cfg = make_test_cfg(vol_size, 128u, 0u);
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+
+    ic_u8 *buf128k = (ic_u8 *)malloc(128u * 1024u);
+    IC_ML_TRACE_EVENT *ev = (IC_ML_TRACE_EVENT *)malloc(sizeof(IC_ML_TRACE_EVENT) * 128u);
+    assert(buf128k != NULL && ev != NULL);
+
+    /* (a) K-08: ic_cache_populate_clean partial-hit MUST promote T1 -> T2, bump read_partial_hits & push PARTIAL_HIT trace */
+    const ic_u64 bidx = 5ULL;
+    const ic_u64 off0 = bidx * IC_BLOCK_SIZE;
+    const ic_u64 off1 = off0 + 4096ULL;
+    memcpy(buf128k, disk->mem + off0, 8192u);
+
+    ic_cache_populate_clean(c, off0, buf128k, 4096u);
+    IC_STATS st1;
+    ic_cache_get_stats(c, &st1);
+    assert(st1.t1_blocks == 1u && st1.t2_blocks == 0u && st1.read_partial_hits == 0u);
+    ic_u32 n1 = ic_cache_read_ml_trace(c, ev, 128u, NULL);
+    assert(n1 == 1u);
+    assert(ev[0].block_idx == bidx);
+    assert(ev[0].sectors == 8u); /* 4 KiB -> 8 sectors -> io_blocks == 1 */
+    assert((ev[0].flags & (IC_ML_EVT_READ | IC_ML_EVT_MISS)) == (IC_ML_EVT_READ | IC_ML_EVT_MISS));
+
+    /* Second 4 KiB slice into the SAME block -> partial hit! */
+    ic_cache_populate_clean(c, off1, buf128k + 4096u, 4096u);
+    IC_STATS st2;
+    ic_cache_get_stats(c, &st2);
+    assert(st2.t1_blocks == 0u && st2.t2_blocks == 1u && st2.read_partial_hits == 1u);
+    ic_u32 n2 = ic_cache_read_ml_trace(c, ev, 128u, NULL);
+    assert(n2 == 1u);
+    assert(ev[0].block_idx == bidx);
+    assert((ev[0].flags & (IC_ML_EVT_READ | IC_ML_EVT_PARTIAL_HIT)) == (IC_ML_EVT_READ | IC_ML_EVT_PARTIAL_HIT));
+
+    /* (b) K-08 / U-02: Parent request io_blocks preserved in IC_ML_TRACE_EVENT.sectors! */
+    /* 64 KiB read (4 blocks = 128 sectors) */
+    assert(ic_cache_read(c, 32ULL * IC_BLOCK_SIZE, buf128k, 64u * 1024u) == IC_OK);
+    ic_u32 n3 = ic_cache_read_ml_trace(c, ev, 128u, NULL);
+    assert(n3 == 4u);
+    for (ic_u32 i = 0u; i < n3; ++i) {
+        assert(ev[i].sectors == 128u);
+        assert(((ev[i].sectors + 31u) >> 5) == 4u); /* Exact userspace gbdt.go formula! */
+    }
+
+    /* 128 KiB ic_cache_populate_clean (8 blocks = 256 sectors) */
+    memcpy(buf128k, disk->mem + 64ULL * IC_BLOCK_SIZE, 128u * 1024u);
+    ic_cache_populate_clean(c, 64ULL * IC_BLOCK_SIZE, buf128k, 128u * 1024u);
+    ic_u32 n4 = ic_cache_read_ml_trace(c, ev, 128u, NULL);
+    assert(n4 == 8u);
+    for (ic_u32 i = 0u; i < n4; ++i) {
+        assert(ev[i].sectors == 256u);
+        assert(((ev[i].sectors + 31u) >> 5) == 8u);
+    }
+
+    /* 64 KiB write (4 blocks = 128 sectors) */
+    memset(buf128k, 0x5A, 64u * 1024u);
+    assert(ic_cache_write(c, 96ULL * IC_BLOCK_SIZE, buf128k, 64u * 1024u, IC_WRITE_FLAG_NONE) == IC_OK);
+    ic_u32 n5 = ic_cache_read_ml_trace(c, ev, 128u, NULL);
+    assert(n5 == 4u);
+    for (ic_u32 i = 0u; i < n5; ++i) {
+        assert((ev[i].flags & IC_ML_EVT_WRITE) != 0u);
+        assert(ev[i].sectors == 128u);
+        assert(((ev[i].sectors + 31u) >> 5) == 4u);
+    }
+
+    /* (c) K-02: ic_cache_invalidate_clean_range clamps ranges overshooting volume_bytes instead of skipping */
+    ic_u64 last_off = vol_size - IC_BLOCK_SIZE;
+    assert(ic_cache_read(c, last_off, buf128k, IC_BLOCK_SIZE) == IC_OK);
+    assert(ic_cache_is_full_hit(c, last_off, IC_BLOCK_SIZE) == 1);
+    ic_cache_invalidate_clean_range(c, last_off, IC_BLOCK_SIZE * 4u);
+    assert(ic_cache_is_full_hit(c, last_off, IC_BLOCK_SIZE) == 0);
+
+    free(ev);
+    free(buf128k);
+    ic_cache_destroy(c);
+    mock_disk_destroy(disk);
+    printf("[PASS] T-ML12: Async populate partial-hit T1->T2 + trace parent io_blocks (4/8/4 exact) + range-clamp invalidate OK\n");
 }
 
 /* ==================== Main Runner ==================== */
@@ -1321,6 +1414,7 @@ int main(void) {
     test_ml09_eviction_rescue();
     test_ml10_latency_microbenchmark();
     test_ml11_zero_fp_simd_disassembly();
-    printf("=== ALL 11 ML UNIT / ADVERSARIAL / PARITY / LATENCY / ZERO-FP TESTS PASSED ===\n");
+    test_ml12_async_populate_partial_hit_and_trace_io_blocks();
+    printf("=== ALL 12 ML UNIT / ADVERSARIAL / PARITY / LATENCY / ZERO-FP TESTS PASSED ===\n");
     return 0;
 }

@@ -100,16 +100,17 @@ type Controller struct {
 	client DriverClient
 	cfg    ControllerConfig
 
-	mu             sync.Mutex
-	markov         *MarkovPrefetcher
-	trainer        *OnlineTrainer
-	loaded         bool
-	lastTrainAt    time.Time
-	lastStatsCheck time.Time
-	mlEnabledCache bool
-	hasStatsCache  bool
-	emptyBursts    int
-	dirtyState     bool
+	mu                 sync.Mutex
+	markov             *MarkovPrefetcher
+	trainer            *OnlineTrainer
+	loaded             bool
+	lastTrainAt        time.Time
+	lastStatsCheck     time.Time
+	mlEnabledCache     bool
+	hasStatsCache      bool
+	kernelModelVersion uint32
+	emptyBursts        int
+	dirtyState         bool
 }
 
 // NewController constructs a new ML Controller for a single active HDD volume.
@@ -166,7 +167,8 @@ func (c *Controller) Step(now time.Time) time.Duration {
 	}
 
 	// Check kernel ml_enabled state periodically (every 1s or whenever previously disabled)
-	// so `anertia-ctl ml-toggle --disable` immediately silences Markov prefetching & model pushes!
+	// so `anertia-ctl ml-toggle --disable` immediately silences Markov prefetching & model pushes
+	// and `--reset-default` clears the persisted user-mode GBDT baseline!
 	if !c.hasStatsCache || !c.mlEnabledCache || now.Sub(c.lastStatsCheck) >= time.Second {
 		prevKnown := c.hasStatsCache
 		prevEnabled := c.mlEnabledCache
@@ -178,11 +180,30 @@ func (c *Controller) Step(now time.Time) time.Duration {
 		c.mlEnabledCache = st.MLEnabled != 0
 		c.hasStatsCache = true
 		c.lastStatsCheck = now
+
+		if st.ModelVersion == 0 {
+			if c.kernelModelVersion > 0 {
+				// Kernel model version transitioned from >0 to 0 -> external `--reset-default`.
+				c.kernelModelVersion = 0
+				c.mu.Lock()
+				if c.trainer.CurrentModel() != nil {
+					c.trainer.ClearCurrentModel()
+					c.dirtyState = true
+					c.cfg.Logger("Detected kernel ML model reset-default (vol #%d); cleared persisted GBDT baseline", c.cfg.VolumeID)
+				}
+				c.mu.Unlock()
+			}
+		} else {
+			c.kernelModelVersion = st.ModelVersion
+		}
+
 		if prevKnown && !prevEnabled && c.mlEnabledCache {
-			// Clean 0 -> 1 A/B transition: drain & discard stale trace events accumulated while
-			// ML was disabled so disabled-mode traffic does not flood Markov or skew GBDT.
-			_, _, _ = c.client.ReadMLTrace(c.cfg.VolumeID, c.cfg.MaxDrainBatch)
-			c.markov.ResetCooldown()
+			// Clean 0 -> 1 A/B transition: drain full ring (4096) & discard stale trace events
+			// accumulated while ML was disabled, reset transient Markov state, and push any
+			// persisted/pending GBDT model that wasn't uploaded while ML was disabled.
+			_, _, _ = c.client.ReadMLTrace(c.cfg.VolumeID, ioctl.MLTraceRingCapacity)
+			c.markov.ResetTransientState()
+			c.syncPendingModelToKernel()
 			return c.cfg.BurstDrainPeriod
 		}
 	}
@@ -191,6 +212,9 @@ func (c *Controller) Step(now time.Time) time.Duration {
 		// Pure ARC A/B mode: do NOT issue prefetches or push models.
 		return c.cfg.DisabledPeriod
 	}
+
+	// Retry/sync any persisted or newly trained GBDT model not yet active in kernel.
+	c.syncPendingModelToKernel()
 
 	_, events, err := c.client.ReadMLTrace(c.cfg.VolumeID, c.cfg.MaxDrainBatch)
 	if err != nil {
@@ -225,6 +249,26 @@ func (c *Controller) Step(now time.Time) time.Duration {
 	return c.cfg.IdleDrainPeriod
 }
 
+func (c *Controller) syncPendingModelToKernel() {
+	c.mu.Lock()
+	m := c.trainer.CurrentModel()
+	c.mu.Unlock()
+	if m == nil || c.kernelModelVersion >= m.Version {
+		return
+	}
+	req := ioctl.MLSetModelRequest{
+		VolumeID: c.cfg.VolumeID,
+		SetMask:  ioctl.MLSetModel, // never override user's ml_enabled toggle
+		Model:    *m,
+	}
+	if err := c.client.SetMLModel(req); err != nil {
+		c.cfg.Logger("ML GBDT sync push note (vol #%d, v%d): %v", c.cfg.VolumeID, m.Version, err)
+		return
+	}
+	c.kernelModelVersion = m.Version
+	c.cfg.Logger("Synced persisted/pending GBDT v%d to kernel (vol #%d)", m.Version, c.cfg.VolumeID)
+}
+
 func (c *Controller) loadPersistedState() {
 	if c.cfg.StorePath == "" {
 		return
@@ -253,6 +297,7 @@ func (c *Controller) loadPersistedState() {
 		c.mlEnabledCache = st.MLEnabled != 0
 		c.hasStatsCache = true
 		c.lastStatsCheck = time.Now()
+		c.kernelModelVersion = st.ModelVersion
 	}
 
 	if model != nil && c.mlEnabledCache {
@@ -264,6 +309,7 @@ func (c *Controller) loadPersistedState() {
 		if err := c.client.SetMLModel(req); err != nil {
 			c.cfg.Logger("ML persisted GBDT push note (vol #%d): %v", c.cfg.VolumeID, err)
 		} else {
+			c.kernelModelVersion = model.Version
 			c.cfg.Logger("Loaded persisted ML state (%s): GBDT v%d active, Markov=%dB",
 				c.cfg.StorePath, model.Version, meta.MarkovByteLen)
 		}
@@ -304,6 +350,7 @@ func (c *Controller) maybeRetrainAndPush(now time.Time) {
 		c.cfg.Logger("ML GBDT hot-push failed (vol #%d, v%d): %v", c.cfg.VolumeID, res.Blob.Version, perr)
 		return
 	}
+	c.kernelModelVersion = res.Blob.Version
 	c.mu.Lock()
 	c.dirtyState = true
 	c.mu.Unlock()

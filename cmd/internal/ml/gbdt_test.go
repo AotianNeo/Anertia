@@ -1,6 +1,7 @@
 package ml
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -512,5 +513,26 @@ func TestTrainGBDTLargeHotWorkingSetBeyondShortHorizon(t *testing.T) {
 	}
 	if res.HoldoutFalseBypassPct > 0.03 {
 		t.Fatalf("false bypass %.2f%% exceeded 3%% cap", res.HoldoutFalseBypassPct*100)
+	}
+}
+
+func TestU08_GBDTLeafClampAndExtremeInt32ThresholdCalibration(t *testing.T) {
+	// Verify leaf clamp protects against extreme/NaN/Inf gradients
+	if q := quantizeLeafQ10(-1e9, 1.0, 0.25, 4.0); q != 4096 {
+		t.Fatalf("quantizeLeafQ10(+extreme) = %d, want 4096", q)
+	}
+	if q := quantizeLeafQ10(1e9, 1.0, 0.25, 4.0); q != -4096 {
+		t.Fatalf("quantizeLeafQ10(-extreme) = %d, want -4096", q)
+	}
+	if q := quantizeLeafQ10(math.NaN(), 1.0, 0.25, 4.0); q != 0 {
+		t.Fatalf("quantizeLeafQ10(NaN) = %d, want 0", q)
+	}
+
+	// Verify calibrateAdmitThreshold never overflows int32 on math.MinInt32..math.MaxInt32 scores
+	scores := []int32{math.MinInt32, math.MinInt32 + 100, -5000, 1000, math.MaxInt32}
+	labels := []uint8{0, 0, 0, 1, 1}
+	thr, tb, fb := calibrateAdmitThreshold(scores, labels)
+	if fb > maxHoldoutFalseBypassRate || tb <= 0 || thr < math.MinInt32 || thr > 0 {
+		t.Fatalf("extreme int32 calibrateAdmitThreshold returned (thr=%d, tb=%.2f, fb=%.2f)", thr, tb, fb)
 	}
 }

@@ -542,6 +542,12 @@ func (ot *OnlineTrainer) CurrentModel() *ioctl.MLModelBlob {
 	return &cp
 }
 
+// ClearCurrentModel drops the cached user-mode model baseline (e.g., after an external
+// `anertia-ctl ml-toggle --reset-default` resets kernel model_version to 0).
+func (ot *OnlineTrainer) ClearCurrentModel() {
+	ot.current = nil
+}
+
 // AppendEvents adds steady-state drained trace events to the rolling training window,
 // filtering out boot-window (MLEvtBootWindow) and non-I/O records so Windows boot bursts
 // never poison steady-state GBDT admission models.
@@ -977,6 +983,19 @@ func evalMLTree(tr *ioctl.MLTree, feats [ioctl.MLNumFeatures]int32) int32 {
 	return 0
 }
 
+func quantizeLeafQ10(sumG, sumH, lr, l2 float64) int32 {
+	leafFloat := -lr * sumG / (sumH + l2)
+	if math.IsNaN(leafFloat) || math.IsInf(leafFloat, 0) {
+		return 0
+	}
+	if leafFloat > 4.0 {
+		leafFloat = 4.0
+	} else if leafFloat < -4.0 {
+		leafFloat = -4.0
+	}
+	return int32(math.Round(leafFloat * float64(ioctl.MLFixedScale)))
+}
+
 type buildNodeTask struct {
 	nodeIdx int
 	depth   int
@@ -1071,13 +1090,7 @@ func buildHistogramTree(
 
 		if bestFeat < 0 {
 			// Leaf node: compute regularized Newton step and quantize to Q10.
-			leafFloat := -cfg.LearningRate * task.sumG / (task.sumH + cfg.L2Lambda)
-			if leafFloat > 4.0 {
-				leafFloat = 4.0
-			} else if leafFloat < -4.0 {
-				leafFloat = -4.0
-			}
-			leafQ10 := int32(math.Round(leafFloat * scaleF))
+			leafQ10 := quantizeLeafQ10(task.sumG, task.sumH, cfg.LearningRate, cfg.L2Lambda)
 			tree.Nodes[task.nodeIdx] = ioctl.MLNode{
 				ThresholdOrLeaf: leafQ10,
 				FeatureIdx:      ioctl.MLNodeLeaf,
@@ -1093,9 +1106,8 @@ func buildHistogramTree(
 		// Partition sampleIdx[task.start:task.end] in-place on binned[id*8 + bestFeat] <= bestBin.
 		mid := partitionSamples(sampleIdx[task.start:task.end], binned, bestFeat, uint8(bestBin)) + task.start
 		if mid <= task.start || mid >= task.end {
-			// Defensive guard against degenerate partition -> emit leaf.
-			leafFloat := -cfg.LearningRate * task.sumG / (task.sumH + cfg.L2Lambda)
-			leafQ10 := int32(math.Round(leafFloat * scaleF))
+			// Defensive guard against degenerate partition -> emit clamped Q10 leaf.
+			leafQ10 := quantizeLeafQ10(task.sumG, task.sumH, cfg.LearningRate, cfg.L2Lambda)
 			tree.Nodes[task.nodeIdx] = ioctl.MLNode{
 				ThresholdOrLeaf: leafQ10,
 				FeatureIdx:      ioctl.MLNodeLeaf,
@@ -1309,8 +1321,18 @@ func calibrateAdmitThreshold(scores []int32, labels []uint8) (thr int32, trueByp
 			maxS = s
 		}
 	}
+	clampI32 := func(v int64) int32 {
+		if v < math.MinInt32 {
+			return math.MinInt32
+		}
+		if v > math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int32(v)
+	}
+
 	if totalPos == 0 || totalNeg == 0 {
-		return minS - 64, 0, 0
+		return clampI32(int64(minS) - 64), 0, 0
 	}
 
 	evalAt := func(cand int32) (tbRate, fbRate, util float64) {
@@ -1339,13 +1361,14 @@ func calibrateAdmitThreshold(scores []int32, labels []uint8) (thr int32, trueByp
 		return coldScanFallbackFloorQ10, tbR, fbR
 	}
 
-	upper := maxS
-	if upper > 0 {
-		upper = 0
+	minS64 := int64(minS)
+	upper64 := int64(maxS)
+	if upper64 > 0 {
+		upper64 = 0
 	}
-	step := (upper - minS) / 64
-	if step < 16 {
-		step = 16
+	step64 := (upper64 - minS64) / 64
+	if step64 < 16 {
+		step64 = 16
 	}
 
 	type candEval struct {
@@ -1357,7 +1380,8 @@ func calibrateAdmitThreshold(scores []int32, labels []uint8) (thr int32, trueByp
 	var evals []candEval
 	bestUtil := 0.0
 
-	for cand := minS; cand <= upper; cand += step {
+	for cand64 := minS64; cand64 <= upper64; cand64 += step64 {
+		cand := clampI32(cand64)
 		tbRate, fbRate, util := evalAt(cand)
 		if fbRate > maxHoldoutFalseBypassRate {
 			continue
@@ -1373,7 +1397,7 @@ func calibrateAdmitThreshold(scores []int32, labels []uint8) (thr int32, trueByp
 	if len(evals) == 0 || bestUtil <= 0 {
 		// Fallback: admit observed traffic safely, while anchoring at -1536 if that incurs <= 3% false bypass
 		// so unseen -2048 cold sequential scans are still rejected cleanly.
-		fallback := minS - 64
+		fallback := clampI32(minS64 - 64)
 		if fallback < coldScanFallbackFloorQ10 {
 			tbR, fbR, _ := evalAt(coldScanFallbackFloorQ10)
 			if fbR <= maxHoldoutFalseBypassRate {

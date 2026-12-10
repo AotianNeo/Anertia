@@ -62,6 +62,7 @@ struct D2DContext {
     struct TextFmtEntry fmt_cache[TEXT_FMT_CACHE_CAP];
     int                 fmt_count;
     int                 fmt_next_evict;
+    int                 com_inited;
 };
 
 static D2D1_COLOR_F color_from_rgb(uint32_t rgb, float alpha) {
@@ -149,7 +150,7 @@ static HRESULT create_rt_resources(struct D2DContext *ctx) {
 }
 
 static int ensure_dib_buffer(struct D2DContext *ctx, int w, int h) {
-    if (w <= 0 || h <= 0) return 0;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return 0;
     if (ctx->mem_dc && ctx->mem_bmp && w <= ctx->cap_w && h <= ctx->cap_h) {
         return 1;
     }
@@ -166,6 +167,8 @@ static int ensure_dib_buffer(struct D2DContext *ctx, int w, int h) {
         DeleteObject(ctx->mem_bmp);
         ctx->mem_bmp = NULL;
         ctx->old_bmp = NULL;
+        ctx->cap_w = 0;
+        ctx->cap_h = 0;
     }
 
     BITMAPINFO bmi;
@@ -199,7 +202,8 @@ static IDWriteTextFormat *get_or_create_text_format(
     int                ellipsis
 ) {
     if (!ctx || !ctx->dwrite || !family_u16) return NULL;
-    if (size_px < 4.0f) size_px = 4.0f;
+    if (!(size_px >= 4.0f)) size_px = 4.0f;
+    if (size_px > 512.0f) size_px = 512.0f;
 
     int size_x10 = (int)(size_px * 10.0f + 0.5f);
     WCHAR fam[40];
@@ -288,13 +292,18 @@ static IDWriteTextFormat *get_or_create_text_format(
 extern "C" {
 
 D2DContext *d2d_create(char *err_buf, int err_buf_len) {
-    (void)CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int com_inited = (com_hr == S_OK || com_hr == S_FALSE) ? 1 : 0;
 
     struct D2DContext *ctx = (struct D2DContext *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(struct D2DContext));
     if (!ctx) {
+        if (com_inited) {
+            CoUninitialize();
+        }
         write_err(err_buf, err_buf_len, "HeapAlloc D2DContext failed", E_OUTOFMEMORY);
         return NULL;
     }
+    ctx->com_inited = com_inited;
 
     D2D1_FACTORY_OPTIONS fopts;
     fopts.debugLevel = D2D1_DEBUG_LEVEL_NONE;
@@ -367,14 +376,25 @@ void d2d_destroy(D2DContext *ctx) {
         HeapFree(GetProcessHeap(), 0, ctx->emblem_pixels);
         ctx->emblem_pixels = NULL;
     }
+    ctx->emblem_w = 0;
+    ctx->emblem_h = 0;
     if (ctx->mem_dc) {
         if (ctx->mem_bmp) {
             SelectObject(ctx->mem_dc, ctx->old_bmp);
             DeleteObject(ctx->mem_bmp);
+            ctx->mem_bmp = NULL;
+            ctx->old_bmp = NULL;
         }
         DeleteDC(ctx->mem_dc);
+        ctx->mem_dc = NULL;
     }
+    ctx->cap_w = 0;
+    ctx->cap_h = 0;
+    int should_uninit = ctx->com_inited;
     HeapFree(GetProcessHeap(), 0, ctx);
+    if (should_uninit) {
+        CoUninitialize();
+    }
 }
 
 int d2d_begin_dc(D2DContext *ctx, uintptr_t target_dc_raw, int dst_x, int dst_y, int w, int h) {
@@ -595,7 +615,9 @@ float d2d_measure_text_height(
     int             weight,
     float           max_w
 ) {
-    if (!ctx || !ctx->dwrite || !text || text_len <= 0 || max_w <= 1.0f) return size_px * 1.35f;
+    if (!(size_px >= 4.0f)) size_px = 4.0f;
+    if (size_px > 512.0f) size_px = 512.0f;
+    if (!ctx || !ctx->dwrite || !text || text_len <= 0 || !(max_w > 1.0f)) return size_px * 1.35f;
     IDWriteTextFormat *fmt = get_or_create_text_format(ctx, family, size_px, weight, D2D_HALIGN_LEFT, D2D_VALIGN_TOP, 1, 0);
     if (!fmt) return size_px * 1.35f;
 
@@ -619,12 +641,18 @@ float d2d_measure_text_height(
 }
 
 int d2d_set_emblem_bgra(D2DContext *ctx, int w, int h, const uint8_t *bgra_premul) {
-    if (!ctx || w <= 0 || h <= 0 || !bgra_premul) return 0;
+    if (!ctx || w <= 0 || h <= 0 || w > 4096 || h > 4096 || !bgra_premul) return 0;
     size_t nbytes = (size_t)w * (size_t)h * 4;
+    if (ctx->emblem_bmp) {
+        ctx->emblem_bmp->Release();
+        ctx->emblem_bmp = NULL;
+    }
     if (ctx->emblem_pixels) {
         HeapFree(GetProcessHeap(), 0, ctx->emblem_pixels);
         ctx->emblem_pixels = NULL;
     }
+    ctx->emblem_w = 0;
+    ctx->emblem_h = 0;
     ctx->emblem_pixels = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, nbytes);
     if (!ctx->emblem_pixels) return 0;
     memcpy(ctx->emblem_pixels, bgra_premul, nbytes);

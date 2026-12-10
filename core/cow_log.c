@@ -52,9 +52,12 @@ struct _IC_COW_LOG {
     ic_u32 seg_ring_count;
     ic_u32 seg_ring_cap;
 
-    /* Coalesced tombstone batch state (avoids per-block outer<->inner HDD seek ping-pong during elevator flush) */
-    int    tomb_batch_active;
-    ic_u32 tomb_batch_count;
+    /* Coalesced tombstone batch state (decouples RAM clearing from disk commits so >248 runs never resurrect stale CoW nodes!) */
+    int               tomb_batch_active;
+    IC_COW_SEG_ENTRY *tomb_staged;
+    ic_u32            tomb_staged_count;
+    ic_u32            tomb_staged_cap;
+    int               tomb_oom_fallback;
 
     IC_COW_STATS stats;
 };
@@ -488,7 +491,10 @@ IC_COW_LOG *ic_cow_open(
     log->meta_page_buf2 = (ic_u8 *)ic_alloc_zero(IC_COW_PAGE_SIZE, IC_POOL_TAG_COW);
     log->seg_ring_cap = IC_COW_SEG_RING_CAP;
     log->seg_ring = (IC_COW_SEG_TRACK *)ic_alloc_zero(sizeof(IC_COW_SEG_TRACK) * log->seg_ring_cap, IC_POOL_TAG_COW);
-    if (!log->seg_buf || !log->io_scratch_buf || !log->meta_page_buf || !log->meta_page_buf2 || !log->seg_ring) {
+    log->tomb_staged_cap = IC_COW_MAX_SEG_ENTRIES;
+    log->tomb_staged = (IC_COW_SEG_ENTRY *)ic_alloc_zero(sizeof(IC_COW_SEG_ENTRY) * log->tomb_staged_cap, IC_POOL_TAG_COW);
+    if (!log->seg_buf || !log->io_scratch_buf || !log->meta_page_buf || !log->meta_page_buf2 ||
+        !log->seg_ring || !log->tomb_staged) {
         ic_cow_close(log, 0);
         if (out_err) *out_err = IC_ERR_NO_MEMORY;
         return NULL;
@@ -575,13 +581,14 @@ IC_COW_LOG *ic_cow_open(
 void ic_cow_close(IC_COW_LOG *log, int destage_before_close) {
     if (!log) return;
     if (destage_before_close) {
-        if (log->tomb_batch_active) {
+        if (log->tomb_batch_active || log->tomb_staged_count > 0u || log->tomb_oom_fallback) {
             ic_cow_invalidate_end_batch(log);
         }
         (void)ic_cow_destage(log, 1, 0);
     } else {
         log->tomb_batch_active = 0;
-        log->tomb_batch_count = 0;
+        log->tomb_staged_count = 0u;
+        log->tomb_oom_fallback = 0;
     }
     cow_clear_all_nodes(log);
     ic_free(log->seg_buf, IC_POOL_TAG_COW);
@@ -589,12 +596,13 @@ void ic_cow_close(IC_COW_LOG *log, int destage_before_close) {
     ic_free(log->meta_page_buf, IC_POOL_TAG_COW);
     ic_free(log->meta_page_buf2, IC_POOL_TAG_COW);
     ic_free(log->seg_ring, IC_POOL_TAG_COW);
+    ic_free(log->tomb_staged, IC_POOL_TAG_COW);
     ic_free(log, IC_POOL_TAG_COW);
 }
 
-int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
-    if (!log || len == 0) return 0;
-    ic_u64 end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
+int ic_cow_overlaps_range64(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u64 len) {
+    if (!log || len == 0ULL) return 0;
+    ic_u64 end = (byte_offset > (~0ULL) - len) ? (~0ULL) : (byte_offset + len);
     for (ic_u32 i = 0; i < log->extent_count; ++i) {
         ic_u64 es = log->extents[i].start_byte_offset;
         ic_u64 ee = es + log->extents[i].length_bytes;
@@ -603,6 +611,10 @@ int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len
         }
     }
     return 0;
+}
+
+int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
+    return ic_cow_overlaps_range64(log, byte_offset, (ic_u64)len);
 }
 
 int ic_cow_has_active_range(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
@@ -681,7 +693,7 @@ static IC_RESULT cow_ensure_ring_space(IC_COW_LOG *log, ic_u32 total_seg_bytes, 
 
 IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices, ic_u32 slice_count) {
     if (!log || !slices || slice_count == 0) return IC_ERR_INVALID_ARG;
-    if (log->tomb_batch_active) {
+    if (log->tomb_batch_active || log->tomb_staged_count > 0u || log->tomb_oom_fallback) {
         ic_cow_invalidate_end_batch(log);
     }
 
@@ -813,15 +825,57 @@ IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask,
     return IC_OK;
 }
 
-/* Flush staged 4 KiB tombstone header (stored in log->meta_page_buf2) sequentially to the CoW ring */
-static IC_RESULT cow_commit_staged_tombstone(IC_COW_LOG *log, ic_u32 entry_count) {
-    if (entry_count == 0) return IC_OK;
+/* Stage a coalesced tombstone run purely in RAM (ZERO disk I/O / ZERO destage mid-batch!) */
+static void cow_stage_tombstone_run(IC_COW_LOG *log, ic_u64 off, ic_u32 len) {
+    if (len == 0u || log->tomb_oom_fallback) return;
+
+    if (log->tomb_staged_count > 0u) {
+        IC_COW_SEG_ENTRY *prev = &log->tomb_staged[log->tomb_staged_count - 1u];
+        if (prev->target_byte_offset + (ic_u64)prev->length_bytes == off &&
+            prev->length_bytes <= (0x40000000u - len)) {
+            prev->length_bytes += len;
+            return;
+        }
+    }
+
+    if (log->tomb_staged_count >= log->tomb_staged_cap) {
+        ic_u32 new_cap = (log->tomb_staged_cap > 0u) ? (log->tomb_staged_cap * 2u) : IC_COW_MAX_SEG_ENTRIES;
+        if (new_cap < log->tomb_staged_cap || new_cap > (1u << 20)) {
+            log->tomb_oom_fallback = 1;
+            return;
+        }
+        IC_COW_SEG_ENTRY *nb = (IC_COW_SEG_ENTRY *)ic_alloc_uninit(
+            (ic_u64)new_cap * (ic_u64)sizeof(IC_COW_SEG_ENTRY), IC_POOL_TAG_COW);
+        if (!nb) {
+            /* Extreme OOM fallback: finish clearing ALL RAM nodes first, then destage/checkpoint at flush! */
+            log->tomb_oom_fallback = 1;
+            return;
+        }
+        if (log->tomb_staged != NULL && log->tomb_staged_count > 0u) {
+            memcpy(nb, log->tomb_staged, (size_t)log->tomb_staged_count * sizeof(IC_COW_SEG_ENTRY));
+        }
+        ic_free(log->tomb_staged, IC_POOL_TAG_COW);
+        log->tomb_staged = nb;
+        log->tomb_staged_cap = new_cap;
+    }
+
+    IC_COW_SEG_ENTRY *dst = &log->tomb_staged[log->tomb_staged_count++];
+    dst->target_byte_offset = off;
+    dst->length_bytes = len;
+    dst->payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
+}
+
+/* Commit one <=248-entry 4 KiB tombstone header (stored in log->meta_page_buf2) sequentially to the CoW ring */
+static IC_RESULT cow_commit_staged_tombstone(IC_COW_LOG *log, ic_u32 entry_count, int *out_checkpointed_all) {
+    if (out_checkpointed_all) *out_checkpointed_all = 0;
+    if (entry_count == 0u) return IC_OK;
 
     int checkpointed_all = 0;
     IC_RESULT sr = cow_ensure_ring_space(log, IC_COW_PAGE_SIZE, &checkpointed_all);
     if (sr != IC_OK) return sr;
     if (checkpointed_all) {
         /* Full destage + superblock checkpoint already retired all older segments from the ring! */
+        if (out_checkpointed_all) *out_checkpointed_all = 1;
         return IC_OK;
     }
 
@@ -853,34 +907,68 @@ static IC_RESULT cow_commit_staged_tombstone(IC_COW_LOG *log, ic_u32 entry_count
     return IC_OK;
 }
 
+/* Flush ALL staged tombstones in <=248-entry chunks AFTER all invalidated CoW RAM nodes have been cleared! */
+static void cow_flush_staged_tombstones(IC_COW_LOG *log) {
+    ic_u32 total = log->tomb_staged_count;
+    int oom = log->tomb_oom_fallback;
+    log->tomb_staged_count = 0u;
+    log->tomb_oom_fallback = 0;
+    log->tomb_batch_active = 0;
+
+    if (oom) {
+        /* Every invalidated sector has already been cleared from log->buckets -> safe full destage + checkpoint! */
+        (void)ic_cow_destage(log, 1, 0);
+        return;
+    }
+    if (total == 0u) return;
+
+    ic_u32 idx = 0u;
+    while (idx < total) {
+        ic_u32 batch = total - idx;
+        if (batch > IC_COW_MAX_SEG_ENTRIES) batch = IC_COW_MAX_SEG_ENTRIES;
+
+        memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
+        IC_COW_SEG_HEADER *tomb = (IC_COW_SEG_HEADER *)log->meta_page_buf2;
+        memcpy(tomb->entries, log->tomb_staged + idx, (size_t)batch * sizeof(IC_COW_SEG_ENTRY));
+
+        int checkpointed_all = 0;
+        IC_RESULT r = cow_commit_staged_tombstone(log, batch, &checkpointed_all);
+        if (r != IC_OK || checkpointed_all) {
+            break;
+        }
+        idx += batch;
+    }
+
+    /* Release oversized temporary staging growth after huge write-around bursts */
+    if (log->tomb_staged_cap > 4096u) {
+        IC_COW_SEG_ENTRY *slim = (IC_COW_SEG_ENTRY *)ic_alloc_zero(
+            (ic_u64)IC_COW_MAX_SEG_ENTRIES * (ic_u64)sizeof(IC_COW_SEG_ENTRY), IC_POOL_TAG_COW);
+        if (slim != NULL) {
+            ic_free(log->tomb_staged, IC_POOL_TAG_COW);
+            log->tomb_staged = slim;
+            log->tomb_staged_cap = IC_COW_MAX_SEG_ENTRIES;
+        }
+    }
+}
+
 void ic_cow_invalidate_begin_batch(IC_COW_LOG *log) {
     if (!log) return;
     if (!log->tomb_batch_active) {
         log->tomb_batch_active = 1;
-        log->tomb_batch_count = 0;
     }
 }
 
 void ic_cow_invalidate_end_batch(IC_COW_LOG *log) {
     if (!log) return;
-    if (log->tomb_batch_count > 0) {
-        ic_u32 cnt = log->tomb_batch_count;
-        log->tomb_batch_count = 0;
-        log->tomb_batch_active = 0;
-        (void)cow_commit_staged_tombstone(log, cnt);
-    } else {
-        log->tomb_batch_active = 0;
-    }
+    cow_flush_staged_tombstones(log);
 }
 
 /*
- * P0-B.1 WAW Tombstone Invalidation:
- *   1. Clears intersecting CoW sectors from RAM FIRST so any fallback destage never resurrects old data.
- *   2. Collects coalesced byte ranges of actually-invalidated sectors into log->meta_page_buf2 and
- *      commits 4 KiB 0-payload Tombstone segment(s) + flush_disk() so crash recovery NEVER overwrites
- *      a newer direct home-LBA write with a stale CoW segment!
- *   When called between ic_cow_invalidate_begin_batch() / end_batch(), multiple ranges coalesce into
- *   a SINGLE 4 KiB outer-track tombstone write + SINGLE flush_disk() instead of per-block ping-pong.
+ * P0-B.1 / K-03 WAW Tombstone Invalidation:
+ *   1. Clears ALL intersecting CoW sectors from RAM across the entire range/batch FIRST so no
+ *      ring-full fallback ic_cow_destage() can EVER resurrect stale CoW nodes over newer home writes!
+ *   2. Collects coalesced byte ranges into log->tomb_staged (growable RAM staging array) and
+ *      commits <=248-entry 4 KiB 0-payload Tombstone segment(s) + flush_disk() AFTER RAM clearing completes.
  */
 void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     if (!log || log->active_blocks == 0 || len == 0) return;
@@ -895,8 +983,6 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
     }
     if (cur >= end) return;
 
-    IC_COW_SEG_HEADER *tomb = (IC_COW_SEG_HEADER *)log->meta_page_buf2;
-    ic_u32 tomb_count = log->tomb_batch_active ? log->tomb_batch_count : 0u;
     ic_u64 run_start = 0;
     ic_u32 run_len = 0;
 
@@ -918,7 +1004,7 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
                     cow_remove_node(log, bidx);
                 }
 
-                /* Emit coalesced tombstone sub-runs for the actually-cleared CoW sectors */
+                /* Stage coalesced tombstone sub-runs purely in RAM (never writes disk mid-loop!) */
                 ic_u32 s = sec;
                 ic_u32 s_end = sec + n;
                 while (s < s_end) {
@@ -929,28 +1015,12 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
                     ic_u64 off = (bidx << IC_BLOCK_SHIFT) + ((ic_u64)rs << IC_SECTOR_SHIFT);
                     ic_u32 bytes = rn << IC_SECTOR_SHIFT;
 
-                    if (run_len > 0 && run_start + (ic_u64)run_len == off &&
+                    if (run_len > 0u && run_start + (ic_u64)run_len == off &&
                         run_len <= (0x40000000u - bytes)) {
                         run_len += bytes;
                     } else {
-                        if (run_len > 0) {
-                            if (tomb_count > 0 &&
-                                tomb->entries[tomb_count - 1u].target_byte_offset +
-                                (ic_u64)tomb->entries[tomb_count - 1u].length_bytes == run_start &&
-                                tomb->entries[tomb_count - 1u].length_bytes <= (0x40000000u - run_len)) {
-                                tomb->entries[tomb_count - 1u].length_bytes += run_len;
-                            } else {
-                                if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
-                                tomb->entries[tomb_count].target_byte_offset = run_start;
-                                tomb->entries[tomb_count].length_bytes = run_len;
-                                tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
-                                tomb_count++;
-                                if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
-                                    log->tomb_batch_count = 0;
-                                    (void)cow_commit_staged_tombstone(log, tomb_count);
-                                    tomb_count = 0;
-                                }
-                            }
+                        if (run_len > 0u) {
+                            cow_stage_tombstone_run(log, run_start, run_len);
                         }
                         run_start = off;
                         run_len = bytes;
@@ -962,30 +1032,12 @@ void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len) {
         cur += (ic_u64)n << IC_SECTOR_SHIFT;
     }
 
-    if (run_len > 0) {
-        if (tomb_count > 0 &&
-            tomb->entries[tomb_count - 1u].target_byte_offset +
-            (ic_u64)tomb->entries[tomb_count - 1u].length_bytes == run_start &&
-            tomb->entries[tomb_count - 1u].length_bytes <= (0x40000000u - run_len)) {
-            tomb->entries[tomb_count - 1u].length_bytes += run_len;
-        } else {
-            if (tomb_count == 0) memset(log->meta_page_buf2, 0, IC_COW_PAGE_SIZE);
-            tomb->entries[tomb_count].target_byte_offset = run_start;
-            tomb->entries[tomb_count].length_bytes = run_len;
-            tomb->entries[tomb_count].payload_offset = IC_COW_ENTRY_FLAG_INVALIDATE;
-            tomb_count++;
-            if (tomb_count == IC_COW_MAX_SEG_ENTRIES) {
-                log->tomb_batch_count = 0;
-                (void)cow_commit_staged_tombstone(log, tomb_count);
-                tomb_count = 0;
-            }
-        }
+    if (run_len > 0u) {
+        cow_stage_tombstone_run(log, run_start, run_len);
     }
 
-    if (log->tomb_batch_active) {
-        log->tomb_batch_count = tomb_count;
-    } else if (tomb_count > 0) {
-        (void)cow_commit_staged_tombstone(log, tomb_count);
+    if (!log->tomb_batch_active) {
+        cow_flush_staged_tombstones(log);
     }
 }
 
@@ -1096,7 +1148,7 @@ static ic_u64 cow_node_first_log_lba(const IC_COW_BLOCK_NODE *node) {
 
 IC_RESULT ic_cow_destage(IC_COW_LOG *log, int destage_all, ic_u32 max_blocks) {
     if (!log) return IC_OK;
-    if (log->tomb_batch_count > 0) {
+    if (log->tomb_batch_active || log->tomb_staged_count > 0u || log->tomb_oom_fallback) {
         ic_cow_invalidate_end_batch(log);
     }
     if (log->active_blocks == 0 && log->head_offset == log->tail_offset) {

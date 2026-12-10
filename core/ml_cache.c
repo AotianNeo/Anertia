@@ -28,6 +28,15 @@ _Static_assert(sizeof(IC_ML_STATS) == 88, "IC_ML_STATS ABI size mismatch");
 #define IC_ML_I32_MAX_VAL        (2147483647)
 #define IC_ML_TRACE_RING_MASK    (IC_ML_TRACE_RING_CAPACITY - 1u)
 
+#if defined(_MSC_VER) && !defined(__clang__)
+/* MSVC cl.exe /kernel /O2 has no -mno-sse / -mgeneral-regs-only switch and SLP-merges
+ * adjacent scalar stores into SSE2 (xmm0) on x64 and NEON (v0/q0) on ARM64.
+ * Disable MSVC optimizer on this small pure-integer TU so dumpbin /disasm guarantees
+ * strictly 0 FP/SSE/AVX/NEON instructions on Windows WDK x64 & ARM64 builds, while
+ * Clang/GCC builds continue running at full -O2 with explicit -mno-sse / -mgeneral-regs-only. */
+#pragma optimize("", off)
+#endif
+
 struct _IC_ML_STATE {
     int               ml_enabled;
     int               model_active;
@@ -66,6 +75,8 @@ static void ml_zero_u32(void *dst, ic_u32 word_count) {
     volatile ic_u32 *p = (volatile ic_u32 *)dst;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 i = 0u; i < word_count; ++i) {
         p[i] = 0u;
@@ -73,10 +84,12 @@ static void ml_zero_u32(void *dst, ic_u32 word_count) {
 }
 
 static void ml_copy_u32(void *dst, const void *src, ic_u32 word_count) {
-    ic_u32 *d = (ic_u32 *)dst;
+    volatile ic_u32 *d = (volatile ic_u32 *)dst;
     const ic_u32 *s = (const ic_u32 *)src;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 i = 0u; i < word_count; ++i) {
         d[i] = s[i];
@@ -147,10 +160,12 @@ void ic_ml_sketch_reset(IC_ML_SKETCH *sk) {
 
 static void ml_sketch_halve(IC_ML_SKETCH *sk) {
     /* Pure scalar 64-bit SWAR halving: shifts all 16 4-bit nibbles right by 1 in one register op */
-    ic_u64 *words = (ic_u64 *)sk->counters;
+    ic_u64 *words = sk->counters_u64;
     const ic_u32 nwords = IC_ML_SKETCH_BYTES / 8u;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 i = 0u; i < nwords; ++i) {
         words[i] = (words[i] >> 1) & 0x7777777777777777ULL;
@@ -162,7 +177,7 @@ static void ml_sketch_inc_nibble(ic_u8 *row, ic_u32 slot) {
     ic_u32 byte_idx = slot >> 1;
     ic_u32 shift = (slot & 1u) << 2;
     ic_u8 b = row[byte_idx];
-    ic_u8 val = (ic_u8)((b >> shift) & 0x0Fu);
+    ic_u8 val = (ic_u8)(((ic_u32)b >> shift) & 0x0Fu);
     if (val < 15u) {
         val++;
         b = (ic_u8)(((ic_u32)b & (0xFFu ^ (0x0Fu << shift))) | ((ic_u32)val << shift));
@@ -173,7 +188,7 @@ static void ml_sketch_inc_nibble(ic_u8 *row, ic_u32 slot) {
 static ic_u8 ml_sketch_get_nibble(const ic_u8 *row, ic_u32 slot) {
     ic_u32 byte_idx = slot >> 1;
     ic_u32 shift = (slot & 1u) << 2;
-    return (ic_u8)((row[byte_idx] >> shift) & 0x0Fu);
+    return (ic_u8)(((ic_u32)row[byte_idx] >> shift) & 0x0Fu);
 }
 
 void ic_ml_sketch_increment(IC_ML_SKETCH *sk, ic_u64 block_idx) {
@@ -230,7 +245,7 @@ IC_RESULT ic_ml_validate_model(const IC_ML_MODEL_BLOB *blob) {
     }
 
     /* Validate every active tree: bounds, acyclicity (child > parent), feature_idx < 8, depth <= 4 */
-    ic_u8 depth[IC_ML_MAX_NODES_PER_TREE];
+    volatile ic_u8 depth[IC_ML_MAX_NODES_PER_TREE];
     for (ic_u32 t = 0u; t < blob->tree_count; ++t) {
         const IC_ML_TREE *tr = &blob->trees[t];
         ic_u32 nc = tr->node_count;
@@ -239,6 +254,8 @@ IC_RESULT ic_ml_validate_model(const IC_ML_MODEL_BLOB *blob) {
         }
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
         for (ic_u32 i = 0u; i < IC_ML_MAX_NODES_PER_TREE; ++i) {
             depth[i] = 0xFFu;
@@ -419,6 +436,8 @@ ic_i32 ic_ml_score(const IC_ML_MODEL_BLOB *model, const ic_i32 features[IC_ML_NU
     ic_i64 acc = (ic_i64)model->base_score;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 t = 0u; t < ntrees; ++t) {
         const IC_ML_TREE *tr = &model->trees[t];
@@ -428,6 +447,8 @@ ic_i32 ic_ml_score(const IC_ML_MODEL_BLOB *model, const ic_i32 features[IC_ML_NU
         ic_u32 idx = 0u;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
         for (ic_u32 step = 0u; step <= IC_ML_MAX_TREE_DEPTH; ++step) {
             const IC_ML_NODE *nd = &tr->nodes[idx];
@@ -604,6 +625,8 @@ ic_u32 ic_ml_track_lba_delta_log2(IC_ML_STATE *ml, ic_u64 block_idx, int commit_
 
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 i = 0u; i < IC_ML_STREAM_TRACKER_SLOTS; ++i) {
         if (ml->stream_seq[i] != 0ULL) {
@@ -875,6 +898,8 @@ ic_u32 ic_ml_trace_drain(
 
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
 #endif
     for (ic_u32 i = 0u; i < take; ++i) {
         const IC_ML_TRACE_EVENT *src = &ml->ring[(ml->ring_tail + (ic_u64)i) & (ic_u64)IC_ML_TRACE_RING_MASK];
@@ -910,3 +935,7 @@ void ic_ml_get_stats(const IC_ML_STATE *ml, IC_ML_STATS *out_stats) {
     out_stats->prefetch_hits       = ml->stats.prefetch_hits;
     out_stats->total_inferences    = ml->stats.total_inferences;
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)
+#endif

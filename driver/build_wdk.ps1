@@ -244,12 +244,96 @@ foreach ($d in $crtIncDirs)    { $cflags += "/I$d" }
 $cflags += "/I$vcInc"
 
 $objs = @()
+$dumpbinExe = Join-Path (Split-Path $clExe) "dumpbin.exe"
+if (-not (Test-Path $dumpbinExe)) {
+    $dumpbinExe = Join-Path (Split-Path $linkExe) "dumpbin.exe"
+}
+if (-not (Test-Path $dumpbinExe)) {
+    throw "dumpbin.exe not found next to cl.exe/link.exe; required for ml_cache.obj zero-FP/SIMD gate."
+}
+
+function Assert-ZeroFpSimdInObj {
+    param(
+        [string]$DumpbinPath,
+        [string]$ObjPath,
+        [string]$TargetArch
+    )
+    Write-Host "Auditing [$TargetArch] $ObjPath for 0 FP/SSE/AVX/NEON instructions via dumpbin /disasm ..."
+    $lines = & $DumpbinPath /nologo /disasm $ObjPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "dumpbin.exe /disasm failed on $ObjPath (exit $LASTEXITCODE)"
+    }
+    $insnCount = 0
+    $violations = New-Object System.Collections.Generic.List[string]
+    $isArm64 = ($TargetArch -eq "arm64")
+
+    # Match genuine dumpbin instruction lines only (never symbol headers, hex addresses, or continuation bytes):
+    #   x64  : "  0000000000000000: 48 85 C9           test        rcx,rcx"
+    #   arm64: "  0000000000000000: B4000280  cbz         x0,0000000000000050"
+    $insnRegex = '^\s+[0-9A-Fa-f]{8,16}:\s+(?:(?:[0-9A-Fa-f]{2}\s+)+|[0-9A-Fa-f]{8}\s+)([A-Za-z][A-Za-z0-9_.]*)(?:\s+(.*))?$'
+    $x64BadOp = '^(?:fadd|fsub|fmul|fdiv|fild|fist|fld|fst|fstp|fxch|fucom|movss|movsd|movaps|movups|movapd|movupd|movdqa|movdqu|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd|cvts|cvtt|ucomis|comis|pxor|por|pand|padd|psub|pmul|pshuf|punpck|pcmpeq|xorps|xorpd|vmov|vadd|vsub|vmul|vdiv|vpxor|vzeroupper)'
+    $armBadOp = '^(?:fadd|fsub|fmul|fdiv|fmov|fcmp|fcvt|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fabs|fneg|fmin|fmax|fcsel|scvtf|ucvtf|movi|dup|tbl|zip1|zip2|uzp1|uzp2|ld[1-4]|st[1-4])'
+
+    foreach ($rawLine in $lines) {
+        if ($rawLine -notmatch $insnRegex) { continue }
+        $mnemonic = $Matches[1].ToLowerInvariant()
+        $operands = if ($Matches[2]) { ($Matches[2] -replace ';.*$', '').ToLowerInvariant() } else { "" }
+        $insnCount++
+
+        $bad = $false
+        if ($isArm64) {
+            if ($mnemonic -eq "ext" -or $mnemonic -match $armBadOp) {
+                $bad = $true
+            } elseif ($operands) {
+                foreach ($tok in ($operands -split '[\s,\[\]\(\)\{\}]+')) {
+                    if (-not $tok -or $tok.StartsWith('#') -or $tok.StartsWith('0x')) { continue }
+                    if ($tok -match '^(?:[qdsh]\d+|v\d+\.[0-9a-z]+)$') {
+                        $bad = $true
+                        break
+                    }
+                }
+            }
+        } else {
+            if ($mnemonic -match $x64BadOp) {
+                $bad = $true
+            } elseif ($operands) {
+                if ($operands -match '(?:^|[\s,\[\]])st\([0-7]\)') {
+                    $bad = $true
+                } else {
+                    foreach ($tok in ($operands -split '[\s,\[\]\(\)\{\}\+\-\*]+')) {
+                        if (-not $tok -or $tok.StartsWith('0x')) { continue }
+                        if ($tok -match '^(?:[xyz]mm\d+|mm[0-7])$') {
+                            $bad = $true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if ($bad) {
+            $violations.Add($rawLine.Trim())
+        }
+    }
+
+    if ($insnCount -lt 100) {
+        throw "dumpbin /disasm audit parsed only $insnCount instructions from $ObjPath (expected > 100)"
+    }
+    if ($violations.Count -gt 0) {
+        $sample = ($violations | Select-Object -First 10) -join "`n  "
+        throw "[$TargetArch] FORBIDDEN FP/SSE/AVX/NEON instruction(s) detected in $ObjPath ($($violations.Count) total):`n  $sample"
+    }
+    Write-Host "  [PASS] [$TargetArch] $ObjPath audited: $insnCount instructions, 0 FP/SSE/AVX/NEON"
+}
+
 foreach ($src in $sources) {
     $name = [System.IO.Path]::GetFileNameWithoutExtension($src)
     $obj  = Join-Path $ObjDir "$name.obj"
     Write-Host "Compiling [$Arch] $name.c ..."
     & $clExe @cflags "/Fo$obj" "/Fd$(Join-Path $ObjDir 'anertia.pdb')" $src
     if ($LASTEXITCODE -ne 0) { throw "cl.exe ($Arch) failed on $src (exit $LASTEXITCODE)" }
+    if ($name -eq "ml_cache") {
+        Assert-ZeroFpSimdInObj -DumpbinPath $dumpbinExe -ObjPath $obj -TargetArch $Arch
+    }
     $objs += $obj
 }
 

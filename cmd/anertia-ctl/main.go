@@ -342,9 +342,53 @@ func cmdMLStatus(args []string) int {
 	defer c.Close()
 
 	type volMLReport struct {
-		VolumeID uint32        `json:"volume_id"`
-		Drive    string        `json:"drive,omitempty"`
-		Stats    ioctl.MLStats `json:"stats"`
+		VolumeID         uint32        `json:"volume_id"`
+		Drive            string        `json:"drive,omitempty"`
+		DiskNumber       uint32        `json:"disk_number"`
+		PartitionNumber  uint32        `json:"partition_number"`
+		PersistedPath    string        `json:"persisted_path"`
+		PersistedPresent bool          `json:"persisted_present"`
+		PersistedBytes   int64         `json:"persisted_bytes"`
+		Stats            ioctl.MLStats `json:"stats"`
+	}
+
+	osDrive := os.Getenv("SystemDrive")
+	if osDrive == "" {
+		osDrive = "C:"
+	}
+	dataDir := tuner.DataDirForDrive(osDrive)
+
+	allVols, _ := c.ListVolumes()
+	volByID := make(map[uint32]ioctl.VolumeInfo, len(allVols))
+	for _, v := range allVols {
+		volByID[v.VolumeID] = v
+	}
+	var osVolID uint32
+	hasOSVol := false
+	if osVol, _, oerr := tuner.MatchVolumeForDrive(c, osDrive); oerr == nil && (osVol.Flags&ioctl.VolFlagCachingActive) != 0 {
+		osVolID = osVol.VolumeID
+		hasOSVol = true
+	}
+
+	makeReport := func(v ioctl.VolumeInfo, dl string, st ioctl.MLStats) volMLReport {
+		isPrimary := (hasOSVol && v.VolumeID == osVolID) || (!hasOSVol && (v.Flags&ioctl.VolFlagSystemBoot) != 0)
+		sp := ml.ModelStorePathForVolume(dataDir, v, isPrimary)
+		var sz int64
+		present := false
+		if fi, serr := os.Stat(sp); serr == nil {
+			present = true
+			sz = fi.Size()
+		}
+		return volMLReport{
+			VolumeID:         v.VolumeID,
+			Drive:            dl,
+			DiskNumber:       v.DiskNumber,
+			PartitionNumber:  v.PartitionNumber,
+			PersistedPath:    sp,
+			PersistedPresent: present,
+			PersistedBytes:   sz,
+			Stats:            st,
+		}
 	}
 
 	var reports []volMLReport
@@ -359,7 +403,7 @@ func cmdMLStatus(args []string) int {
 			fmt.Fprintf(os.Stderr, "ml-status error querying vol #%d: %v\n", vol.VolumeID, err)
 			return 1
 		}
-		reports = append(reports, volMLReport{VolumeID: vol.VolumeID, Drive: *drive, Stats: st})
+		reports = append(reports, makeReport(vol, *drive, st))
 	} else if *volFlag >= 0 {
 		vid := uint32(*volFlag)
 		st, err := c.GetMLStats(vid)
@@ -367,7 +411,12 @@ func cmdMLStatus(args []string) int {
 			fmt.Fprintf(os.Stderr, "ml-status error querying vol #%d: %v\n", vid, err)
 			return 1
 		}
-		reports = append(reports, volMLReport{VolumeID: vid, Stats: st})
+		v, ok := volByID[vid]
+		if !ok {
+			v = ioctl.VolumeInfo{VolumeID: vid}
+		}
+		dl := tuner.FindDriveForVolume(v)
+		reports = append(reports, makeReport(v, dl, st))
 	} else {
 		vols, err := c.ListVolumes()
 		if err != nil {
@@ -383,18 +432,18 @@ func cmdMLStatus(args []string) int {
 				continue
 			}
 			dl := tuner.FindDriveForVolume(v)
-			reports = append(reports, volMLReport{VolumeID: v.VolumeID, Drive: dl, Stats: st})
+			reports = append(reports, makeReport(v, dl, st))
 		}
 	}
 
-	osDrive := os.Getenv("SystemDrive")
-	if osDrive == "" {
-		osDrive = "C:"
-	}
-	storePath := filepath.Join(tuner.DataDirForDrive(osDrive), ml.ModelStoreFileName)
+	storePath := filepath.Join(dataDir, ml.ModelStoreFileName)
 	var storeSize int64
 	var storePresent bool
-	if fi, serr := os.Stat(storePath); serr == nil {
+	if len(reports) == 1 {
+		storePath = reports[0].PersistedPath
+		storePresent = reports[0].PersistedPresent
+		storeSize = reports[0].PersistedBytes
+	} else if fi, serr := os.Stat(storePath); serr == nil {
 		storePresent = true
 		storeSize = fi.Size()
 	}
@@ -412,12 +461,12 @@ func cmdMLStatus(args []string) int {
 	}
 
 	fmt.Println("=== Anertia ML Control-Plane / Integer Data-Plane Status ===")
-	if storePresent {
-		fmt.Printf("Persisted Model : %s (%s)\n", storePath, formatBytes(uint64(storeSize)))
-	} else {
-		fmt.Printf("Persisted Model : %s (not saved yet; built-in default active)\n", storePath)
-	}
 	if len(reports) == 0 {
+		if storePresent {
+			fmt.Printf("Persisted Model : %s (%s)\n", storePath, formatBytes(uint64(storeSize)))
+		} else {
+			fmt.Printf("Persisted Model : %s (not saved yet; built-in default active)\n", storePath)
+		}
 		fmt.Println("No active accelerated HDD volumes found.")
 		return 0
 	}
@@ -451,6 +500,11 @@ func cmdMLStatus(args []string) int {
 		}
 
 		fmt.Printf("\n[%s] %s\n", label, stateStr)
+		if r.PersistedPresent {
+			fmt.Printf("  Persisted Model : %s (%s)\n", r.PersistedPath, formatBytes(uint64(r.PersistedBytes)))
+		} else {
+			fmt.Printf("  Persisted Model : %s (not saved yet; built-in default active)\n", r.PersistedPath)
+		}
 		fmt.Printf("  Model           : version=%d (%s, active=%v) | effective_admit_thr=%d | circuit_breaker_lvl=%d\n",
 			st.ModelVersion, modelSrc, st.ModelActive != 0, st.EffectiveAdmitThr, st.CircuitBreakerLvl)
 		fmt.Printf("  Admission Gate  : admitted=%d, bypassed=%d (%.1f%%) | shadow_false_bypass=%d (%.2f%%)\n",
@@ -874,6 +928,12 @@ func main() {
 		}
 		fmt.Printf("Removed Anertia cleanly from %s (%s). UpperFilters now: %v\n",
 			rep.TargetRoot, rep.ControlSet, rep.UpperFiltersNow)
+		if len(rep.BCDPathsPatched) > 0 {
+			fmt.Printf("BCD Patched     : %v\n", rep.BCDPathsPatched)
+		}
+		for _, w := range rep.Warnings {
+			fmt.Printf("Note            : %s\n", w)
+		}
 
 	case "install-live":
 		fs := flag.NewFlagSet("install-live", flag.ExitOnError)
@@ -916,7 +976,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "live uninstall failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Anertia removed cleanly. UpperFilters now: %v. Reboot to finish unloading driver.\n", rep.UpperFiltersNow)
+		fmt.Printf("Anertia removed cleanly (%s). UpperFilters now: %v. Reboot to finish unloading driver.\n",
+			rep.ControlSet, rep.UpperFiltersNow)
+		if len(rep.BCDPathsPatched) > 0 {
+			fmt.Printf("BCD Patched: %v\n", rep.BCDPathsPatched)
+		}
+		for _, w := range rep.Warnings {
+			fmt.Printf("Note: %s\n", w)
+		}
 
 	default:
 		usage()

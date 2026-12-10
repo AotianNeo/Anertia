@@ -184,6 +184,8 @@ IC_RAM_BUDGET ic_compute_auto_ram_budget(ic_u64 total_physical_ram_bytes, ic_u32
 
 /* ==================== Internal Helpers ==================== */
 
+static void discard_cached_block(IC_CACHE *c, IC_BLOCK *blk);
+
 static ic_u32 hash_u64(ic_u64 x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -384,6 +386,11 @@ static ic_u32 cache_in_boot_window(const IC_CACHE *c) {
     return 0u;
 }
 
+/* Report parent-request sector count in trace so userspace GBDT (ev.Sectors + 31) >> 5 matches kernel io_blocks */
+static ic_u32 ml_trace_sectors(ic_u32 io_blocks, ic_u32 sec_cnt) {
+    return (io_blocks > 1u) ? (io_blocks << (IC_BLOCK_SHIFT - IC_SECTOR_SHIFT)) : sec_cnt;
+}
+
 static void cache_ml_on_read_hit(IC_CACHE *c, IC_BLOCK *blk, ic_u32 io_blocks, ic_u32 sec_cnt, int is_partial) {
     if (!c->ml) return;
     if ((blk->reserved & IC_BLK_FLAG_PREFETCHED) != 0u) {
@@ -408,7 +415,7 @@ static void cache_ml_on_read_hit(IC_CACHE *c, IC_BLOCK *blk, ic_u32 io_blocks, i
     ic_ml_trace_push(
         c->ml,
         blk->block_idx,
-        sec_cnt,
+        ml_trace_sectors(io_blocks, sec_cnt),
         ev_flags,
         reuse_ops,
         ic_ml_compute_zone_pct(blk->block_idx, cache_total_blocks(c)),
@@ -441,7 +448,7 @@ static void cache_ml_on_write_access(IC_CACHE *c, IC_BLOCK *blk, ic_u64 bidx, ic
     ic_ml_trace_push(
         c->ml,
         bidx,
-        sec_cnt,
+        ml_trace_sectors(io_blocks, sec_cnt),
         ev_flags,
         reuse_ops,
         ic_ml_compute_zone_pct(bidx, cache_total_blocks(c)),
@@ -511,11 +518,12 @@ static int cache_ml_eval_read_miss(
     ic_u32 fill_pct = cache_fill_pct(c);
     ic_u32 in_boot = cache_in_boot_window(c);
 
+    ic_u32 trace_secs = ml_trace_sectors(io_blocks, sec_cnt);
     if (!ic_ml_is_enabled(c->ml)) {
         ic_ml_sketch_increment(ic_ml_get_sketch(c->ml), bidx);
         ic_u16 ev_flags = (ic_u16)(IC_ML_EVT_READ | IC_ML_EVT_MISS);
         if (in_boot) ev_flags |= IC_ML_EVT_BOOT_WINDOW;
-        ic_ml_trace_push(c->ml, bidx, sec_cnt, ev_flags, reuse_ops, zone_pct, fill_pct);
+        ic_ml_trace_push(c->ml, bidx, trace_secs, ev_flags, reuse_ops, zone_pct, fill_pct);
         return 1;
     }
 
@@ -541,14 +549,14 @@ static int cache_ml_eval_read_miss(
         /* Shadow track bypassed block in B1 so re-accesses count as shadow_false_bypass & auto-admit! */
         ghost_add_ex(c, bidx, 0u, 1u, op);
         ev_flags |= IC_ML_EVT_BYPASS;
-        ic_ml_trace_push(c->ml, bidx, sec_cnt, ev_flags, reuse_ops, zone_pct, fill_pct);
+        ic_ml_trace_push(c->ml, bidx, trace_secs, ev_flags, reuse_ops, zone_pct, fill_pct);
         return 0;
     }
 
     if (was_shadow_bypass) {
         ev_flags |= IC_ML_EVT_SHADOW_HIT;
     }
-    ic_ml_trace_push(c->ml, bidx, sec_cnt, ev_flags, reuse_ops, zone_pct, fill_pct);
+    ic_ml_trace_push(c->ml, bidx, trace_secs, ev_flags, reuse_ops, zone_pct, fill_pct);
     return 1;
 }
 
@@ -1503,6 +1511,7 @@ void ic_cache_populate_clean(IC_CACHE *c, ic_u64 byte_offset, const void *buf, i
         ic_u32 eligible_mask = wmask & ~cow_mask;
         if (eligible_mask != 0u) {
             IC_BLOCK *blk = block_hash_find(c, bidx);
+            int was_existing = (blk != NULL) ? 1 : 0;
             ic_u64 op_seq = ic_ml_total_ops(c->ml);
             ic_u32 dlog2 = 31u;
             if (blk == NULL) {
@@ -1515,6 +1524,9 @@ void ic_cache_populate_clean(IC_CACHE *c, ic_u64 byte_offset, const void *buf, i
                         blk->last_lba_delta_log2 = (ic_u8)dlog2;
                     }
                 }
+            } else {
+                arc_promote_hit(c, blk);
+                cache_ml_on_read_hit(c, blk, io_blocks, sec_cnt, 1);
             }
             if (blk != NULL) {
                 /* NEVER overwrite dirty sectors or sectors present in CoW! */
@@ -1532,8 +1544,14 @@ void ic_cache_populate_clean(IC_CACHE *c, ic_u64 byte_offset, const void *buf, i
                     }
                 }
             }
+            if (was_existing) {
+                c->stats.read_partial_hits++;
+            } else {
+                c->stats.read_misses++;
+            }
+        } else {
+            c->stats.read_misses++;
         }
-        c->stats.read_misses++;
         in += chunk;
         cur += chunk;
         rem -= chunk;
@@ -1550,10 +1568,13 @@ int ic_cache_should_bypass_write_async(const IC_CACHE *c, ic_u64 byte_offset, ic
 }
 
 void ic_cache_invalidate_clean_range(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len) {
-    if (!c || len == 0) return;
-    if (!range_within_volume(c->cfg.volume_bytes, byte_offset, len)) return;
+    if (!c || len == 0 || byte_offset >= c->cfg.volume_bytes) return;
+    ic_u64 raw_end = (byte_offset > (~0ULL) - (ic_u64)len) ? (~0ULL) : (byte_offset + (ic_u64)len);
+    if (raw_end > c->cfg.volume_bytes) raw_end = c->cfg.volume_bytes;
     ic_u64 aligned_start = byte_offset & ~((ic_u64)IC_SECTOR_SIZE - 1u);
-    ic_u64 aligned_end = (byte_offset + (ic_u64)len + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u);
+    ic_u64 aligned_end = (raw_end > (~0ULL) - (ic_u64)(IC_SECTOR_SIZE - 1u))
+                         ? c->cfg.volume_bytes
+                         : ((raw_end + (IC_SECTOR_SIZE - 1u)) & ~((ic_u64)IC_SECTOR_SIZE - 1u));
     if (aligned_end > c->cfg.volume_bytes) aligned_end = c->cfg.volume_bytes;
     if (aligned_start >= aligned_end) return;
 
@@ -1718,13 +1739,17 @@ IC_RESULT ic_cache_read(IC_CACHE *c, ic_u64 byte_offset, void *buf, ic_u32 len) 
                 if (c->cow) {
                     IC_RESULT cr = ic_cow_read_block(c->cow, bidx, fetch_mask, nb->data, &cow_filled);
                     if (cr != IC_OK) {
+                        discard_cached_block(c, nb);
                         return cr;
                     }
                 }
                 ic_u32 disk_mask = fetch_mask & ~cow_filled;
                 if (disk_mask != 0) {
                     IC_RESULT rr = read_sectors_from_disk(c, bidx, disk_mask, nb->data);
-                    if (rr != IC_OK) return rr;
+                    if (rr != IC_OK) {
+                        discard_cached_block(c, nb);
+                        return rr;
+                    }
                 }
                 nb->valid_mask = fetch_mask;
                 nb->last_access_op = op_seq;
@@ -1941,7 +1966,7 @@ IC_RESULT ic_cache_write(IC_CACHE *c, ic_u64 byte_offset, const void *buf, ic_u3
 IC_RESULT ic_cache_flush(IC_CACHE *c, int strict_barrier, int destage_cow) {
     if (!c) return IC_ERR_INVALID_ARG;
 
-    if (!strict_barrier && c->cow != NULL && !c->cfg.honor_app_flush && c->cfg.defer_write_ms > 0) {
+    if (!strict_barrier && !destage_cow && c->cow != NULL && !c->cfg.honor_app_flush && c->cfg.defer_write_ms > 0) {
         /*
          * Outer-Track Sequential CoW Fast Flush:
          *   - Commit any dirty L1 burst sequentially into the CoW ring (ic_cow_append_batch
@@ -2287,7 +2312,11 @@ IC_RESULT ic_cache_prefetch_blocks(IC_CACHE *c, const ic_u64 *block_indices, ic_
                 memcpy(nb->data, c->flush_buf + ((ic_u64)r * IC_BLOCK_SIZE), IC_BLOCK_SIZE);
                 if (c->cow) {
                     ic_u32 cow_mask = 0;
-                    (void)ic_cow_read_block(c->cow, bidx, IC_FULL_BLOCK_MASK, nb->data, &cow_mask);
+                    IC_RESULT cr = ic_cow_read_block(c->cow, bidx, IC_FULL_BLOCK_MASK, nb->data, &cow_mask);
+                    if (cr != IC_OK) {
+                        discard_cached_block(c, nb);
+                        continue;
+                    }
                 }
                 nb->valid_mask = IC_FULL_BLOCK_MASK;
                 nb->reserved |= IC_BLK_FLAG_PREFETCHED;
@@ -2340,12 +2369,15 @@ ic_u32 ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BL
             if (b != NULL && b->valid_mask != 0u && b->dirty_mask == 0u &&
                 (b->reserved & IC_BLK_FLAG_HP_VISITED) == 0u) {
                 b->reserved |= IC_BLK_FLAG_HP_VISITED;
-                if (!visitor(ctx, b->block_idx, b->valid_mask, b->data)) {
+                int vret = visitor(ctx, b->block_idx, b->valid_mask, b->data);
+                if (vret == 0) {
                     stop = 1;
                     break;
                 }
-                b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
-                count++;
+                if (vret > 0) {
+                    b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
+                    count++;
+                }
             }
         }
     }
@@ -2356,12 +2388,15 @@ ic_u32 ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BL
         if (b->valid_mask != 0u && b->dirty_mask == 0u &&
             (b->reserved & IC_BLK_FLAG_HP_VISITED) == 0u) {
             b->reserved |= IC_BLK_FLAG_HP_VISITED;
-            if (!visitor(ctx, b->block_idx, b->valid_mask, b->data)) {
+            int vret = visitor(ctx, b->block_idx, b->valid_mask, b->data);
+            if (vret == 0) {
                 stop = 1;
                 break;
             }
-            b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
-            count++;
+            if (vret > 0) {
+                b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
+                count++;
+            }
         }
         b = b->lru_next;
     }
@@ -2372,12 +2407,15 @@ ic_u32 ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BL
         if (b->valid_mask != 0u && b->dirty_mask == 0u &&
             (b->reserved & IC_BLK_FLAG_HP_VISITED) == 0u) {
             b->reserved |= IC_BLK_FLAG_HP_VISITED;
-            if (!visitor(ctx, b->block_idx, b->valid_mask, b->data)) {
+            int vret = visitor(ctx, b->block_idx, b->valid_mask, b->data);
+            if (vret == 0) {
                 stop = 1;
                 break;
             }
-            b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
-            count++;
+            if (vret > 0) {
+                b->reserved |= IC_BLK_FLAG_HOTPACK_SEALED;
+                count++;
+            }
         }
         b = b->lru_next;
     }
@@ -2417,8 +2455,21 @@ IC_RESULT ic_cache_preload_hot_block_masked(IC_CACHE *c, ic_u64 block_idx, ic_u3
     /* Overlay any L2 CoW log sectors if present so HotPack never shadows newer CoW writes! */
     if (c->cow != NULL) {
         ic_u32 cow_mask = 0;
-        (void)ic_cow_read_block(c->cow, block_idx, IC_FULL_BLOCK_MASK, blk->data, &cow_mask);
+        IC_RESULT cr = ic_cow_read_block(c->cow, block_idx, IC_FULL_BLOCK_MASK, blk->data, &cow_mask);
+        if (cr != IC_OK) {
+            ic_free(blk->data, IC_POOL_TAG_DATA);
+            ic_free(blk, IC_POOL_TAG_META);
+            return cr;
+        }
         blk->valid_mask |= cow_mask;
+    }
+
+    /* Preserve ARC L1 ∩ (B1 ∪ B2) = ∅ disjointness invariant */
+    {
+        IC_GHOST *g = ghost_find(c, block_idx);
+        if (g != NULL) {
+            ghost_remove(c, g);
+        }
     }
 
     if (c->ml) {

@@ -1,7 +1,7 @@
 ifeq ($(origin CC), default)
 CC := cc
 endif
-CFLAGS      := -std=c11 -Wall -Wextra -Wconversion -Werror -O2
+CFLAGS      := -std=c11 -Wall -Wextra -Wconversion -Wsign-conversion -Werror -O2
 CORE_CFLAGS := $(CFLAGS) -Wframe-larger-than=1024
 SANFLAGS    := -g -fsanitize=address,undefined
 
@@ -36,9 +36,10 @@ test:
 	./$(BUILD_DIR)/anertia_test
 
 test-ml:
-	@mkdir -p $(BUILD_DIR)/test_obj
+	@mkdir -p $(BUILD_DIR)/test_obj $(BUILD_DIR)/bench_obj
 	$(CC) $(CORE_CFLAGS) $(SANFLAGS) -c core/cache_core.c -o $(BUILD_DIR)/test_obj/cache_core.o
 	$(CC) $(CORE_CFLAGS) $(ML_NOFP_FLAGS) $(SANFLAGS) -c core/ml_cache.c -o $(BUILD_DIR)/test_obj/ml_cache.o
+	$(CC) $(CORE_CFLAGS) $(ML_NOFP_FLAGS) -c core/ml_cache.c -o $(BUILD_DIR)/bench_obj/ml_cache.o
 	$(CC) $(CORE_CFLAGS) $(SANFLAGS) -c core/cow_log.c    -o $(BUILD_DIR)/test_obj/cow_log.o
 	$(CC) $(CORE_CFLAGS) $(SANFLAGS) -c core/hotpack.c    -o $(BUILD_DIR)/test_obj/hotpack.o
 	$(CC) $(CFLAGS) $(SANFLAGS) -c core/tests/test_ml_cache.c -o $(BUILD_DIR)/test_obj/test_ml_cache.o

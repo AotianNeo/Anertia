@@ -345,4 +345,16 @@ func TestParseCLIOptionsAndStubPayload(t *testing.T) {
 	if ok && sz < MinEmbeddedSysSize {
 		t.Fatalf("inconsistent HasEmbeddedPayload: ok=%v sz=%d", ok, sz)
 	}
+	if !ok {
+		_, _, cleanup, rerr := ResolveOrUnpackPayload(PEMachineAMD64)
+		cleanup()
+		if rerr == nil {
+			t.Fatal("expected error when no embedded or sibling driver payload exists")
+		}
+		for _, r := range rerr.Error() {
+			if r > 127 {
+				t.Fatalf("ResolveOrUnpackPayload fallback error must be ASCII English, got %q", rerr.Error())
+			}
+		}
+	}
 }

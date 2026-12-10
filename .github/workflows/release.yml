@@ -53,8 +53,16 @@ jobs:
         run: |
           $tag = "${{ github.event.inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
-          $ver = $tag.TrimStart('v')
-          if ($ver -notmatch '^\d+\.\d+\.\d+\.\d+$') { $ver = "$ver.0" }
+          $baseVer = ($tag.TrimStart('v', 'V') -replace '[-+].*$', '')
+          $parts = @($baseVer -split '\.')
+          if ($parts.Count -lt 2 -or $parts.Count -gt 4 -or ($parts | Where-Object { $_ -notmatch '^\d+$' }).Count -gt 0) {
+              throw "Cannot derive numeric 4-part INF DriverVer from tag '$tag' (parsed '$baseVer')"
+          }
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $ver = ($parts -join '.')
+          if ($ver -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+              throw "Normalized DriverVer '$ver' from tag '$tag' is not numeric A.B.C.D"
+          }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 

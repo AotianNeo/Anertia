@@ -130,10 +130,15 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
 
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        if (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
-            IcTryResolveAndActivateSystemVolumes();
-        }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_STATE;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    if (InterlockedCompareExchange(&g_Ic.SystemDiskNumber, -1, -1) == -1) {
+        IcTryResolveAndActivateSystemVolumes();
     }
 
     switch (code) {
@@ -487,8 +492,10 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             cmd.InPtr = (PVOID)req;
             cmd.OutPtr = &resp;
             status = IcSubmitWorkerCommandSync(v, &cmd);
-            RtlCopyMemory(buf, &resp, sizeof(resp));
-            info = sizeof(resp);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(buf, &resp, sizeof(resp));
+                info = sizeof(resp);
+            }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
             break;
         }

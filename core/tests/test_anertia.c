@@ -1119,6 +1119,9 @@ typedef struct _ADV_DISK {
     ic_u64    write_ops;
     ic_u64    flush_ops;
     ic_u32    enforce_align;
+    IC_RESULT fail_read_err;
+    ic_u64    fail_read_start;
+    ic_u64    fail_read_end;
     IC_RESULT fail_write_err;
     IC_RESULT fail_flush_err;
     int       foreground_waiters;
@@ -1158,6 +1161,12 @@ static IC_RESULT adv_read(void *ctx, ic_u64 off, void *buf, ic_u32 len) {
         assert((len & (d->enforce_align - 1u)) == 0u);
     }
     if (off > d->size || (ic_u64)len > d->size - off) return IC_ERR_OUT_OF_RANGE;
+    if (d->fail_read_err != IC_OK) {
+        if (d->fail_read_end <= d->fail_read_start ||
+            (off < d->fail_read_end && off + (ic_u64)len > d->fail_read_start)) {
+            return d->fail_read_err;
+        }
+    }
     memcpy(buf, d->volatile_mem + off, len);
     d->read_ops++;
     return IC_OK;
@@ -3062,6 +3071,514 @@ static void test_tc26_hotpack_consume_finalize_and_post_seal_exclusion(void) {
     printf("[PASS] T-C26 hotpack_consume_finalize_and_post_seal_exclusion (single-use zero, REQUIRE_FIN, 5/5 post-seal excluded, >496 auto-invalidate)\n");
 }
 
+/* T-C27 (K-03): >248-run CoW tombstone spill (batched elevator flush & >=1 MiB direct write-around)
+ * MUST clear ALL invalidated RAM nodes BEFORE any cow_commit_staged_tombstone -> ic_cow_destage runs! */
+static void test_tc27_cow_gt248_tombstone_spill_no_v1_overwrite(void) {
+    /* Part A: Batched elevator_flush_dirty across 300 (>248) scattered dirty L1 blocks with nearly-full CoW ring */
+    {
+        const ic_u64 vol_size = 24ULL * 1024 * 1024;
+        const ic_u64 cow_off  = 18ULL * 1024 * 1024;
+        const ic_u64 cow_len  = 1344ULL * 1024; /* 336 pages (ring = 334 pages -> ~300 V1 + filler fills right to wrap!) */
+        IC_COW_EXTENT cow_ext = { cow_off, cow_len };
+
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL && err == IC_OK);
+
+        IC_CONFIG cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.volume_bytes   = vol_size;
+        cfg.max_blocks     = 512u;
+        cfg.target_blocks  = 512u;
+        cfg.min_blocks     = 64u;
+        cfg.defer_write_ms = 60000u;
+        cfg.dirty_high_pct = 90u;
+        cfg.dirty_low_pct  = 45u;
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        ic_cache_set_cow_log(c, cow);
+
+        const ic_u32 n_blks = 300u; /* > IC_COW_MAX_SEG_ENTRIES (248) */
+        ic_u8 v1[4096], v2[4096], filler[4096], rd[4096];
+        memset(v1, 0x11, sizeof(v1));
+        memset(v2, 0x22, sizeof(v2));
+        memset(filler, 0x77, sizeof(filler));
+
+        /* Stage 300 non-adjacent V1 4 KiB writes (stride = 2 blocks = 32 KiB so runs cannot coalesce) -> spill to CoW */
+        for (ic_u32 i = 0u; i < n_blks; ++i) {
+            ic_u64 off = (ic_u64)(10u + i * 2u) * IC_BLOCK_SIZE;
+            assert(ic_cache_write(c, off, v1, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        }
+        assert(ic_cache_flush(c, 0, 0) == IC_OK);
+
+        /* Top up CoW ring with unrelated filler slices until < 12 KiB remains before wrap/full
+         * so the first tombstone segment commit MUST invoke ic_cow_destage(log, 1, 0)! */
+        IC_COW_STATS cst;
+        ic_cow_get_stats(cow, &cst);
+        ic_u32 fill_idx = 0u;
+        while (cst.ring_size_bytes - cst.ring_used_bytes > 12288ULL && fill_idx < 64u) {
+            ic_u64 foff = (ic_u64)(800u + fill_idx) * IC_BLOCK_SIZE;
+            IC_COW_WRITE_SLICE fs = { foff, 4096u, filler };
+            assert(ic_cow_append_batch(cow, &fs, 1u) == IC_OK);
+            ic_cow_get_stats(cow, &cst);
+            fill_idx++;
+        }
+
+        /* Overwrite all 300 scattered blocks in L1 with V2, then strict home flush (destage_cow=0) */
+        for (ic_u32 i = 0u; i < n_blks; ++i) {
+            ic_u64 off = (ic_u64)(10u + i * 2u) * IC_BLOCK_SIZE;
+            assert(ic_cache_write(c, off, v2, 4096u, IC_WRITE_FLAG_NONE) == IC_OK);
+        }
+        assert(ic_cache_flush(c, 1, 0) == IC_OK);
+
+        /* Verify all 300 blocks hold V2 both live and on durable stable_mem! */
+        for (ic_u32 i = 0u; i < n_blks; ++i) {
+            ic_u64 off = (ic_u64)(10u + i * 2u) * IC_BLOCK_SIZE;
+            assert(ic_cache_read(c, off, rd, 4096u) == IC_OK);
+            assert(memcmp(rd, v2, 4096u) == 0);
+            assert(memcmp(d.stable_mem + off, v2, 4096u) == 0);
+        }
+
+        /* Simulated power-loss + CoW crash replay MUST NOT resurrect stale V1 on any of the 300 blocks! */
+        ic_cache_set_cow_log(c, NULL);
+        ic_cow_close(cow, 0);
+        ic_cache_destroy(c);
+        adv_power_loss(&d);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        for (ic_u32 i = 0u; i < n_blks; ++i) {
+            ic_u64 off = (ic_u64)(10u + i * 2u) * IC_BLOCK_SIZE;
+            assert(memcmp(d.stable_mem + off, v2, 4096u) == 0);
+        }
+        ic_cow_close(rec, 1);
+        adv_disk_destroy(&d);
+    }
+
+    /* Part B: Unbatched single direct write-around >= 1 MiB covering 260 (>248) disjoint CoW runs */
+    {
+        const ic_u64 vol_size = 24ULL * 1024 * 1024;
+        const ic_u64 cow_off  = 18ULL * 1024 * 1024;
+        const ic_u64 cow_len  = 1152ULL * 1024; /* 288 pages (ring = 286 pages) */
+        IC_COW_EXTENT cow_ext = { cow_off, cow_len };
+
+        ADV_DISK d = adv_disk_create(vol_size);
+        IC_DISK_OPS ops = adv_ops(&d);
+        IC_RESULT err = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &err);
+        assert(cow != NULL && err == IC_OK);
+
+        IC_CONFIG cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.volume_bytes       = vol_size;
+        cfg.max_blocks         = 512u;
+        cfg.target_blocks      = 512u;
+        cfg.min_blocks         = 64u;
+        cfg.defer_write_ms     = 60000u;
+        cfg.write_around_bytes = 1024u * 1024u;
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        ic_cache_set_cow_log(c, cow);
+
+        const ic_u64 base_off = 2ULL * 1024 * 1024;
+        const ic_u32 n_runs   = 260u; /* > IC_COW_MAX_SEG_ENTRIES (248) */
+        ic_u8 v1[4096], filler[4096], rd[4096];
+        memset(v1, 0x33, sizeof(v1));
+        memset(filler, 0x88, sizeof(filler));
+
+        /* Commit 260 disjoint 4 KiB V1 runs (every other 4 KiB page inside [2 MiB .. 4 MiB + 32K)) directly into CoW */
+        for (ic_u32 i = 0u; i < n_runs; ++i) {
+            IC_COW_WRITE_SLICE s = { base_off + (ic_u64)i * 8192ULL, 4096u, v1 };
+            assert(ic_cow_append_batch(cow, &s, 1u) == IC_OK);
+        }
+        IC_COW_STATS cst;
+        ic_cow_get_stats(cow, &cst);
+        ic_u32 fill_idx = 0u;
+        while (cst.ring_size_bytes - cst.ring_used_bytes > 12288ULL && fill_idx < 64u) {
+            ic_u64 foff = (ic_u64)(900u + fill_idx) * IC_BLOCK_SIZE;
+            IC_COW_WRITE_SLICE fs = { foff, 4096u, filler };
+            assert(ic_cow_append_batch(cow, &fs, 1u) == IC_OK);
+            ic_cow_get_stats(cow, &cst);
+            fill_idx++;
+        }
+
+        /* Single 2.5 MiB write-around covering all 260 disjoint V1 runs with V2 (0x44) */
+        const ic_u32 wa_len = 2560u * 1024u;
+        ic_u8 *v2_big = (ic_u8 *)malloc(wa_len);
+        assert(v2_big != NULL);
+        memset(v2_big, 0x44, wa_len);
+        assert(ic_cache_write(c, base_off, v2_big, wa_len, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(adv_flush(&d) == IC_OK);
+
+        for (ic_u32 i = 0u; i < n_runs; ++i) {
+            ic_u64 off = base_off + (ic_u64)i * 8192ULL;
+            assert(ic_cache_read(c, off, rd, 4096u) == IC_OK);
+            assert(memcmp(rd, v2_big, 4096u) == 0);
+            assert(memcmp(d.stable_mem + off, v2_big, 4096u) == 0);
+        }
+
+        ic_cache_set_cow_log(c, NULL);
+        ic_cow_close(cow, 0);
+        ic_cache_destroy(c);
+        adv_power_loss(&d);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_RECOVER_ONLY, &err);
+        assert(rec != NULL && err == IC_OK);
+        for (ic_u32 i = 0u; i < n_runs; ++i) {
+            ic_u64 off = base_off + (ic_u64)i * 8192ULL;
+            assert(memcmp(d.stable_mem + off, v2_big, 4096u) == 0);
+        }
+        ic_cow_close(rec, 1);
+        free(v2_big);
+        adv_disk_destroy(&d);
+    }
+
+    printf("[PASS] T-C27 cow_gt248_tombstone_spill_no_v1_overwrite (K-03: 300-run batched flush & 260-run write-around -> 0 stale V1)\n");
+}
+
+/* T-C28 (K-05 + K-04): HotPack save/load across 256-entry index page boundary when L1 holds blocks
+ * overlapping HotPack/CoW extents + HotPack/CoW overlap rejection + anchor_count bounds validation */
+static void test_tc28_hotpack_overlap_skip_256_boundary_and_guards(void) {
+    const ic_u64 vol_size = 32ULL * 1024 * 1024;
+    const ic_u64 hp_off   = 16ULL * 1024 * 1024; /* blocks 1024..1535 */
+    const ic_u64 hp_len   = 8ULL  * 1024 * 1024;
+    const ic_u64 cow_off  = 24ULL * 1024 * 1024; /* blocks 1536..1791 */
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT hp_ext  = { hp_off, hp_len };
+    IC_COW_EXTENT cow_ext = { cow_off, cow_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL && err == IC_OK);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes         = vol_size;
+    cfg.max_blocks           = 512u;
+    cfg.target_blocks        = 512u;
+    cfg.min_blocks           = 64u;
+    cfg.defer_write_ms       = 15000u;
+    cfg.boot_trace_window_ms = 150000u;
+
+    IC_CACHE *boot1 = ic_cache_create(&cfg, &ops);
+    assert(boot1 != NULL);
+    ic_cache_set_ml_enabled(boot1, 0); /* Ensure deterministic population of all 263 blocks */
+    ic_cache_set_cow_log(boot1, cow);
+
+    ic_u8 blk[IC_BLOCK_SIZE];
+    /* Seed 4 blocks overlapping HotPack extent FIRST in boot_trace & T2, plus 257 normal blocks
+     * (total valid = 257, crossing 256-entry 4 KiB index page boundary!). */
+    for (ic_u32 i = 0u; i < 4u; ++i) {
+        ic_u64 ov_bidx = (hp_off >> IC_BLOCK_SHIFT) + (ic_u64)i;
+        assert(ic_cache_read(boot1, ov_bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        assert(ic_cache_read(boot1, ov_bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+    }
+    for (ic_u32 i = 0u; i < 257u; ++i) {
+        ic_u64 bidx = 10ULL + (ic_u64)i;
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+    }
+
+    /* (a) K-04: HotPack extent overlapping attached CoW MUST be rejected! */
+    IC_COW_EXTENT bad_ov_ext = { cow_off, hp_len };
+    ic_u64 anchors[1] = { 0ULL };
+    IC_HOTPACK_RESULT sres;
+    assert(ic_hotpack_save(boot1, &ops, &bad_ov_ext, 1u, anchors, 1u, &sres) != IC_OK);
+
+    /* (b) K-05: Valid HotPack save skips the 4 overlapping blocks without shifting 4 KiB payload offset! */
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 1u, &sres) == IC_OK);
+    assert(sres.blocks_processed == 257u);
+    /* Overlapping blocks MUST NOT have been marked HOTPACK_SEALED; normal blocks MUST be! */
+    assert(ic_cache_block_may_be_in_hotpack(boot1, hp_off >> IC_BLOCK_SHIFT) == 0);
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 10ULL) == 1);
+    assert(ic_cache_block_may_be_in_hotpack(boot1, 266ULL) == 1);
+
+    assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, NULL, 0u) == IC_OK);
+    adv_power_loss(&d);
+
+    /* Boot #2: Load all 257 blocks cleanly (0 corrupt, 0 disk reads on subsequent accesses!) */
+    IC_CACHE *boot2 = ic_cache_create(&cfg, &ops);
+    assert(boot2 != NULL);
+    IC_HOTPACK_RESULT lres;
+    assert(ic_hotpack_load_ex(boot2, &ops, &hp_ext, 1u,
+                              IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_OK);
+    assert(lres.blocks_processed == 257u && lres.rejected_corrupt == 0u && lres.rejected_offline_modified == 0u);
+
+    ic_u64 rd_before = d.read_ops;
+    for (ic_u32 i = 0u; i < 257u; ++i) {
+        ic_u64 bidx = 10ULL + (ic_u64)i;
+        assert(ic_cache_is_full_hit(boot2, bidx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 1);
+        assert(ic_cache_read(boot2, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        assert(memcmp(blk, d.stable_mem + (bidx << IC_BLOCK_SHIFT), IC_BLOCK_SIZE) == 0);
+    }
+    assert(d.read_ops == rd_before);
+    ic_cache_destroy(boot2);
+
+    /* (c) K-05: Tampered hdr.anchor_count > IC_HOTPACK_MAX_ANCHORS (with valid CRC32C) MUST be rejected! */
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 1u, &sres) == IC_OK);
+    {
+        IC_HOTPACK_HEADER *hdr = (IC_HOTPACK_HEADER *)(d.volatile_mem + hp_off);
+        hdr->anchor_count = IC_HOTPACK_MAX_ANCHORS + 10u;
+        hdr->header_crc32c = 0u;
+        hdr->header_crc32c = ic_crc32c(hdr, IC_HOTPACK_PAGE_SIZE);
+        assert(adv_flush(&d) == IC_OK);
+
+        assert(ic_hotpack_unfinalize(&ops, vol_size, &hp_ext, 1u) == IC_ERR_CORRUPT);
+        assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, NULL, 0u) == IC_ERR_CORRUPT);
+        IC_CACHE *boot3 = ic_cache_create(&cfg, &ops);
+        assert(ic_hotpack_load_ex(boot3, &ops, &hp_ext, 1u, 0u, &lres) == IC_ERR_CORRUPT);
+        ic_cache_destroy(boot3);
+    }
+
+    ic_cache_set_cow_log(boot1, NULL);
+    ic_cow_close(cow, 1);
+    ic_cache_destroy(boot1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C28 hotpack_overlap_skip_256_boundary_and_guards (K-05/K-04: 257/257 blocks exact across 4K index boundary, overlap & anchor_count rejected)\n");
+}
+
+/* T-C29 (K-06): CoW read error on ic_cache_prefetch_blocks & ic_cache_preload_hot_block_masked MUST NOT
+ * cache stale home/HotPack data, and ic_cache_preload_hot_block_masked MUST remove stale B1/B2 ghosts! */
+static void test_tc29_cow_read_error_prefetch_preload_and_ghost_dedup(void) {
+    const ic_u64 vol_size = 16ULL * 1024 * 1024;
+    const ic_u64 cow_off  = 10ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT cow_ext = { cow_off, cow_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    /* Fill home blocks 40 & 41 with stale V1 (0xAA) */
+    memset(d.volatile_mem + (40ULL << IC_BLOCK_SHIFT), 0xAA, IC_BLOCK_SIZE * 2u);
+    memset(d.stable_mem   + (40ULL << IC_BLOCK_SHIFT), 0xAA, IC_BLOCK_SIZE * 2u);
+
+    IC_DISK_OPS ops = adv_ops(&d);
+    IC_RESULT err = IC_OK;
+    IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &err);
+    assert(cow != NULL && err == IC_OK);
+
+    ic_u8 v2[IC_BLOCK_SIZE], stale_v1[IC_BLOCK_SIZE], rd[IC_BLOCK_SIZE];
+    memset(v2, 0xBB, sizeof(v2));
+    memset(stale_v1, 0xAA, sizeof(stale_v1));
+
+    /* Commit newer V2 (0xBB) for blocks 40 and 41 into CoW while home LBA still holds V1 (0xAA) */
+    IC_COW_WRITE_SLICE slices[2] = {
+        { 40ULL << IC_BLOCK_SHIFT, IC_BLOCK_SIZE, v2 },
+        { 41ULL << IC_BLOCK_SHIFT, IC_BLOCK_SIZE, v2 }
+    };
+    assert(ic_cow_append_batch(cow, slices, 2u) == IC_OK);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes = vol_size;
+    cfg.max_blocks   = 64u;
+    cfg.target_blocks = 64u;
+    cfg.min_blocks   = 16u;
+    cfg.defer_write_ms = 15000u;
+
+    IC_CACHE *c = ic_cache_create(&cfg, &ops);
+    assert(c != NULL);
+    ic_cache_set_cow_log(c, cow);
+
+    /* Inject read fault ONLY on the CoW extent so home LBA reads succeed while ic_cow_read_block fails! */
+    d.fail_read_err   = IC_ERR_IO;
+    d.fail_read_start = cow_off;
+    d.fail_read_end   = cow_off + cow_len;
+
+    /* (a) Prefetch block 40 during CoW read error: MUST discard stale home V1 (NOT cache it!) */
+    ic_u64 pf_blk = 40ULL;
+    assert(ic_cache_prefetch_blocks(c, &pf_blk, 1u) == IC_OK);
+    assert(ic_cache_is_full_hit(c, 40ULL << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 0);
+
+    /* (b) Preload block 41 during CoW read error: MUST return IC_ERR_IO and NOT cache stale V1! */
+    assert(ic_cache_preload_hot_block_masked(c, 41ULL, IC_FULL_BLOCK_MASK, stale_v1) == IC_ERR_IO);
+    assert(ic_cache_is_full_hit(c, 41ULL << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 0);
+
+    /* Clear CoW read fault: reading blocks 40 & 41 MUST return newer CoW V2 (0xBB), zero stale V1! */
+    d.fail_read_err = IC_OK;
+    assert(ic_cache_read(c, 40ULL << IC_BLOCK_SHIFT, rd, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(rd, v2, IC_BLOCK_SIZE) == 0);
+    assert(ic_cache_read(c, 41ULL << IC_BLOCK_SHIFT, rd, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(rd, v2, IC_BLOCK_SIZE) == 0);
+
+    /* (c) Ghost removal on ic_cache_preload_hot_block_masked: evict block 0 -> B1, preload -> T2, churn */
+    ic_cache_set_cow_log(c, NULL);
+    ic_cache_destroy(c);
+
+    cfg.max_blocks    = 64u;
+    cfg.target_blocks = 16u;
+    cfg.min_blocks    = 8u;
+    IC_CACHE *cg = ic_cache_create(&cfg, &ops);
+    assert(cg != NULL);
+    ic_cache_set_ml_enabled(cg, 0);
+
+    /* Fill 0..15 into T1, then 16..31 so 0..15 are evicted into ARC ghost B1 */
+    for (ic_u32 i = 0u; i < 32u; ++i) {
+        assert(ic_cache_read(cg, (ic_u64)i << IC_BLOCK_SHIFT, rd, IC_BLOCK_SIZE) == IC_OK);
+    }
+    assert(ic_cache_is_full_hit(cg, 0ULL, IC_BLOCK_SIZE) == 0);
+
+    /* Expand target to 64 (fill=25% < 90% preload cap) while block 0 remains in B1 ghost */
+    assert(ic_cache_set_target_blocks(cg, 64u) == IC_OK);
+
+    /* Preload block 0 (currently in B1 ghost!) directly into T2 -> must remove B1 ghost cleanly */
+    assert(ic_cache_preload_hot_block_masked(cg, 0ULL, IC_FULL_BLOCK_MASK, d.volatile_mem) == IC_OK);
+    assert(ic_cache_is_full_hit(cg, 0ULL, IC_BLOCK_SIZE) == 1);
+    assert(ic_cache_read(cg, 0ULL, rd, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(rd, d.volatile_mem, IC_BLOCK_SIZE) == 0);
+
+    /* Shrink back to 16 & churn 32..63 + re-read block 0 to exercise eviction & ghost re-insertion under ASan/UBSan */
+    assert(ic_cache_set_target_blocks(cg, 16u) == IC_OK);
+    for (ic_u32 i = 32u; i < 64u; ++i) {
+        assert(ic_cache_read(cg, (ic_u64)i << IC_BLOCK_SHIFT, rd, IC_BLOCK_SIZE) == IC_OK);
+    }
+    assert(ic_cache_read(cg, 0ULL, rd, IC_BLOCK_SIZE) == IC_OK);
+    assert(memcmp(rd, d.volatile_mem, IC_BLOCK_SIZE) == 0);
+
+    ic_cache_destroy(cg);
+    ic_cow_close(cow, 1);
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C29 cow_read_error_prefetch_preload_and_ghost_dedup (K-06: 0 stale V1 on CoW read fault, B1/B2 ghost dedup verified)\n");
+}
+
+/* T-C30 (K-14): ic_hotpack_load_ex with CONSUME | REQUIRE_FIN when hp_ext Page 0 / payload has dirty L1
+ * or active L2 CoW sectors MUST observe latest bytes and consumed Page 0 MUST NEVER resurrect on flush/destage/replay! */
+static void test_tc30_hotpack_load_dirty_l1_and_cow_no_resurrect(void) {
+    const ic_u64 vol_size = 24ULL * 1024 * 1024;
+    const ic_u64 hp_off   = 10ULL * 1024 * 1024;
+    const ic_u64 hp_len   = 4ULL  * 1024 * 1024;
+    const ic_u64 cow_off  = 16ULL * 1024 * 1024;
+    const ic_u64 cow_len  = 4ULL  * 1024 * 1024;
+    IC_COW_EXTENT hp_ext  = { hp_off, hp_len };
+    IC_COW_EXTENT cow_ext = { cow_off, cow_len };
+
+    ADV_DISK d = adv_disk_create(vol_size);
+    IC_DISK_OPS ops = adv_ops(&d);
+
+    IC_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.volume_bytes         = vol_size;
+    cfg.max_blocks           = 256u;
+    cfg.target_blocks        = 256u;
+    cfg.min_blocks           = 32u;
+    cfg.defer_write_ms       = 60000u;
+    cfg.boot_trace_window_ms = 150000u;
+
+    /* Create and finalize a valid 20-block HotPack on platter */
+    IC_CACHE *boot1 = ic_cache_create(&cfg, &ops);
+    assert(boot1 != NULL);
+    ic_u8 blk[IC_BLOCK_SIZE];
+    for (ic_u32 i = 0u; i < 20u; ++i) {
+        ic_u64 bidx = 10ULL + (ic_u64)i * 3ULL;
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+        assert(ic_cache_read(boot1, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+    }
+    ic_u64 anchors[1] = { 0ULL };
+    IC_HOTPACK_RESULT sres;
+    assert(ic_hotpack_save(boot1, &ops, &hp_ext, 1u, anchors, 1u, &sres) == IC_OK);
+    assert(sres.blocks_processed == 20u);
+    assert(ic_hotpack_finalize(&ops, vol_size, &hp_ext, 1u, NULL, 0u) == IC_OK);
+    ic_cache_destroy(boot1);
+
+    /* Snapshot the valid finalized Page 0 and first payload page for Part B */
+    ic_u8 saved_hdr[IC_HOTPACK_PAGE_SIZE];
+    ic_u8 saved_payload[IC_HOTPACK_PAGE_SIZE];
+    ic_u8 zero_page[IC_HOTPACK_PAGE_SIZE];
+    memcpy(saved_hdr, d.stable_mem + hp_off, IC_HOTPACK_PAGE_SIZE);
+    memcpy(saved_payload, d.stable_mem + hp_off + 2ULL * IC_HOTPACK_PAGE_SIZE, IC_HOTPACK_PAGE_SIZE);
+    memset(zero_page, 0, IC_HOTPACK_PAGE_SIZE);
+
+    /* Part A: Dirty L1 write zeroes hp_ext Page 0 while platter STILL holds old FINALIZED header ->
+     * ic_hotpack_load_ex MUST flush dirty L1, observe the latest zeroed Page 0, and reject (0 blocks loaded)! */
+    {
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        assert(ic_cache_write(c, hp_off, zero_page, IC_HOTPACK_PAGE_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+        /* Platter still has old finalized header before load */
+        assert(memcmp(d.stable_mem + hp_off, saved_hdr, IC_HOTPACK_PAGE_SIZE) == 0);
+
+        IC_HOTPACK_RESULT lres;
+        assert(ic_hotpack_load_ex(c, &ops, &hp_ext, 1u,
+                                  IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_CORRUPT);
+        assert(lres.blocks_processed == 0u);
+        assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+        ic_cache_destroy(c);
+    }
+
+    /* Part B: Valid FINALIZED Page 0 lives ONLY in active L2 CoW + payload page in dirty L1 RAM ->
+     * ic_hotpack_load_ex MUST flush L1+CoW, load all 20 blocks, consume/zero Page 0, and NEVER allow
+     * subsequent flush/destage/power-loss CoW replay to resurrect the consumed Page 0! */
+    {
+        /* Wipe Page 0 and first payload page directly on platter so platter alone is invalid */
+        memset(d.volatile_mem + hp_off, 0, IC_HOTPACK_PAGE_SIZE);
+        memset(d.stable_mem   + hp_off, 0, IC_HOTPACK_PAGE_SIZE);
+        memset(d.volatile_mem + hp_off + 2ULL * IC_HOTPACK_PAGE_SIZE, 0xFF, IC_HOTPACK_PAGE_SIZE);
+        memset(d.stable_mem   + hp_off + 2ULL * IC_HOTPACK_PAGE_SIZE, 0xFF, IC_HOTPACK_PAGE_SIZE);
+
+        IC_RESULT cerr = IC_OK;
+        IC_COW_LOG *cow = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_FORMAT_FRESH, &cerr);
+        assert(cow != NULL && cerr == IC_OK);
+
+        IC_CACHE *c = ic_cache_create(&cfg, &ops);
+        assert(c != NULL);
+        ic_cache_set_cow_log(c, cow);
+
+        /* Spill valid finalized Page 0 into active L2 CoW (platter Page 0 remains all zeros!) */
+        assert(ic_cache_write(c, hp_off, saved_hdr, IC_HOTPACK_PAGE_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+        assert(ic_cache_flush(c, 0, 0) == IC_OK);
+        assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+
+        /* Place valid first payload page in dirty L1 RAM (platter payload page remains 0xFF!) */
+        assert(ic_cache_write(c, hp_off + 2ULL * IC_HOTPACK_PAGE_SIZE, saved_payload,
+                              IC_HOTPACK_PAGE_SIZE, IC_WRITE_FLAG_NONE) == IC_OK);
+
+        IC_HOTPACK_RESULT lres;
+        assert(ic_hotpack_load_ex(c, &ops, &hp_ext, 1u,
+                                  IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_OK);
+        assert(lres.blocks_processed == 20u && lres.rejected_corrupt == 0u && lres.rejected_offline_modified == 0u);
+        /* Consumed Page 0 MUST be zeroed on durable platter! */
+        assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+
+        /* Verify all 20 preloaded blocks hit RAM byte-for-byte with 0 disk reads */
+        ic_u64 rd_before = d.read_ops;
+        for (ic_u32 i = 0u; i < 20u; ++i) {
+            ic_u64 bidx = 10ULL + (ic_u64)i * 3ULL;
+            assert(ic_cache_is_full_hit(c, bidx << IC_BLOCK_SHIFT, IC_BLOCK_SIZE) == 1);
+            assert(ic_cache_read(c, bidx << IC_BLOCK_SHIFT, blk, IC_BLOCK_SIZE) == IC_OK);
+            assert(memcmp(blk, d.stable_mem + (bidx << IC_BLOCK_SHIFT), IC_BLOCK_SIZE) == 0);
+        }
+        assert(d.read_ops == rd_before);
+
+        /* Subsequent flush + CoW destage + simulated power-loss + RECOVER_ONLY MUST NOT resurrect Page 0! */
+        assert(ic_cache_flush(c, 1, 1) == IC_OK);
+        assert(ic_cow_destage(cow, 1, 0) == IC_OK);
+        assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+
+        ic_cache_set_cow_log(c, NULL);
+        ic_cow_close(cow, 0);
+        ic_cache_destroy(c);
+        adv_power_loss(&d);
+
+        IC_COW_LOG *rec = ic_cow_open(&ops, vol_size, &cow_ext, 1u, IC_COW_OPEN_RECOVER_ONLY, &cerr);
+        assert(rec != NULL && cerr == IC_OK);
+        assert(memcmp(d.stable_mem + hp_off, zero_page, IC_HOTPACK_PAGE_SIZE) == 0);
+        ic_cow_close(rec, 1);
+
+        /* Second load attempt MUST fail cleanly (single-use consumption preserved!) */
+        IC_CACHE *boot_again = ic_cache_create(&cfg, &ops);
+        assert(boot_again != NULL);
+        assert(ic_hotpack_load_ex(boot_again, &ops, &hp_ext, 1u,
+                                  IC_HOTPACK_LOAD_CONSUME | IC_HOTPACK_LOAD_REQUIRE_FIN, &lres) == IC_ERR_CORRUPT);
+        assert(lres.blocks_processed == 0u);
+        ic_cache_destroy(boot_again);
+    }
+
+    adv_disk_destroy(&d);
+    printf("[PASS] T-C30 hotpack_load_dirty_l1_and_cow_no_resurrect (K-14: latest dirty L1/CoW observed, consumed Page 0 never resurrected)\n");
+}
+
 int main(void) {
     printf("=== Anertia Zero-Inertia Storage Engine Verification Suite ===\n");
     test_auto_ram_budget();
@@ -3076,7 +3593,7 @@ int main(void) {
     test_adversarial_shadow_oracle_50k();
     test_pause_resume_and_phase0_cow_replay();
 
-    printf("\n--- Exhaustive Adversarial Failure-Mode Suite (T-C01 .. T-C26) ---\n");
+    printf("\n--- Exhaustive Adversarial Failure-Mode Suite (T-C01 .. T-C30) ---\n");
     test_tc01_strict_flush_no_cow_power_loss();
     test_tc02_flush_when_dirty_zero_commits_volatile_disk();
     test_tc03_flush_error_propagation_preserves_dirty();
@@ -3103,8 +3620,12 @@ int main(void) {
     test_tc24_batched_cow_destage_coalesce_and_rollback();
     test_tc25_partial_sector_hotpack_and_boot_priority();
     test_tc26_hotpack_consume_finalize_and_post_seal_exclusion();
+    test_tc27_cow_gt248_tombstone_spill_no_v1_overwrite();
+    test_tc28_hotpack_overlap_skip_256_boundary_and_guards();
+    test_tc29_cow_read_error_prefetch_preload_and_ghost_dedup();
+    test_tc30_hotpack_load_dirty_l1_and_cow_no_resurrect();
 
     run_hdd_benchmark();
-    printf("\nALL ANERTIA CORE & ADVERSARIAL TESTS (T-C01..T-C26) PASSED!\n");
+    printf("\nALL ANERTIA CORE & ADVERSARIAL TESTS (T-C01..T-C30) PASSED!\n");
     return 0;
 }

@@ -30,13 +30,23 @@
 #define IC_ML_CB_PAUSE_COOLDOWN_OPS  4096u  /* Cooldown ops before level 5 probes level 4 */
 #define IC_ML_CB_CLEAN_ADMIT_HEAL    1024u  /* Clean admits without false bypass to heal lvl 1..4 */
 
-/* 64 KiB TinyLFU frequency sketch (heap-allocated inside IC_ML_STATE) */
+/* 64 KiB TinyLFU frequency sketch (8-byte aligned for scalar 64-bit SWAR halving) */
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4201) /* C11 anonymous union for 8-byte alignment */
+#endif
 typedef struct _IC_ML_SKETCH {
-    ic_u8  counters[IC_ML_SKETCH_BYTES];
+    union {
+        ic_u8  counters[IC_ML_SKETCH_BYTES];
+        ic_u64 counters_u64[IC_ML_SKETCH_BYTES / 8u];
+    };
     ic_u32 access_count;
     ic_u32 halve_count;
     ic_u32 halve_interval; /* 0 = default IC_ML_SKETCH_HALVE_INTERVAL (65536) */
 } IC_ML_SKETCH;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 /* Opaque per-volume ML data-plane engine state */
 typedef struct _IC_ML_STATE IC_ML_STATE;

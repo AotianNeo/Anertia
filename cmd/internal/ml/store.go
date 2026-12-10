@@ -25,6 +25,17 @@ const (
 	storeFlagHasMarkov = uint32(1 << 1)
 )
 
+// ModelStorePathForVolume returns the distinct persisted ML state file path for vol under dataDir:
+//   - Primary OS/SystemBoot volume: <dataDir>/ml_model.bin
+//   - Additional active HDD partitions / secondary disks: <dataDir>/ml_model_d<disk>_p<part>.bin
+// Keeping paths distinct prevents concurrent multi-volume controllers from clobbering each other.
+func ModelStorePathForVolume(dataDir string, vol ioctl.VolumeInfo, isPrimaryOS bool) string {
+	if isPrimaryOS {
+		return filepath.Join(dataDir, ModelStoreFileName)
+	}
+	return filepath.Join(dataDir, fmt.Sprintf("ml_model_d%d_p%d.bin", vol.DiskNumber, vol.PartitionNumber))
+}
+
 var storeCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
 
 // SavedStateMetadata captures header info returned when loading persisted ML state.

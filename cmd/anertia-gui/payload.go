@@ -110,7 +110,7 @@ func ResolveOrUnpackPayload(installerMachine uint16) (pkgDir string, isEmbedded 
 	}
 
 	return "", false, noop, fmt.Errorf(
-		"未找到内嵌签名驱动载荷 (%s >= 16 KiB)，且当前目录无离线驱动包文件",
+		"embedded signed driver payload (%s >= 16 KiB) not found, and no loose driver package files exist next to the executable",
 		peinject.DriverFileName,
 	)
 }

@@ -388,6 +388,20 @@ func (m *MarkovPrefetcher) ResetCooldown() {
 	clear(m.cooldown)
 }
 
+// ResetTransientState clears transient burst-window, last-read context, sequential-run state,
+// and prefetch cooldown while preserving all learned 1st/2nd-order transition tables.
+func (m *MarkovPrefetcher) ResetTransientState() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.burst = m.burst[:0]
+	m.hasLastRead = false
+	m.lastReadBlock = 0
+	m.lastReadOp = 0
+	m.lastReadTsNs = 0
+	m.seqRunLen = 0
+	clear(m.cooldown)
+}
+
 // Stats returns current state/edge counts, approximate RAM usage, and prediction counters.
 func (m *MarkovPrefetcher) Stats() MarkovStats {
 	m.mu.Lock()
@@ -1125,19 +1139,32 @@ func (m *MarkovPrefetcher) UnmarshalBinary(data []byte) error {
 		visits := binary.LittleEndian.Uint16(data[off+8 : off+10])
 		ec := int(binary.LittleEndian.Uint16(data[off+10 : off+12]))
 		off += 12
+		if _, dup := o1Index[key]; dup {
+			return fmt.Errorf("markov payload duplicate o1 key %d", key)
+		}
+		if visits == 0 || visits == 0xFFFF {
+			return fmt.Errorf("markov payload invalid o1 visits %d", visits)
+		}
 		if ec > m.cfg.MaxSuccessorsPerState || off+ec*10 > len(data) {
 			return errors.New("markov payload corrupt in o1 edges")
 		}
+		if totalEdges+ec > m.cfg.MaxTotalEdges {
+			return fmt.Errorf("markov payload total edges %d exceeds max %d", totalEdges+ec, m.cfg.MaxTotalEdges)
+		}
 		edges := make([]markovEdge, ec)
 		for j := 0; j < ec; j++ {
-			edges[j] = markovEdge{
-				block: binary.LittleEndian.Uint64(data[off : off+8]),
-				count: binary.LittleEndian.Uint16(data[off+8 : off+10]),
-			}
+			blk := binary.LittleEndian.Uint64(data[off : off+8])
+			cnt := binary.LittleEndian.Uint16(data[off+8 : off+10])
 			off += 10
-		}
-		if visits == 0 {
-			visits = 1
+			if cnt == 0 || cnt > visits || blk == key {
+				return errors.New("markov payload invalid o1 edge")
+			}
+			for prev := 0; prev < j; prev++ {
+				if edges[prev].block == blk {
+					return errors.New("markov payload duplicate o1 edge target")
+				}
+			}
+			edges[j] = markovEdge{block: blk, count: cnt}
 		}
 		o1Index[key] = len(o1Pool)
 		o1Pool = append(o1Pool, order1State{
@@ -1160,19 +1187,32 @@ func (m *MarkovPrefetcher) UnmarshalBinary(data []byte) error {
 		visits := binary.LittleEndian.Uint16(data[off+16 : off+18])
 		ec := int(binary.LittleEndian.Uint16(data[off+18 : off+20]))
 		off += 20
+		if _, dup := o2Index[k]; dup {
+			return fmt.Errorf("markov payload duplicate o2 key (%d,%d)", k.prev, k.cur)
+		}
+		if visits == 0 || visits == 0xFFFF {
+			return fmt.Errorf("markov payload invalid o2 visits %d", visits)
+		}
 		if ec > m.cfg.MaxSuccessorsPerState || off+ec*10 > len(data) {
 			return errors.New("markov payload corrupt in o2 edges")
 		}
+		if totalEdges+ec > m.cfg.MaxTotalEdges {
+			return fmt.Errorf("markov payload total edges %d exceeds max %d", totalEdges+ec, m.cfg.MaxTotalEdges)
+		}
 		edges := make([]markovEdge, ec)
 		for j := 0; j < ec; j++ {
-			edges[j] = markovEdge{
-				block: binary.LittleEndian.Uint64(data[off : off+8]),
-				count: binary.LittleEndian.Uint16(data[off+8 : off+10]),
-			}
+			blk := binary.LittleEndian.Uint64(data[off : off+8])
+			cnt := binary.LittleEndian.Uint16(data[off+8 : off+10])
 			off += 10
-		}
-		if visits == 0 {
-			visits = 1
+			if cnt == 0 || cnt > visits || blk == k.cur {
+				return errors.New("markov payload invalid o2 edge")
+			}
+			for prev := 0; prev < j; prev++ {
+				if edges[prev].block == blk {
+					return errors.New("markov payload duplicate o2 edge target")
+				}
+			}
+			edges[j] = markovEdge{block: blk, count: cnt}
 		}
 		o2Index[k] = len(o2Pool)
 		o2Pool = append(o2Pool, order2State{
@@ -1182,6 +1222,10 @@ func (m *MarkovPrefetcher) UnmarshalBinary(data []byte) error {
 			edges:   edges,
 		})
 		totalEdges += ec
+	}
+
+	if off != len(data) {
+		return fmt.Errorf("markov payload has %d unexpected trailing bytes", len(data)-off)
 	}
 
 	m.o1Index = o1Index
