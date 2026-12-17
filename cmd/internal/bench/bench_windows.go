@@ -7,9 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -100,15 +101,8 @@ func resetCacheCold(c *ioctl.Client, volID uint32) error {
 	return nil
 }
 
-func preparePreallocatedBenchFile(filePath string, sizeMB int) error {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+func preparePreallocatedBenchFile(f *os.File, sizeMB int) (retErr error) {
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
 	wantBytes := int64(sizeMB) * 1024 * 1024
 	_ = ioctl.PreallocateFileAllocationSize(f.Fd(), wantBytes)
@@ -183,7 +177,7 @@ func runParallelRandom4K(
 		tid := t
 		go func() {
 			defer wg.Done()
-			rng := NewSplitMix64(baseSeed + uint64(tid)*0x9E3779B97F4A7C15)
+			rng := workerStream(baseSeed, tid, opsPerThread)
 			h := handles[tid]
 			buf := buffers[tid]
 			baseIdx := tid * opsPerThread
@@ -386,15 +380,27 @@ func warmSequentialUnbuffered(filePath string, totalBytes uint64) error {
 	return nil
 }
 
-// Run executes the full 3-stage Unbuffered Kernel A/B Benchmark + 16-Thread On-Platter Integrity Torture.
-func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) {
+// Run executes the full 3-stage Unbuffered Kernel A/B Benchmark + Concurrent Integrity Test.
+func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (result Report, retErr error) {
 	cfg := rawCfg.Normalized()
+	if uint64(cfg.SizeMB) > math.MaxInt64/(1024*1024) {
+		return Report{}, fmt.Errorf("benchmark file size exceeds the signed file offset range")
+	}
 	logStep := func(msg string) {
 		if progress != nil {
 			progress(msg)
 		}
 	}
 
+	// Refuse a mismatched control ABI before creating the test file or
+	// changing the volume's paused state, including GUI-initiated runs.
+	st, err := c.GetGlobalStatus()
+	if err != nil {
+		return Report{}, fmt.Errorf("query driver before benchmark: %w", err)
+	}
+	if err := ioctl.CheckDriverABI(st); err != nil {
+		return Report{}, err
+	}
 	vol, dinfo, err := tuner.MatchVolumeForDrive(c, cfg.Drive)
 	if err != nil {
 		return Report{}, err
@@ -404,8 +410,13 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	}
 	wasPaused := (vol.Flags & ioctl.VolFlagPaused) != 0
 
-	benchDir := filepath.Join(dinfo.DriveLetter+`\`, "AnertiaBench")
-	benchFile := filepath.Join(benchDir, "bench.dat")
+	// Create one exclusive, unpredictable file on the selected volume.
+	// Never truncate or recursively remove a pre-existing benchmark directory.
+	file, err := os.CreateTemp(dinfo.DriveLetter+"\\", "AnertiaBench-*.dat")
+	if err != nil {
+		return Report{}, fmt.Errorf("create benchmark file: %w", err)
+	}
+	benchFile := file.Name()
 	totalBytes := uint64(cfg.SizeMB) * 1024 * 1024
 	numSlots := totalBytes / PageAlignBytes
 
@@ -417,11 +428,23 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 		Threads:       cfg.Threads,
 	}
 
-	// Safety net: ALWAYS restore initial Paused state BEFORE deleting benchDir so NTFS metadata stays coherent!
+	fileOpen, restoreML := true, false
 	defer func() {
-		_ = setVolumePaused(c, vol.VolumeID, wasPaused)
+		if fileOpen {
+			retErr = errors.Join(retErr, file.Close())
+		}
+		if restoreML {
+			if e := c.ToggleML(vol.VolumeID, true); e != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restore ML: %w", e))
+			}
+		}
+		if e := setVolumePaused(c, vol.VolumeID, wasPaused); e != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("restore volume cache state: %w", e))
+		}
 		if !cfg.KeepFile {
-			_ = os.RemoveAll(benchDir)
+			if e := os.Remove(benchFile); e != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove benchmark file: %w", e))
+			}
 		}
 	}()
 
@@ -432,8 +455,9 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 		}
 	}
 
-	logStep(fmt.Sprintf("[0/3] Preallocating %d MiB contiguous benchmark target (%s)...", cfg.SizeMB, benchFile))
-	if err := preparePreallocatedBenchFile(benchFile, cfg.SizeMB); err != nil {
+	logStep(fmt.Sprintf("[0/3] Preparing %d MiB benchmark file (%s)...", cfg.SizeMB, benchFile))
+	fileOpen = false // prepare takes ownership and closes the handle
+	if err := preparePreallocatedBenchFile(file, cfg.SizeMB); err != nil {
 		return rep, fmt.Errorf("prepare %s failed: %w", benchFile, err)
 	}
 	if err := c.FlushVolume(vol.VolumeID, true); err != nil {
@@ -479,7 +503,7 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	// =========================================================================
 	// PHASE 2A: Anertia Active Cold-State Regression (0% L1 residency before EACH test!)
 	// =========================================================================
-	logStep("[2/3] Measuring Anertia Active Cold-State Regression (1MB Seq, 128KB Seq, Q16 Cold 4K) + Warm-Cache & Write...")
+	logStep(fmt.Sprintf("[2/3] Measuring Anertia Active Cold-State Regression (1MiB Seq, 128KiB Seq, Q%d Cold 4K) + Warm-Cache & Write...", cfg.Threads))
 	if err := setVolumePaused(c, vol.VolumeID, false); err != nil {
 		return rep, fmt.Errorf("resume volume for cold-state run failed: %w", err)
 	}
@@ -505,17 +529,24 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	// Temporarily disable ML admission gating around the single-pass 128 KiB sequential warm-up
 	// so unseen blocks aren't bypassed as a cold sequential scan once L1 fill >= 85%, while
 	// keeping ML active during all measured benchmark phases!
-	if err := func() error {
-		if mst, merr := c.GetMLStats(vol.VolumeID); merr == nil && mst.MLEnabled != 0 {
-			if terr := c.ToggleML(vol.VolumeID, false); terr == nil {
-				defer func() {
-					_ = c.ToggleML(vol.VolumeID, true)
-				}()
-			}
+	mst, err := c.GetMLStats(vol.VolumeID)
+	if err != nil {
+		return rep, fmt.Errorf("query ML before warm pass: %w", err)
+	}
+	if mst.MLEnabled != 0 {
+		if err := c.ToggleML(vol.VolumeID, false); err != nil {
+			return rep, fmt.Errorf("disable ML during warm pass: %w", err)
 		}
-		return warmSequentialUnbuffered(benchFile, totalBytes)
-	}(); err != nil {
+		restoreML = true
+	}
+	if err := warmSequentialUnbuffered(benchFile, totalBytes); err != nil {
 		return rep, fmt.Errorf("warm pass failed: %w", err)
+	}
+	if restoreML {
+		if err := c.ToggleML(vol.VolumeID, true); err != nil {
+			return rep, fmt.Errorf("enable ML after warm pass: %w", err)
+		}
+		restoreML = false
 	}
 
 	if rep.AccelRandRead, err = runParallelRandom4K("Anertia Rand 4K Read", benchFile, cfg.Threads, cfg.Ops, numSlots, false, readSeed); err != nil {
@@ -530,81 +561,20 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	rep.FinalizeSpeedups()
 
 	// =========================================================================
-	// PHASE 3: 16-Thread Adversarial On-Platter Integrity Torture
+	// PHASE 3: Concurrent Integrity Test
 	// =========================================================================
-	logStep(fmt.Sprintf("[3/3] Running %d-Thread Adversarial Overlapping 4K/16K/64K/1.5MiB Write-Around + Raw On-Platter SHA-256 Torture...", cfg.Threads))
+	logStep(fmt.Sprintf("[3/3] Running %d-Thread Adversarial Overlapping 4K/16K/64K/1.5MiB Write-Around + Unbuffered SHA-256 Readback...", cfg.Threads))
 	tortureStart := time.Now()
 
-	volBefore, _, _ := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
-
-	// 3a. 16 goroutines concurrently writing overlapping 4 KiB, 16 KiB, 64 KiB, and 1.5 MiB (write-around!)
-	// unbuffered aligned chunks + periodic FlushFileBuffers barriers!
-	const opsPerChaosWorker = 160
-	var totalChaosOps int64
-	var writeAroundCount int64
-	var chaosErr error
-	var chaosErrOnce sync.Once
-	var chaosWG sync.WaitGroup
-	chaosWG.Add(cfg.Threads)
-
-	for t := 0; t < cfg.Threads; t++ {
-		tid := t
-		go func() {
-			defer chaosWG.Done()
-			h, herr := openUnbufferedHandle(benchFile, true)
-			if herr != nil {
-				chaosErrOnce.Do(func() { chaosErr = herr })
-				return
-			}
-			defer syscall.CloseHandle(h)
-
-			bigBuf := AllocAlignedBuffer(WriteAroundChunkSize, PageAlignBytes)
-			rng := NewSplitMix64(0xD44FB334E335F336 ^ (uint64(tid) * 0x9E3779B97F4A7C15))
-			for off := 0; off < len(bigBuf); off += 8 {
-				binary.LittleEndian.PutUint64(bigBuf[off:off+8], rng.Next())
-			}
-
-			for i := 0; i < opsPerChaosWorker; i++ {
-				var chunkLen uint64
-				switch i & 15 {
-				case 0:
-					// 1.5 MiB (> 1 MiB IC_WRITE_AROUND_THRESHOLD -> triggers write-around + overlapping L1 invalidation!)
-					chunkLen = WriteAroundChunkSize
-					atomic.AddInt64(&writeAroundCount, 1)
-				case 1, 2, 3:
-					chunkLen = Chunk64KBytes // 64 KiB (4-block span)
-				case 4, 5, 6, 7:
-					chunkLen = Block16KBytes // 16 KiB (exact 1 cache block)
-				default:
-					chunkLen = PageAlignBytes // 4 KiB (sub-block 8-sector bitmask merge!)
-				}
-				maxSlot := (totalBytes - chunkLen) / PageAlignBytes
-				slot := uint64(0)
-				if maxSlot > 0 {
-					slot = rng.Next() % (maxSlot + 1)
-				}
-				off := slot * PageAlignBytes
-				binary.LittleEndian.PutUint64(bigBuf[0:8], uint64(tid)<<32|uint64(i))
-				if werr := unbufferedPwrite(h, bigBuf[:chunkLen], off); werr != nil {
-					chaosErrOnce.Do(func() { chaosErr = werr })
-					return
-				}
-				atomic.AddInt64(&totalChaosOps, 1)
-				if (i & 31) == 31 {
-					_ = syscall.FlushFileBuffers(h)
-				}
-			}
-		}()
-	}
-	chaosWG.Wait()
-	if chaosErr != nil {
-		return rep, fmt.Errorf("adversarial chaos phase failed: %w", chaosErr)
+	volBefore, _, err := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
+	if err != nil {
+		return rep, fmt.Errorf("query volume before integrity test: %w", err)
 	}
 
-	// 3b. Deterministic single-writer scattered 4 KiB stamp pass across ALL 4 KiB slots (0..numSlots-1)
+	// 3a. Deterministic single-writer scattered 4 KiB stamp pass across ALL 4 KiB slots (0..numSlots-1)
 	// in coprime bijective non-sequential order while Anertia is ACTIVE!
 	runSeed := uint64(time.Now().UnixNano()) ^ 0x55AA55AA13579BDF
-	expectedSHA := ExpectedFileSHA256(runSeed, int(numSlots))
+	generations := make([]uint32, numSlots)
 
 	hStamp, err := openUnbufferedHandle(benchFile, true)
 	if err != nil {
@@ -620,22 +590,94 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 			return rep, fmt.Errorf("stamp pass write failed at slot %d: %w", slot, err)
 		}
 	}
-	_ = syscall.FlushFileBuffers(hStamp)
-	_ = syscall.CloseHandle(hStamp)
+	if err := errors.Join(syscall.FlushFileBuffers(hStamp), syscall.CloseHandle(hStamp)); err != nil {
+		return rep, fmt.Errorf("stamp flush/close: %w", err)
+	}
 
-	// 3c. FlushVolume(volID, destageCow=true) -> destage all L1 dirty + L2 CoW entries to physical platter!
+	// 3b. Start with a known image and leave concurrent writes in place
+	// for verification. Equal per-slot data within a generation removes
+	// ambiguous write ordering. A barrier separates distinct generations.
+	const draws = 32
+	var totalChaosOps, writeAroundCount int64
+	for round := uint32(1); round <= 5; round++ {
+		generation := round
+		var chaosErr error
+		var chaosErrOnce sync.Once
+		var chaosWG sync.WaitGroup
+		chaosWG.Add(cfg.Threads)
+		for t := 0; t < cfg.Threads; t++ {
+			tid := t
+			go func() {
+				defer chaosWG.Done()
+				h, herr := openUnbufferedHandle(benchFile, true)
+				if herr != nil {
+					chaosErrOnce.Do(func() { chaosErr = herr })
+					return
+				}
+				defer func() {
+					if cerr := syscall.CloseHandle(h); cerr != nil {
+						chaosErrOnce.Do(func() { chaosErr = cerr })
+					}
+				}()
+				bigBuf := AllocAlignedBuffer(WriteAroundChunkSize, PageAlignBytes)
+				rng := workerStream(0xD44FB334E335F336, (int(generation)-1)*cfg.Threads+tid, draws)
+				for i := 0; i < draws; i++ {
+					var chunkLen uint64
+					switch i & 15 {
+					case 0:
+						// 1.5 MiB (> 1 MiB IC_WRITE_AROUND_THRESHOLD -> triggers write-around + overlapping L1 invalidation!)
+						chunkLen = WriteAroundChunkSize
+						atomic.AddInt64(&writeAroundCount, 1)
+					case 1, 2, 3:
+						chunkLen = Chunk64KBytes // 64 KiB (4-block span)
+					case 4, 5, 6, 7:
+						chunkLen = Block16KBytes // 16 KiB (exact 1 cache block)
+					default:
+						chunkLen = PageAlignBytes // 4 KiB (sub-block 8-sector bitmask merge!)
+					}
+					maxSlot := (totalBytes - chunkLen) / PageAlignBytes
+					slot := uint64(0)
+					if maxSlot > 0 {
+						slot = rng.Next() % (maxSlot + 1)
+					}
+					off := slot * PageAlignBytes
+					fillGeneration(bigBuf[:chunkLen], runSeed, slot, generation)
+					if werr := unbufferedPwrite(h, bigBuf[:chunkLen], off); werr != nil {
+						chaosErrOnce.Do(func() { chaosErr = werr })
+						return
+					}
+					atomic.AddInt64(&totalChaosOps, 1)
+					for j := uint64(0); j < chunkLen/PageAlignBytes; j++ {
+						atomic.StoreUint32(&generations[slot+j], generation)
+					}
+				}
+				if ferr := syscall.FlushFileBuffers(h); ferr != nil {
+					chaosErrOnce.Do(func() { chaosErr = fmt.Errorf("flush worker %d: %w", tid, ferr) })
+				}
+			}()
+		}
+		chaosWG.Wait()
+		if chaosErr != nil {
+			return rep, fmt.Errorf("adversarial chaos phase failed: %w", chaosErr)
+		}
+	}
+
+	// 3c. Destage both dirty L1 data and outstanding CoW entries.
 	if err := c.FlushVolume(vol.VolumeID, true); err != nil {
 		return rep, fmt.Errorf("FlushVolume(destage=true) before raw verification failed: %w", err)
 	}
 
-	volAfter, _, _ := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
+	volAfter, _, err := tuner.MatchVolumeForDrive(c, dinfo.DriveLetter)
+	if err != nil {
+		return rep, fmt.Errorf("query volume after integrity test: %w", err)
+	}
 
 	// 3d. SetPaused(volID, true) -> 100% bypass Anertia L1 RAM!
 	if err := setVolumePaused(c, vol.VolumeID, true); err != nil {
 		return rep, fmt.Errorf("SetPaused(true) for raw disk verification failed: %w", err)
 	}
 
-	// 3e. Re-read ALL 256 MiB directly from underlying disk with FILE_FLAG_NO_BUFFERING
+	// 3e. Re-read the entire file with FILE_FLAG_NO_BUFFERING
 	// and verify both every individual 4 KiB slot AND full-file SHA-256!
 	hVerify, err := openUnbufferedHandle(benchFile, false)
 	if err != nil {
@@ -644,6 +686,7 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	verifyChunk := AllocAlignedBuffer(SeqSweepChunkSize, PageAlignBytes)
 	var expectSlot [PageAlignBytes]byte
 	hasher := sha256.New()
+	reference := sha256.New()
 	mismatches := 0
 
 	for off := uint64(0); off < totalBytes; off += SeqSweepChunkSize {
@@ -660,7 +703,8 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 
 		for sub := uint64(0); sub < uint64(len(slice)); sub += PageAlignBytes {
 			slotIdx := (off + sub) / PageAlignBytes
-			FillDeterministicSlot4K(expectSlot[:], runSeed, slotIdx)
+			fillGeneration(expectSlot[:], runSeed, slotIdx, generations[slotIdx])
+			_, _ = reference.Write(expectSlot[:])
 			if !bytes.Equal(slice[sub:sub+PageAlignBytes], expectSlot[:]) {
 				mismatches++
 			}
@@ -669,10 +713,7 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	_ = syscall.CloseHandle(hVerify)
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
 
-	// 3f. Restore SetPaused(volID, false) BEFORE defer deletes benchDir!
-	if err := setVolumePaused(c, vol.VolumeID, wasPaused); err != nil {
-		return rep, fmt.Errorf("restore active caching failed: %w", err)
-	}
+	expectedSHA := hex.EncodeToString(reference.Sum(nil))
 
 	rep.Torture = TortureResult{
 		ChaosThreads:     cfg.Threads,
@@ -700,7 +741,7 @@ func Run(c *ioctl.Client, rawCfg Config, progress func(string)) (Report, error) 
 	}
 
 	if !rep.Torture.Passed {
-		return rep, fmt.Errorf("on-platter integrity check failed: %d slot mismatches (expected SHA256 %s, got %s)",
+		return rep, fmt.Errorf("unbuffered integrity check failed: %d slot mismatches (expected SHA256 %s, got %s)",
 			mismatches, expectedSHA, actualSHA)
 	}
 	return rep, nil

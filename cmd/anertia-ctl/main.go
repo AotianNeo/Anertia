@@ -64,6 +64,9 @@ func formatFlags(f uint32) string {
 	if (f & ioctl.VolFlagSystemDisk) != 0 {
 		parts = append(parts, "SYSTEM_DISK")
 	}
+	if (f & ioctl.VolFlagEarlyCowUnavailable) != 0 {
+		parts = append(parts, "EARLY_COW_UNAVAILABLE")
+	}
 	if (f & ioctl.VolFlagEarlyCowReplayed) != 0 {
 		parts = append(parts, "EARLY_COW_REPLAYED")
 	}
@@ -108,7 +111,7 @@ func formatMLSummaryLine(st ioctl.MLStats) string {
 }
 
 func usage() {
-	fmt.Println(`Anertia v1.2.2 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 7 SP1 / 8.1 / 10 / 11 & WinPE
+	fmt.Println(`Anertia v1.3.0 — Zero-Inertia Kernel Storage Phase-Transition Engine for Windows 7 SP1 / 8.1 / 10 / 11 & WinPE
 
 Usage:
   anertia-ctl status [--json]                       Show RAM budget, hit rate, CoW, HotPack, ML & power-tier stats
@@ -120,24 +123,31 @@ Usage:
   anertia-ctl bench [--drive C:] [--threads 16] [--size-mb 256] [--ops 16000]
                                                     Run unbuffered (FILE_FLAG_NO_BUFFERING) A/B benchmark & torture
   anertia-ctl flush [--destage]                     Flush all dirty writes in LBA elevator order
-  anertia-ctl pause | resume                        Pause or resume caching cleanly
-  anertia-ctl policy [--max-mb <N|0>] [--defer-ms <N>] [--power-mode auto|aggressive|safe-desktop]
-                                                    Adjust elastic RAM cap, defer-write latency, or power policy
+  anertia-ctl pause | resume [--drive D:]           Pause or resume one cached volume or all by default
+  anertia-ctl policy [--drive D:] [--max-mb <N|0>] [--defer-ms <N>] [--strict-flush 0|1]
+  anertia-ctl policy --max-mb <N|0> --persist       Save global L1 target (0=auto)
+  anertia-ctl policy --strict-flush 0|1 --persist  Set pinned CoW flush path (0=journal, 1=home)
+  anertia-ctl policy --power-mode auto|aggressive|safe-desktop
+                                                    Set the global power policy
   anertia-ctl power-sim --tier real|battery-ok|safe-desktop|low-battery
                                                     Simulate battery/UPS/low-battery power tiers live
-  anertia-ctl cow-enable [--drive C:] [--size-mb 0] [--force-outer]
-                                                    Preallocate contiguous extent, lock clusters & attach CoW Log
+  anertia-ctl cow-enable [--drive C:] [--size-mb 0] [--force-outer] [--format]
+                                                    Attach a new or verified clean pinned journal on the system drive
+  anertia-ctl cow-rebind --drive C: --previous-serial 0x... [--confirm-layout-change]
+                                                    Retire a stale boot map after checking the clean journal
   anertia-ctl cow-disable [--drive C:]              Destage & detach L2 Sequential CoW Write-Log
   anertia-ctl hotpack-save [--drive C:] [--size-mb 0] [--force-outer]
-                                                    Seal contiguous HotPack for Phase-0 fast cold boot
-  anertia-ctl hotpack-load [--drive C:]             Stream HotPack into L1 RAM (verifies offline guard)
+                                                    Save HotPack hints in 1..4 extents for boot prefetch
+  anertia-ctl hotpack-load [--drive C:]             Prefetch live volume data using HotPack hints
   anertia-ctl tune                                  Apply safe Win10/Win11 HDD background-I/O relief
   anertia-ctl inject [--target C:] [--pkg-dir .] [--power-mode auto|aggressive|safe-desktop]
                                                     WinPE offline injection right after WIM apply!
-  anertia-ctl uninject [--target C:]                WinPE offline clean rollback
+  anertia-ctl uninject [--target C:] [--force]      WinPE offline rollback
   anertia-ctl install-live [--pkg-dir .] [--power-mode auto|aggressive|safe-desktop]
                                                     Install into live Windows 10/11 (Admin)
-  anertia-ctl uninstall-live                        Remove from live Windows 10/11 (Admin)`)
+  anertia-ctl uninstall-live [--force]              Remove from live Windows (Admin)
+  --force is for boot recovery only. It retains files and removes service and filter registrations.
+  Bypassing journal recovery can lose pending writes. Preserve the volume before continuing.`)
 }
 
 func cmdStatus(args []string) int {
@@ -157,6 +167,10 @@ func cmdStatus(args []string) int {
 		fmt.Fprintf(os.Stderr, "error querying global status: %v\n", err)
 		return 1
 	}
+	if err := ioctl.CheckDriverABI(gs); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	vols, err := c.ListVolumes()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error listing volumes: %v\n", err)
@@ -165,6 +179,7 @@ func cmdStatus(args []string) int {
 
 	outerByVol := make(map[uint32]tuner.DriveOuterStatus)
 	mlByVol := make(map[uint32]ioctl.MLStats)
+	ioByVol := make(map[uint32]ioctl.IOStats)
 	for _, v := range vols {
 		if (v.Flags & ioctl.VolFlagCachingActive) == 0 {
 			continue
@@ -172,6 +187,11 @@ func cmdStatus(args []string) int {
 		if dl := tuner.FindDriveForVolume(v); dl != "" {
 			if st, serr := tuner.InspectDriveOuterStatus(c, dl); serr == nil {
 				outerByVol[v.VolumeID] = st
+			}
+		}
+		if gs.GlobalFlags&ioctl.GlobalIOStats != 0 {
+			if stats, err := c.GetIOStats(v.VolumeID); err == nil {
+				ioByVol[v.VolumeID] = stats
 			}
 		}
 		if mst, merr := c.GetMLStats(v.VolumeID); merr == nil {
@@ -187,12 +207,16 @@ func cmdStatus(args []string) int {
 			"volumes":      vols,
 			"outer_tracks": outerByVol,
 			"ml_stats":     mlByVol,
+			"io_stats":     ioByVol,
 		})
 		return 0
 	}
 
 	fmt.Printf("=== Anertia v%d.%d.%d Zero-Inertia Storage Engine Status ===\n", gs.VersionMajor, gs.VersionMinor, gs.VersionPatch)
 	fmt.Printf("System RAM      : %s\n", formatBytes(gs.TotalPhysicalRamBytes))
+	if gs.GlobalFlags&ioctl.GlobalLegacyRAM != 0 {
+		fmt.Println("Legacy MaxRamMB is a per-volume limit. Use policy --max-mb N --persist to select a shared pool.")
+	}
 	fmt.Printf("Elastic Cache   : %s used / %s budget (Dirty: %s)\n",
 		formatBytes(gs.TotalCacheUsedBytes), formatBytes(gs.TotalCacheBudgetBytes), formatBytes(gs.TotalDirtyBytes))
 	fmt.Printf("Volumes         : %d detected (%d active HDD accelerated) | Low-Mem Shrinks: %d\n\n",
@@ -211,9 +235,16 @@ func cmdStatus(args []string) int {
 		fmt.Printf("[Vol #%d%s | Disk %d Part %d | %s] %s\n",
 			v.VolumeID, driveLabel, v.DiskNumber, v.PartitionNumber, formatBytes(v.VolumeBytes), formatFlags(v.Flags))
 		if (v.Flags & ioctl.VolFlagCachingActive) != 0 {
-			fmt.Printf("  L1 RAM        : %s / %s (Min %d MiB .. Max %d MiB) | Dirty: %s | Defer: %d ms\n",
+			fmt.Printf("  L1 RAM        : used %s / target %s | Dirty: %s | Defer: %d ms\n",
 				formatBytes(v.CacheUsedBytes), formatBytes(v.CacheBudgetBytes),
-				v.MinRamMB, v.MaxRamMB, formatBytes(v.DirtyBytes), v.DeferWriteMs)
+				formatBytes(v.DirtyBytes), v.DeferWriteMs)
+			if v.Flags&ioctl.VolFlagCowLogAttached != 0 {
+				if v.Flags&ioctl.VolFlagHonorAppFlush != 0 {
+					fmt.Println("  App flush     : strict home write")
+				} else {
+					fmt.Println("  App flush     : CoW journal and device flush")
+				}
+			}
 			fmt.Printf("  Reads         : %.1f%% hit (hits=%d, partial=%d, misses=%d, boot_trace=%d)\n",
 				hitPct, v.ReadHits, v.ReadPartialHits, v.ReadMisses, v.BootTraceCount)
 			fmt.Printf("  Writes        : absorbed=%d, coalesced=%d, elevator_flushes=%d (%d blks), bypass=%d, paging=%d\n",
@@ -222,6 +253,12 @@ func cmdStatus(args []string) int {
 			if v.CowSegmentsWritten > 0 || (v.Flags&ioctl.VolFlagCowLogAttached) != 0 {
 				fmt.Printf("  L2 Seq CoW    : segments=%d, logged=%d, destaged=%d, read_hits=%d\n",
 					v.CowSegmentsWritten, v.CowBlocksLogged, v.CowBlocksDestaged, v.CowReadHits)
+			}
+			if io, ok := ioByVol[v.VolumeID]; ok {
+				fmt.Printf("  Read requests : inline_hits=%d, inline_bypasses=%d, worker=%d, scan_bypasses=%d\n",
+					io.InlineHits, io.InlineBypasses, io.WorkerReads, io.ScanBypasses)
+				fmt.Printf("  I/O paths     : packet_allocations=%d, packet_reuses=%d, range_waits=%d\n",
+					io.PacketAllocations, io.PacketReuses, io.RangeWaits)
 			}
 			if mst, ok := mlByVol[v.VolumeID]; ok {
 				fmt.Printf("  ML Engine     : %s\n", formatMLSummaryLine(mst))
@@ -628,7 +665,7 @@ func main() {
 		sizeMB := fs.Int("size-mb", bench.DefaultSizeMB, "benchmark file size in MiB (>= 16)")
 		ops := fs.Int("ops", bench.DefaultOps, "total random 4 KiB I/O operations per phase")
 		syncOps := fs.Int("sync-ops", bench.DefaultSyncOps, "1-thread sync 4 KiB + FlushFileBuffers commits per phase")
-		keepFile := fs.Bool("keep-file", false, "do not delete temporary AnertiaBench directory on exit")
+		keepFile := fs.Bool("keep-file", false, "do not delete temporary benchmark file on exit")
 		asJSON := fs.Bool("json", false, "output JSON report")
 		_ = fs.Parse(args)
 
@@ -680,77 +717,14 @@ func main() {
 		}
 		fmt.Println("All active HDD volumes flushed cleanly in LBA elevator order.")
 
-	case "pause", "resume":
-		c, err := ioctl.Open()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		defer c.Close()
-		req := ioctl.PolicyRequest{VolumeID: ioctl.AllVolumesID, SetMask: ioctl.PolicySetPaused}
-		if sub == "pause" {
-			req.Paused = 1
-		}
-		if err := c.SetPolicy(req); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Anertia %sd.\n", sub)
-
-	case "policy", "budget":
-		fs := flag.NewFlagSet("policy", flag.ExitOnError)
-		maxMB := fs.Int("max-mb", -1, "max elastic RAM MB (0=auto)")
-		deferMs := fs.Int("defer-ms", -1, "defer-write latency ms (0=write-through)")
-		strict := fs.Int("strict-flush", -1, "1=honor every app flush immediately, 0=smart coalescing")
-		powerMode := fs.String("power-mode", "", "power policy mode: auto | aggressive | safe-desktop")
-		_ = fs.Parse(args)
-
-		didPower := false
-		if strings.TrimSpace(*powerMode) != "" {
-			mode, perr := peinject.ParsePowerPolicyMode(*powerMode)
-			if perr != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", perr)
-				os.Exit(1)
+	case "pause", "resume", "policy", "budget":
+		if err := runPolicy(sub, args); err != nil {
+			if err == flag.ErrHelp {
+				return
 			}
-			if err := peinject.SetPowerPolicyMode(mode); err != nil {
-				fmt.Fprintf(os.Stderr, "error setting PowerPolicyMode: %v\n", err)
-				os.Exit(1)
-			}
-			fmt.Printf("Persisted PowerPolicyMode = %s.\n", peinject.FormatPowerPolicyMode(mode))
-			didPower = true
-		}
-
-		req := ioctl.PolicyRequest{VolumeID: ioctl.AllVolumesID}
-		if *maxMB >= 0 {
-			req.SetMask |= ioctl.PolicySetMaxRam
-			req.MaxRamMB = uint32(*maxMB)
-		}
-		if *deferMs >= 0 {
-			req.SetMask |= ioctl.PolicySetDeferMs
-			req.DeferWriteMs = uint32(*deferMs)
-		}
-		if *strict >= 0 {
-			req.SetMask |= ioctl.PolicySetHonorAppFlush
-			req.HonorAppFlush = uint32(*strict)
-		}
-		if req.SetMask == 0 {
-			if didPower {
-				os.Exit(0)
-			}
-			fmt.Fprintln(os.Stderr, "specify at least one of --max-mb, --defer-ms, --strict-flush, or --power-mode")
+			fmt.Fprintf(os.Stderr, "%s failed: %v\n", sub, err)
 			os.Exit(1)
 		}
-		c, err := ioctl.Open()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		defer c.Close()
-		if err := c.SetPolicy(req); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("Updated Anertia policy.")
 
 	case "power-sim":
 		fs := flag.NewFlagSet("power-sim", flag.ExitOnError)
@@ -779,7 +753,7 @@ func main() {
 		fs := flag.NewFlagSet("cow-enable", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
 		sizeMB := fs.Uint("size-mb", 0, "sequential CoW journal size in MiB (0 = adaptive 256..512 MiB)")
-		fresh := fs.Bool("format", false, "force fresh CoW superblock")
+		fresh := fs.Bool("format", false, "rebuild a verified clean or fully blank unarmed journal (pending or unknown data is refused)")
 		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
@@ -801,6 +775,12 @@ func main() {
 		fmt.Printf("L2 Sequential CoW Write-Log attached on %s (%s, %d MiB, %s).\n  %s\n",
 			*drive, metrics.FilePath, actualMB, mode, ioctl.FormatOuterTrackSummary(metrics))
 
+	case "cow-rebind":
+		if err := runCowRebind(args); err != nil {
+			fmt.Fprintf(os.Stderr, "cow-rebind failed: %v\n", err)
+			os.Exit(1)
+		}
+
 	case "cow-disable":
 		fs := flag.NewFlagSet("cow-disable", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
@@ -820,13 +800,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "cow-disable failed: %v\n", err)
 			os.Exit(1)
 		}
-		_ = peinject.DisarmBootPhase0Cow()
+		// The driver disarms boot replay only after detaching the actual boot volume.
 		fmt.Printf("Destaged and detached L2 Sequential CoW Write-Log on %s.\n", *drive)
 
 	case "hotpack-save":
 		fs := flag.NewFlagSet("hotpack-save", flag.ExitOnError)
 		drive := fs.String("drive", "C:", "target HDD drive letter")
-		sizeMB := fs.Uint("size-mb", 0, "HotPack file size in MiB (0 = adaptive 256..1024 MiB)")
+		sizeMB := fs.Uint("size-mb", 0, "HotPack index size in MiB (0 = automatic, 8 MiB minimum)")
 		forceOuter := fs.Bool("force-outer", false, "force FSCTL_MOVE_FILE relocation to outermost LCN even if already 1 contiguous extent")
 		_ = fs.Parse(args)
 		c, err := ioctl.Open()
@@ -840,7 +820,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "hotpack-save failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Sealed HotPack on %s (%s): %d hot 16 KiB blocks (%.1f MiB) ready for next cold boot.\n  %s\n",
+		fmt.Printf("Saved HotPack on %s (%s): %d block hints (%.1f MiB of source data).\n  %s\n",
 			*drive, metrics.FilePath, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0,
 			ioctl.FormatOuterTrackSummary(metrics))
 
@@ -863,7 +843,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "hotpack-load failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Preloaded %d hot 16 KiB blocks (%.1f MiB) sequentially into L1 RAM T2.\n",
+		fmt.Printf("Prefetched %d current volume blocks (%.1f MiB) into L1 RAM.\n",
 			resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
 
 	case "tune":
@@ -917,17 +897,33 @@ func main() {
 		fs := flag.NewFlagSet("uninject", flag.ExitOnError)
 		target := fs.String("target", "", "offline Windows drive root (e.g. C:)")
 		offSign := fs.Bool("disable-testsigning", false, "also turn off testsigning in BCD")
+		force := fs.Bool("force", false, "emergency removal of driver bindings only, preserving files and BCD")
 		_ = fs.Parse(args)
+		if fs.NArg() != 0 || (*force && *offSign) {
+			fs.Usage()
+			os.Exit(2)
+		}
+		if *force {
+			fmt.Fprintln(os.Stderr, "WARNING: emergency removal can leave writes unreplayed. Preserve the original volume and journal before booting or writing to it.")
+		}
 		rep, err := peinject.UninjectOffline(peinject.InjectOptions{
 			TargetRoot:      *target,
 			DisableTestSign: *offSign,
+			ForceRemoval:    *force,
 		})
 		if err != nil {
+			for _, w := range rep.Warnings {
+				fmt.Fprintln(os.Stderr, w)
+			}
 			fmt.Fprintf(os.Stderr, "WinPE uninject failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Removed Anertia cleanly from %s (%s). UpperFilters now: %v\n",
-			rep.TargetRoot, rep.ControlSet, rep.UpperFiltersNow)
+		if *force {
+			fmt.Printf("Removed filter and service registrations from %s (%s). Files, journal and BCD retained. Journal recovery was not performed.\n", rep.TargetRoot, rep.ControlSet)
+		} else {
+			fmt.Printf("Removed Anertia cleanly from %s (%s). UpperFilters now: %v\n",
+				rep.TargetRoot, rep.ControlSet, rep.UpperFiltersNow)
+		}
 		if len(rep.BCDPathsPatched) > 0 {
 			fmt.Printf("BCD Patched     : %v\n", rep.BCDPathsPatched)
 		}
@@ -970,14 +966,29 @@ func main() {
 	case "uninstall-live":
 		fs := flag.NewFlagSet("uninstall-live", flag.ExitOnError)
 		offSign := fs.Bool("disable-testsigning", false, "also turn off testsigning in BCD")
+		force := fs.Bool("force", false, "emergency removal of driver bindings only, preserving files and BCD")
 		_ = fs.Parse(args)
-		rep, err := peinject.UninstallLive(*offSign)
+		if fs.NArg() != 0 || (*force && *offSign) {
+			fs.Usage()
+			os.Exit(2)
+		}
+		if *force {
+			fmt.Fprintln(os.Stderr, "WARNING: emergency removal can leave writes unreplayed. Preserve the original volume and journal before booting or writing to it.")
+		}
+		rep, err := peinject.UninstallLiveWithOptions(peinject.InjectOptions{DisableTestSign: *offSign, ForceRemoval: *force})
 		if err != nil {
+			for _, w := range rep.Warnings {
+				fmt.Fprintln(os.Stderr, w)
+			}
 			fmt.Fprintf(os.Stderr, "live uninstall failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Anertia removed cleanly (%s). UpperFilters now: %v. Reboot to finish unloading driver.\n",
-			rep.ControlSet, rep.UpperFiltersNow)
+		if *force {
+			fmt.Printf("Removed filter and service registrations (%s). Files, journal and BCD retained. Check pending recovery before rebooting.\n", rep.ControlSet)
+		} else {
+			fmt.Printf("Anertia removed cleanly (%s). UpperFilters now: %v. Reboot to finish unloading driver.\n",
+				rep.ControlSet, rep.UpperFiltersNow)
+		}
 		if len(rep.BCDPathsPatched) > 0 {
 			fmt.Printf("BCD Patched: %v\n", rep.BCDPathsPatched)
 		}

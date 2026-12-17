@@ -26,7 +26,7 @@ case "${TARGET_MODE}" in
     echo "Usage: $0 [arm64|x64|all]"
     echo "Env overrides:"
     echo "  ANERTIA_WDK_CACHE     Cache dir for WDK/SDK NuGet & test cert (default: \$HOME/.cache/anertia-wdk)"
-    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.2.2.0)"
+    echo "  DRIVER_VERSION        INF DriverVer version string (default: 1.3.0.0)"
     echo "  GO_WIN7_ROOT          go-legacy-win7 GOROOT for Win7-compatible x64 EXEs (default: \$HOME/sdk/go-legacy-win7-1.27.5-1)"
     echo "  SKIP_GO               Set to 1 to skip building Go .exe tools (default: 0)"
     exit 0
@@ -41,7 +41,7 @@ CACHE_ROOT="${ANERTIA_WDK_CACHE:-${HOME}/.cache/anertia-wdk}"
 NUPKG_DIR="${CACHE_ROOT}/nupkg"
 PKGS_DIR="${CACHE_ROOT}/pkgs"
 CERT_DIR="${CACHE_ROOT}/cert"
-DRIVER_VERSION="${DRIVER_VERSION:-1.2.2.0}"
+DRIVER_VERSION="${DRIVER_VERSION:-1.3.0.0}"
 GO_WIN7_ROOT="${GO_WIN7_ROOT:-${HOME}/sdk/go-legacy-win7-1.27.5-1}"
 PFX_PASS="${ANERTIA_PFX_PASS:-anertia}"
 GUI_PAYLOAD_DIR="${ROOT_DIR}/cmd/anertia-gui/payload"
@@ -595,7 +595,7 @@ PY
     "${OSSLSIGNCODE}" sign \
       -pkcs12 "${CERT_PFX}" \
       -pass "${PFX_PASS}" \
-      -n "Anertia Zero-Inertia Kernel Engine Setup v1.2.2" \
+      -n "Anertia Zero-Inertia Kernel Engine Setup v1.3.0" \
       -h sha256 \
       -in "${unsigned_setup}" \
       -out "${signed_setup}" >/dev/null

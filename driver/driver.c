@@ -146,9 +146,10 @@ static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     InitializeListHead(&ext->WriteQueue);
     InitializeListHead(&ext->CmdQueue);
     InitializeListHead(&ext->PopulateQueue);
-    InitializeListHead(&ext->FreePopulateList);
+    for (ULONG b = 0u; b < IC_POPULATE_BUCKETS; ++b) {
+        InitializeListHead(&ext->FreePopulateList[b]);
+    }
     ext->PopulateQueued       = 0;
-    ext->FreePopulateCount    = 0;
     ext->InflightAsyncReads   = 0;
     ext->InflightAsyncWrites  = 0;
     for (ULONG r = 0u; r < IC_MAX_READAHEAD_SLOTS; ++r) {
@@ -164,6 +165,8 @@ static NTSTATUS AnertiaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     ext->LastForegroundReadMs = 0ULL;
     ext->WriteGen             = 0;
     KeInitializeEvent(&ext->WorkEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->EpochEmpty, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->PausedIoEmpty, NotificationEvent, TRUE);
     KeInitializeEvent(&ext->AsyncIoDrainEvent, NotificationEvent, TRUE);
     IoInitializeRemoveLock(&ext->RemoveLock, IC_DRV_POOL_TAG, 0, 0);
 
@@ -218,6 +221,14 @@ static NTSTATUS AnertiaDispatchDefault(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 /* ==================== IRP_MJ_DEVICE_CONTROL ==================== */
 
+static NTSTATUS IcFailVolumeRequest(IC_VOLUME_EXT *ext, PIRP irp, NTSTATUS status) {
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = 0;
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
 static NTSTATUS AnertiaDispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
     if (common->IsControlDevice) {
@@ -240,12 +251,14 @@ static NTSTATUS AnertiaDispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP I
         InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
         /* 1. Dismount / Lock / Offline / Format: flush dirty + destage CoW + invalidate clean blocks! */
         if (code == IOCTL_VOLUME_OFFLINE || code == FSCTL_LOCK_VOLUME || code == FSCTL_DISMOUNT_VOLUME) {
-            (void)IcFlushAndInvalidateVolumeSync(ext);
+            NTSTATUS barrier = IcFlushAndInvalidateVolumeSync(ext);
+            if (!NT_SUCCESS(barrier)) return IcFailVolumeRequest(ext, Irp, barrier);
         }
 
         /* 2. Partition grow / shrink: flush dirty first, forward synchronously, then sync new length */
         if (code == IOCTL_DISK_GROW_PARTITION) {
-            (void)IcFlushVolumeSync(ext, TRUE);
+            NTSTATUS barrier = IcFlushVolumeSync(ext, TRUE);
+            if (!NT_SUCCESS(barrier)) return IcFailVolumeRequest(ext, Irp, barrier);
             NTSTATUS st = IcForwardIrpSync(ext->LowerDeviceObject, Irp);
             if (NT_SUCCESS(st)) {
                 GET_LENGTH_INFORMATION lenInfo;
@@ -330,6 +343,14 @@ static NTSTATUS AnertiaHandleUsageNotification(IC_VOLUME_EXT *Ext, PIRP Irp) {
     return st;
 }
 
+/* Serialize removal with the final activation decision and IRP admission. */
+static void IcMarkVolumeRemoving(IC_VOLUME_EXT *ext) {
+    KIRQL irql;
+    KeAcquireSpinLock(&ext->QueueLock, &irql);
+    InterlockedExchange(&ext->Removing, 1);
+    KeReleaseSpinLock(&ext->QueueLock, irql);
+}
+
 static NTSTATUS AnertiaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
     if (common->IsControlDevice) {
@@ -368,17 +389,18 @@ static NTSTATUS AnertiaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
         case IRP_MN_QUERY_REMOVE_DEVICE:
             if (InterlockedCompareExchange(&ext->CachingActive, 0, 0) != 0) {
-                (void)IcFlushVolumeSync(ext, TRUE);
+                st = IcFlushVolumeSync(ext, TRUE);
+                if (!NT_SUCCESS(st)) return IcFailVolumeRequest(ext, Irp, st);
             }
             return IcPassThroughIrpReleaseRemoveLock(ext, Irp);
 
         case IRP_MN_SURPRISE_REMOVAL:
-            InterlockedExchange(&ext->Removing, 1);
+            IcMarkVolumeRemoving(ext);
             IcStopAndCleanupVolumeCache(ext, FALSE);
             return IcPassThroughIrpReleaseRemoveLock(ext, Irp);
 
         case IRP_MN_REMOVE_DEVICE:
-            InterlockedExchange(&ext->Removing, 1);
+            IcMarkVolumeRemoving(ext);
             IcStopAndCleanupVolumeCache(ext, TRUE);
             IcUnregisterVolume(ext);
 
@@ -423,8 +445,8 @@ static NTSTATUS AnertiaDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
              sp->Parameters.Power.State.SystemState > PowerSystemWorking) ||
             (sp->Parameters.Power.Type == DevicePowerState &&
              sp->Parameters.Power.State.DeviceState > PowerDeviceD0)) {
-            /* Guarantee zero unflushed dirty blocks before Sleep / Hibernate / Shutdown,
-             * and finalize any sealed HotPack with exact post-seal exclusion list on S4/S5! */
+            /* Flush before a power transition at PASSIVE_LEVEL. Report failures
+             * without vetoing the power manager's transition. */
             BOOLEAN isShutdownOrHibernate = (sp->Parameters.Power.Type == SystemPowerState &&
                 sp->Parameters.Power.State.SystemState >= PowerSystemHibernate) ? TRUE : FALSE;
             NTSTATUS flSt = isShutdownOrHibernate
@@ -445,11 +467,11 @@ static NTSTATUS AnertiaDispatchShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     IC_DEV_COMMON *common = (IC_DEV_COMMON *)DeviceObject->DeviceExtension;
     if (common->IsControlDevice) {
         /* System shutdown barrier: flush ALL active HDD caches, destage CoW, & finalize sealed HotPacks! */
-        IcShutdownAllVolumesSync();
-        Irp->IoStatus.Status = STATUS_SUCCESS;
+        NTSTATUS shutdownStatus = IcShutdownAllVolumesSync();
+        Irp->IoStatus.Status = shutdownStatus;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_SUCCESS;
+        return shutdownStatus;
     }
 
     IC_VOLUME_EXT *ext = (IC_VOLUME_EXT *)DeviceObject->DeviceExtension;
@@ -495,6 +517,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_Ic.SystemDiskNumber = -1;
     ExInitializeFastMutex(&g_Ic.VolumeListLock);
     KeInitializeMutex(&g_Ic.ProbeMutex, 0);
+    KeInitializeMutex(&g_Ic.BudgetMutex, 0);
     KeInitializeMutex(&g_Ic.PowerMutex, 0);
 
     if (RegistryPath != NULL && RegistryPath->Length > 0) {

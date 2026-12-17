@@ -24,10 +24,10 @@ const (
 	DefaultGBDTMinHoldoutAUC   = 0.65
 	DefaultGBDTEvictK          = ioctl.MLDefaultEvictK
 
-	hardMinHoldoutAUC          = 0.65
-	maxHoldoutFalseBypassRate  = 0.03
-	falseBypassUtilityPenalty  = 6.0
-	coldScanFallbackFloorQ10   = int32(-1536) // guarantees unseen -2048 cold seq scans are bypassed when fbRate <= 3%
+	hardMinHoldoutAUC         = 0.65
+	maxHoldoutFalseBypassRate = 0.03
+	falseBypassUtilityPenalty = 6.0
+	coldScanFallbackFloorQ10  = int32(-1536) // guarantees unseen -2048 cold seq scans are bypassed when fbRate <= 3%
 )
 
 // GBDTConfig configures the online Relaxed-Belady (LRB) Fixed-Point Integer GBDT Trainer.
@@ -115,20 +115,20 @@ func (c GBDTConfig) normalized() GBDTConfig {
 
 // TrainResult summarizes an online GBDT training & holdout validation run.
 type TrainResult struct {
-	Blob                 ioctl.MLModelBlob
-	Accepted             bool
-	RejectReason         string
-	TotalEvents          int
-	LabeledSamples       int
-	TrainSamples         int
-	HoldoutSamples       int
-	HorizonOps           int
-	PositiveRate         float64
-	HoldoutAUC           float64
-	BaselineAUC          float64
-	HoldoutTrueBypassPct float64 // Fraction of one-shot/no-reuse holdout blocks correctly bypassed
+	Blob                  ioctl.MLModelBlob
+	Accepted              bool
+	RejectReason          string
+	TotalEvents           int
+	LabeledSamples        int
+	TrainSamples          int
+	HoldoutSamples        int
+	HorizonOps            int
+	PositiveRate          float64
+	HoldoutAUC            float64
+	BaselineAUC           float64
+	HoldoutTrueBypassPct  float64 // Fraction of one-shot/no-reuse holdout blocks correctly bypassed
 	HoldoutFalseBypassPct float64 // Fraction of reusable holdout blocks falsely bypassed
-	TrainDuration        time.Duration
+	TrainDuration         time.Duration
 }
 
 // TinyLFUSketch is a 64 KiB 4-bit saturating 2-hash Count-Min frequency sketch with
@@ -494,13 +494,14 @@ func TrainGBDT(events []ioctl.MLTraceEvent, cfg GBDTConfig, prevModel *ioctl.MLM
 // OnlineTrainer maintains a persistent TinyLFU sketch and rolling trace buffer for continuous
 // low-overhead online retraining in anertia-svc.
 type OnlineTrainer struct {
-	cfg      GBDTConfig
-	sketch   *TinyLFUSketch
-	version  uint32
-	current  *ioctl.MLModelBlob
-	buf      []ioctl.MLTraceEvent
-	maxBuf   int
-	newCount int
+	cfg        GBDTConfig
+	sketch     *TinyLFUSketch
+	version    uint32
+	current    *ioctl.MLModelBlob
+	buf        []ioctl.MLTraceEvent
+	maxBuf     int
+	newCount   int
+	gapPending bool
 }
 
 // NewOnlineTrainer creates a stateful online trainer retaining up to maxWindow events (default 16384).
@@ -548,23 +549,34 @@ func (ot *OnlineTrainer) ClearCurrentModel() {
 	ot.current = nil
 }
 
-// AppendEvents adds steady-state drained trace events to the rolling training window,
-// filtering out boot-window (MLEvtBootWindow) and non-I/O records so Windows boot bursts
-// never poison steady-state GBDT admission models.
-func (ot *OnlineTrainer) AppendEvents(events []ioctl.MLTraceEvent) {
-	if len(events) == 0 {
-		return
-	}
+// A sampling boundary can land on a discarded event or at the end of a batch.
+func steadyEvents(events []ioctl.MLTraceEvent, gapPending bool) ([]ioctl.MLTraceEvent, bool) {
 	steady := make([]ioctl.MLTraceEvent, 0, len(events))
 	for _, ev := range events {
+		if ev.Flags&ioctl.MLEvtGapBefore != 0 {
+			gapPending = true
+		}
 		if (ev.Flags & (ioctl.MLEvtEvict | ioctl.MLEvtBootWindow)) != 0 {
 			continue
 		}
 		if (ev.Flags & (ioctl.MLEvtRead | ioctl.MLEvtWrite)) == 0 {
 			continue
 		}
+		if gapPending {
+			ev.Flags |= ioctl.MLEvtGapBefore
+			gapPending = false
+		}
 		steady = append(steady, ev)
 	}
+	return steady, gapPending
+}
+
+// AppendEvents adds steady-state drained trace events to the rolling training window,
+// filtering out boot-window (MLEvtBootWindow) and non-I/O records so Windows boot bursts
+// never poison steady-state GBDT admission models.
+func (ot *OnlineTrainer) AppendEvents(events []ioctl.MLTraceEvent) {
+	steady, pending := steadyEvents(events, ot.gapPending)
+	ot.gapPending = pending
 	if len(steady) == 0 {
 		return
 	}
@@ -631,16 +643,7 @@ func trainGBDTWithSketch(
 	}
 
 	// 1. Filter to steady-state read/write I/O events (ignore evict, prefetch-fill, and boot-window bursts).
-	filtered := make([]ioctl.MLTraceEvent, 0, len(events))
-	for _, ev := range events {
-		if (ev.Flags & (ioctl.MLEvtEvict | ioctl.MLEvtBootWindow)) != 0 {
-			continue
-		}
-		if (ev.Flags & (ioctl.MLEvtRead | ioctl.MLEvtWrite)) == 0 {
-			continue
-		}
-		filtered = append(filtered, ev)
-	}
+	filtered, _ := steadyEvents(events, false)
 	M := len(filtered)
 	if M < cfg.MinSamples+64 {
 		res.RejectReason = fmt.Sprintf("insufficient I/O events (%d < %d)", M, cfg.MinSamples+64)
@@ -650,15 +653,23 @@ func trainGBDTWithSketch(
 
 	// 2. Compute exact retroactive Belady next-reuse distance in a single O(M) reverse pass.
 	nextReuse := make([]int32, M)
+	lookahead := make([]int32, M)
 	nextPos := make(map[uint64]int, minInt(M, 8192))
+	// Sampling gaps split the timeline. Never infer short reuse from
+	// two reads separated by an unknown number of omitted operations.
+	segmentEnd := M
 	for i := M - 1; i >= 0; i-- {
 		blk := filtered[i].BlockIdx
-		if j, ok := nextPos[blk]; ok {
+		lookahead[i] = int32(segmentEnd - i - 1)
+		if j, ok := nextPos[blk]; ok && j < segmentEnd {
 			nextReuse[i] = int32(j - i)
 		} else {
 			nextReuse[i] = -1 // never reused within window
 		}
 		nextPos[blk] = i
+		if filtered[i].Flags&ioctl.MLEvtGapBefore != 0 {
+			segmentEnd = i
+		}
 	}
 
 	// 3. Choose Belady horizon H so every labeled sample has a full H-op lookahead window,
@@ -680,19 +691,32 @@ func trainGBDTWithSketch(
 		horizon = 32
 	}
 
+	// A short sampled segment cannot prove that a block is cold. Label only
+	// complete lookahead windows, retaining the original row for each label.
+	rows := make([]int, 0, M)
+	labels := make([]uint8, M)
 	var L int
-	var labels []uint8
 	var posCount int
-	for attempt := 0; attempt < 4; attempt++ {
-		L = M - horizon
+	for {
+		rows = rows[:0]
+		for i := 0; i < M-horizon; i++ {
+			if int(lookahead[i]) >= horizon {
+				rows = append(rows, i)
+			}
+		}
+		L = len(rows)
 		if L < cfg.MinSamples {
+			if cfg.HorizonOps == 0 && horizon > 64 {
+				horizon /= 2
+				continue
+			}
 			res.RejectReason = fmt.Sprintf("labeled window %d < min_samples %d", L, cfg.MinSamples)
 			res.TrainDuration = time.Since(startTime)
 			return res, nil
 		}
-		labels = make([]uint8, L)
 		posCount = 0
-		for i := 0; i < L; i++ {
+		for row, i := range rows {
+			labels[row] = 0
 			ev := filtered[i]
 			d := nextReuse[i]
 			reusedForward := d > 0 && int(d) <= horizon
@@ -702,7 +726,7 @@ func trainGBDTWithSketch(
 			provenHit := (ev.Flags & (ioctl.MLEvtHit | ioctl.MLEvtPartialHit | ioctl.MLEvtShadowHit)) != 0
 			provenPriorReuse := ev.DeltaOpsBucket != 0xFFFF && (ev.Flags&ioctl.MLEvtBypass) == 0
 			if reusedForward || provenHit || provenPriorReuse {
-				labels[i] = 1
+				labels[row] = 1
 				posCount++
 			}
 		}
@@ -733,15 +757,22 @@ func trainGBDTWithSketch(
 	rawFeats := make([][ioctl.MLNumFeatures]int32, L)
 	binned := make([]uint8, L*ioctl.MLNumFeatures)
 	var tracker streamTracker
-	for i := 0; i < L; i++ {
+	for i, row := 0, 0; row < L; i++ {
 		ev := filtered[i]
+		if ev.Flags&ioctl.MLEvtGapBefore != 0 {
+			tracker = streamTracker{}
+		}
 		freq := sketch.Estimate(ev.BlockIdx)
 		lbaDeltaLog2 := tracker.track(ev.BlockIdx)
 		f := extractFeaturesWithDelta(ev, lbaDeltaLog2, freq)
 		sketch.Increment(ev.BlockIdx)
 
-		rawFeats[i] = f
-		base := i * ioctl.MLNumFeatures
+		if i != rows[row] {
+			continue
+		}
+		rawFeats[row] = f
+		base := row * ioctl.MLNumFeatures
+		row++
 		for k := 0; k < ioctl.MLNumFeatures; k++ {
 			binned[base+k] = featureToBin(k, f[k])
 		}

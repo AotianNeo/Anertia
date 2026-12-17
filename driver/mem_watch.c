@@ -87,30 +87,6 @@ void IcEvaluateAndApplyPowerPolicy(BOOLEAN ForceBroadcast) {
     KeReleaseMutex(&g_Ic.PowerMutex, FALSE);
 }
 
-static void IcBroadcastMemoryCommand(IC_CMD_TYPE Type) {
-    IC_VOLUME_EXT *snapshot[IC_MAX_VOLUMES];
-    ULONG n = 0;
-
-    ExAcquireFastMutex(&g_Ic.VolumeListLock);
-    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
-        IC_VOLUME_EXT *v = g_Ic.Volumes[i];
-        if (v != NULL && InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0) {
-            if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, (PVOID)snapshot))) {
-                snapshot[n++] = v;
-            }
-        }
-    }
-    ExReleaseFastMutex(&g_Ic.VolumeListLock);
-
-    for (ULONG i = 0; i < n; ++i) {
-        IC_WORKER_CMD cmd;
-        RtlZeroMemory(&cmd, sizeof(cmd));
-        cmd.Type = Type;
-        (void)IcSubmitWorkerCommandSync(snapshot[i], &cmd);
-        IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
-    }
-}
-
 static void IcMemoryWatcherThread(PVOID Context) {
     UNREFERENCED_PARAMETER(Context);
 
@@ -129,8 +105,8 @@ static void IcMemoryWatcherThread(PVOID Context) {
         }
     }
 
-    ULONG calmTicks = 0;
-    BOOLEAN currentlyShrunk = FALSE;
+    ic_u64 pressureUntil = 0;
+    ic_u64 nextSample = ic_now_ms() + 2000ULL;
     LARGE_INTEGER interval;
     interval.QuadPart = -10000000LL; /* 1 second power-tier & memory health poll */
     LARGE_INTEGER bootPollInterval;
@@ -159,10 +135,16 @@ static void IcMemoryWatcherThread(PVOID Context) {
             }
             if (st == STATUS_WAIT_1) {
                 /* Windows signaled LowMemoryCondition! Immediately shrink cache to protect foreground apps */
-                InterlockedIncrement(&g_Ic.LowMemoryEvents);
-                calmTicks = 0;
-                currentlyShrunk = TRUE;
-                IcBroadcastMemoryCommand(IC_CMD_LOW_MEMORY);
+                const ic_u64 nowPressure = ic_now_ms();
+                if (nowPressure >= pressureUntil) InterlockedIncrement(&g_Ic.LowMemoryEvents);
+                /* Keep pressure latched for new admissions. Failed shrinks
+                 * retry early. A sustained event need not fence every volume
+                 * at each two-second wakeup after a successful shrink. */
+                if (nowPressure >= pressureUntil || nowPressure >= nextSample) {
+                    NTSTATUS shrink = IcPollMemoryBudgets(TRUE);
+                    nextSample = ic_now_ms() + (NT_SUCCESS(shrink) ? 30000ULL : 2000ULL);
+                }
+                pressureUntil = ic_now_ms() + 30000ULL;
 
                 /* Cool-down 2 seconds so we don't spin while event stays signaled */
                 LARGE_INTEGER cool;
@@ -172,19 +154,20 @@ static void IcMemoryWatcherThread(PVOID Context) {
                 }
                 continue;
             }
-            /* STATUS_TIMEOUT: memory is calm */
-            if (currentlyShrunk) {
-                calmTicks++;
-                if (calmTicks >= 30u) { /* 30 seconds (30 x 1s) of calm RAM -> gently re-expand toward target */
-                    calmTicks = 0;
-                    currentlyShrunk = FALSE;
-                    IcBroadcastMemoryCommand(IC_CMD_MEM_RECOVERED);
-                }
-            }
         } else {
             if (KeWaitForSingleObject(&g_Ic.MemWatchStopEvent, Executive, KernelMode, FALSE, waitTimeout) == STATUS_WAIT_0) {
                 break;
             }
+        }
+
+        /* Keep pressure latched across policy and hotplug changes. Use elapsed
+         * time because the early-boot wait can be only 250 ms. Recovery uses
+         * the same gradual allocator as normal borrowing, even on one drive. */
+        ic_u64 now = ic_now_ms();
+        if (now >= nextSample) {
+            BOOLEAN underPressure = (now < pressureUntil) ? TRUE : FALSE;
+            NTSTATUS poll = IcPollMemoryBudgets(underPressure);
+            nextSample = (underPressure && NT_SUCCESS(poll)) ? pressureUntil : ic_now_ms() + 2000ULL;
         }
     }
 

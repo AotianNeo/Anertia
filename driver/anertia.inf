@@ -8,7 +8,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Volume
 ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
 Provider    = %ProviderName%
-DriverVer   = 12/10/2026,1.2.2.0
+DriverVer   = 12/17/2026,1.3.0.0
 CatalogFile = anertia.cat
 PnpLockdown = 1
 
@@ -54,12 +54,13 @@ LoadOrderGroup = "PnP Filter"
 AddReg         = Anertia_Params_AddReg
 
 [Anertia_Params_AddReg]
-HKR,"Parameters","DeferWriteMs",0x00010001,15000
-HKR,"Parameters","MaxRamMB",0x00010001,0
-HKR,"Parameters","MinRamMB",0x00010001,0
-HKR,"Parameters","HonorAppFlush",0x00010001,1
-HKR,"Parameters","PowerPolicyMode",0x00010001,0
-HKR,"Parameters","CacheNonSystemDisks",0x00010001,0
+HKR,"Parameters","DeferWriteMs",0x00010003,15000
+HKR,"Parameters","MaxRamMB",0x00010003,0
+HKR,"Parameters","MinRamMB",0x00010003,0
+; Keep legacy settings untouched. CowStrictFlush applies only to a live pinned log.
+HKR,"Parameters","CowStrictFlush",0x00010003,0
+HKR,"Parameters","PowerPolicyMode",0x00010003,0
+HKR,"Parameters","CacheNonSystemDisks",0x00010003,0
 
 [Strings]
 ProviderName        = "Anertia Project"

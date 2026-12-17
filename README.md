@@ -19,6 +19,8 @@
 
 </div>
 
+> **Anertia 1.3.0 · ABI 2.** Upgrade the driver and tools together. See [changes and validation notes in Chinese](OPTIMIZATION.zh-CN.md). The screenshots, release links and historical benchmark results below refer to the upstream project.
+
 ---
 
 ## Why Anertia? (Physics Philosophy × Avant-Garde Industrial Design)
@@ -62,13 +64,13 @@
 ## Features
 
 - **ML-Guided Cache Admission, Eviction & Cold-Launch Prefetch** — Pairs an online user-mode learner (Belady-MIN GBDT trainer + Markov app-launch graph) with a zero-floating-point O(1) kernel scorer (`10.4 ns/op`) that blocks one-shot scan pollution and pre-warms scattered cold app launches in ascending LBA order.
-- **Sub-30s Cold Boot & Crash-Safe HotPack** — Streams up to **1 GiB** of your hottest Windows and 4 KiB NTFS/registry blocks into RAM before the desktop starts, with single-use consume-on-load + shutdown finalization and automatic pre-mount CoW recovery after sudden power loss.
-- **End 100% Disk Freezes Under Heavy Writes** — Absorbs scattered 4K writes from Windows Update, browsers, and antivirus in RAM, turns write bursts into sequential CoW writes with 64-block batched elevator destaging, and lets foreground reads cut straight to the front.
+- **HotPack address hints** — Validate a map of up to four extents and coalesce reads of current source blocks. New containers default to 8 MiB.
+- **Concurrent reads and ordered writes** — Read a stable cache view in parallel, wait on conflicting ranges and retain full flush barriers.
 - **Automatic Laptop, UPS & Desktop Power Protection** — Adapts write-buffering windows automatically to AC, battery, or UPS status, flushing immediately and switching to instant write-through if laptop battery drops below 25%.
-- **Elastic Memory That Yields to Games & Apps** — Scales dynamically on the OS hard drive (all partitions `C:`, `D:`, ...) while leaving SSDs and secondary drives untouched, and releases RAM within milliseconds under memory pressure.
+- **Shared L1 budget** — Rebalance limits by recent demand, pause individual volumes and optionally persist the global limit.
 - **One-File Multi-Language Direct2D GUI (Win7 SP1 – Win11 & WinPE)** — Standalone zero-UCRT executable (`msvcrt.dll` on x64) with zero `.NET` or WebView2 dependencies, 200% HiDPI crisp DirectWrite text with automatic Win7 software fallback, 5-language instant switching (**English, Simplified Chinese, Traditional Chinese, Japanese, Korean**), and built-in cross-architecture guard.
 
-## Live 7200-RPM HDD Benchmark (Windows 10 x64, QEMU-AEHD Physical Platter Sim)
+## Upstream historical benchmarks (not measured on this revision)
 
 Measured on live **Windows 10 x64** (`8 GiB` RAM, real NTFS + WDM `anertia.sys`, `rotation_rate=7200` + real 7200-RPM seek/rotation/ZBR/flush physics):
 
@@ -106,8 +108,8 @@ anertia-ctl inject --target C:                      :: Headless WinPE offline sy
 ## Build from Source
 
 ```bash
-make test test-ml bench-ml           # C11 ASan/UBSan + ML zero-FP audit + 7200-RPM ML vs ARC suite
-cd cmd && go test -race ./...        # Go CLI, ML trainer/prefetcher, service & GUI unit tests
+make test test-ml test-optimized bench-ml           # C11 ASan/UBSan + ML zero-FP audit + 7200-RPM ML vs ARC suite
+(cd cmd && go test -race ./...)        # Go CLI, ML trainer/prefetcher, service & GUI unit tests
 ./scripts/build_mac_native.sh all    # Cross-build signed x64 & ARM64 packages on macOS (or .\driver\build_wdk.ps1 on Windows)
 ```
 

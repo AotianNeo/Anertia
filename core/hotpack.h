@@ -5,6 +5,8 @@
 #include "cache_core.h"
 
 #define IC_HOTPACK_MAGIC        "ANERHOT1"
+#define IC_HOTPACK_HINT_MAGIC   "ANERHNT1"
+#define IC_HOTPACK_MAX_HINTS    IC_MAX_PREFETCH_BLOCKS
 #define IC_HOTPACK_PAGE_SIZE    4096u
 #define IC_HOTPACK_MAX_ANCHORS  4u
 #define IC_HOTPACK_ANCHOR_LEN   4096u
@@ -17,6 +19,7 @@
 /* Load behavior flags for ic_hotpack_load_ex */
 #define IC_HOTPACK_LOAD_CONSUME     (1u << 0) /* Zero 4 KiB header on disk + flush immediately on load/reject (single-use!) */
 #define IC_HOTPACK_LOAD_REQUIRE_FIN (1u << 1) /* Require IC_HOTPACK_FLAG_FINALIZED (Phase-0 Boot-Start safety guard!) */
+#define IC_HOTPACK_LOAD_LBA_HINTS   (1u << 2) /* Read current data only. Requires REQUIRE_FIN, incompatible with CONSUME. */
 
 #pragma pack(push, 1)
 
@@ -29,7 +32,7 @@ typedef struct _IC_HOTPACK_HEADER {
     ic_u32 anchor_count;
     ic_u64 anchor_offsets[IC_HOTPACK_MAX_ANCHORS];
     ic_u32 anchor_crc32c;  /* Offline-modification guard over live volume anchor sectors */
-    ic_u32 index_crc32c;   /* CRC32C over IC_HOTPACK_INDEX_ENTRY[entry_count] */
+    ic_u32 index_crc32c;   /* CRC32C of entry_count legacy entries or entry_count ic_u64 hint block indices */
     ic_u32 payload_crc32c; /* CRC32C over packed entry_count * 16 KiB payload bytes */
     ic_u32 header_crc32c;  /* CRC32C over entire 4096B header page (incl. excluded_blocks) with header_crc32c = 0 */
     ic_u32 flags;          /* IC_HOTPACK_FLAG_* */
@@ -60,8 +63,24 @@ IC_RESULT ic_hotpack_save(
 );
 
 /*
+ * Write a finalized header and a page-aligned array of up to 65,536 block
+ * indices in priority order. The header and index have separate CRC32Cs.
+ * No payload or anchors are stored. The anchor arguments are ignored for
+ * call compatibility. Read with LBA_HINTS | REQUIRE_FIN only.
+ */
+IC_RESULT ic_hotpack_save_hints(
+    IC_CACHE *c,
+    const IC_DISK_OPS *ops,
+    const IC_COW_EXTENT *extents,
+    ic_u32 extent_count,
+    const ic_u64 *anchor_offsets,
+    ic_u32 anchor_count,
+    IC_HOTPACK_RESULT *out_res
+);
+
+/*
  * Atomically invalidate a sealed HotPack header on disk (zeros Page 0 + flush_disk) ONLY if
- * Page 0 currently carries IC_HOTPACK_MAGIC (safe against already-zeroed or unowned clusters!).
+ * Page 0 currently carries either supported HotPack magic.
  */
 IC_RESULT ic_hotpack_invalidate(
     const IC_DISK_OPS *ops,
@@ -99,7 +118,12 @@ IC_RESULT ic_hotpack_finalize(
 
 /*
  * Extended HotPack loader supporting single-use Consume-on-Load (IC_HOTPACK_LOAD_CONSUME),
- * Phase-0 Finalization enforcement (IC_HOTPACK_LOAD_REQUIRE_FIN), and post-seal block exclusion!
+ * Phase-0 Finalization enforcement (IC_HOTPACK_LOAD_REQUIRE_FIN), and post-seal block exclusion.
+ * IC_HOTPACK_LOAD_LBA_HINTS uses only the finalized header and index as hints.
+ * It never loads saved payload bytes, flushes data, or consumes the header.
+ * The first pass checks foreground pressure and elapsed time between runs.
+ * blocks_processed counts newly resident L1 blocks in that first pass.
+ * The cache owns the remaining validated source LBAs for idle continuation.
  */
 IC_RESULT ic_hotpack_load_ex(
     IC_CACHE *c,

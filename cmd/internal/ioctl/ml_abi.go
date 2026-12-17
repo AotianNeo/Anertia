@@ -71,6 +71,7 @@ const (
 	MLEvtBootWindow = uint16(1 << 7)
 	MLEvtPartialHit = uint16(1 << 8)
 	MLEvtShadowHit  = uint16(1 << 9)
+	MLEvtGapBefore  = uint16(1 << 10) // First event after a sampling discontinuity
 )
 
 // Exact binary ABI mirrors of shared/anertia_ioctl.h (#pragma pack(push, 8))

@@ -97,6 +97,10 @@ IC_RESULT ic_cache_write(IC_CACHE *c, ic_u64 byte_offset, const void *buf, ic_u3
 /* Async NCQ (QD=32) fast-path helpers (worker-thread only; zero internal locks!) */
 int       ic_cache_is_full_hit(const IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
 int       ic_cache_try_read_hit(IC_CACHE *c, ic_u64 byte_offset, void *buf, ic_u32 len);
+/* Read-side copy requires a successful full-hit probe in the same immutable
+ * epoch. Replay metadata on the sole writer before any mutation/eviction. */
+void      ic_cache_copy_probed_hit(const IC_CACHE *c, ic_u64 byte_offset, void *buf, ic_u32 len);
+void      ic_cache_note_probed_hit(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
 int       ic_cache_range_is_clean_disk(const IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
 void      ic_cache_populate_clean(IC_CACHE *c, ic_u64 byte_offset, const void *buf, ic_u32 len);
 int       ic_cache_predict_bypass_read_async(IC_CACHE *c, ic_u64 byte_offset, ic_u32 len);
@@ -128,6 +132,7 @@ void      ic_cache_update_defer_ms(IC_CACHE *c, ic_u32 defer_write_ms, ic_u32 ho
 /* Runtime online volume extend/shrink & dismount/format cache invalidation */
 IC_RESULT ic_cache_resize_volume(IC_CACHE *c, ic_u64 new_volume_bytes);
 IC_RESULT ic_cache_invalidate_clean(IC_CACHE *c);
+IC_RESULT ic_cache_prepare_cow_attach(IC_CACHE *c, const IC_COW_EXTENT *extent);
 
 /* Boot hotset trace & sequential pre-warming */
 ic_u32    ic_cache_copy_boot_trace(const IC_CACHE *c, ic_u64 *out_blocks, ic_u32 max_entries);
@@ -137,11 +142,24 @@ IC_RESULT ic_cache_prefetch_blocks(IC_CACHE *c, const ic_u64 *block_indices, ic_
  * Visitor return value: >0 = accepted (counted & marked sealed), 0 = stop, <0 = skipped (continue without counting). */
 typedef int (*IC_HOT_BLOCK_VISITOR)(void *ctx, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k);
 ic_u32    ic_cache_visit_hot_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BLOCK_VISITOR visitor, void *ctx);
+/* Same priority order without modifying the legacy snapshot seal. */
+ic_u32    ic_cache_visit_hint_blocks(const IC_CACHE *c, ic_u32 max_blocks, IC_HOT_BLOCK_VISITOR visitor, void *ctx);
 void      ic_cache_hotpack_seal_begin(IC_CACHE *c);
 int       ic_cache_block_may_be_in_hotpack(const IC_CACHE *c, ic_u64 block_idx);
 IC_RESULT ic_cache_preload_hot_block_masked(IC_CACHE *c, ic_u64 block_idx, ic_u32 valid_mask, const ic_u8 *data_16k);
 IC_RESULT ic_cache_preload_hot_block(IC_CACHE *c, ic_u64 block_idx, const ic_u8 *data_16k);
 ic_u64    ic_cache_volume_bytes(const IC_CACHE *c);
+
+/* Worker-exclusive prefetch. start takes ownership of an IC_POOL_TAG_META
+ * allocation even on failure. Issue only after asynchronous writes drain.
+ * The initial slice uses the supplied disk operations, later slices use
+ * the cache's own callbacks on the same volume. */
+int       ic_cache_can_preload_hint(const IC_CACHE *c, ic_u64 idx);
+IC_RESULT ic_cache_start_hot_hints(IC_CACHE *c, const IC_DISK_OPS *ops, ic_u64 *indices,
+                                   ic_u32 count, ic_u64 start_ms, ic_u64 slice_ms);
+IC_RESULT ic_cache_continue_hot_hints(IC_CACHE *c, int (*should_yield)(void *ctx));
+int       ic_cache_has_hot_hints(IC_CACHE *c); /* Retire expired plans even on a busy volume. */
+void      ic_cache_cancel_hot_hints(IC_CACHE *c);
 
 /* Telemetry snapshot */
 void      ic_cache_get_stats(const IC_CACHE *c, IC_STATS *out_stats);

@@ -13,9 +13,6 @@ import (
 
 const (
 	fsctlGetRetrievalPointers = 0x00090073
-	fsctlGetNtfsVolumeData    = 0x00090064
-	ioctlStorageGetDevNumber  = 0x002D1080
-	ioctlDiskGetLengthInfo    = 0x0007405C
 
 	fileReadAttributes     = 0x00000080
 	fileFlagBackupSemantic = 0x02000000
@@ -62,19 +59,27 @@ func (c *Client) call(code uint32, inPtr *byte, inLen uint32, outPtr *byte, outL
 
 func (c *Client) GetGlobalStatus() (GlobalStatus, error) {
 	var out GlobalStatus
-	_, err := c.call(IoctlGetGlobalStatus, nil, 0, (*byte)(unsafe.Pointer(&out)), uint32(unsafe.Sizeof(out)))
-	return out, err
+	want := uint32(unsafe.Sizeof(out))
+	n, err := c.call(IoctlGetGlobalStatus, nil, 0, (*byte)(unsafe.Pointer(&out)), want)
+	if err != nil {
+		return GlobalStatus{}, err
+	}
+	if n != want {
+		return GlobalStatus{}, fmt.Errorf("invalid global status size %d (want %d)", n, want)
+	}
+	return out, nil
 }
 
 func (c *Client) ListVolumes() ([]VolumeInfo, error) {
 	var list VolumeList
-	_, err := c.call(IoctlListVolumes, nil, 0, (*byte)(unsafe.Pointer(&list)), uint32(unsafe.Sizeof(list)))
+	want := uint32(unsafe.Sizeof(list))
+	got, err := c.call(IoctlListVolumes, nil, 0, (*byte)(unsafe.Pointer(&list)), want)
 	if err != nil {
 		return nil, err
 	}
 	n := list.Count
-	if n > MaxVolumes {
-		n = MaxVolumes
+	if got != want || n > MaxVolumes {
+		return nil, fmt.Errorf("invalid volume list (%d bytes, %d volumes)", got, n)
 	}
 	res := make([]VolumeInfo, n)
 	copy(res, list.Volumes[:n])
@@ -157,37 +162,27 @@ func (c *Client) DetachCowLog(volumeID uint32, flushFirst bool) error {
 }
 
 func (c *Client) HotPackSave(req HotPackRequest) (HotPackResponse, error) {
-	var resp HotPackResponse
-	_, err := c.call(
-		IoctlHotPackSave,
-		(*byte)(unsafe.Pointer(&req)), uint32(unsafe.Sizeof(req)),
-		(*byte)(unsafe.Pointer(&resp)), uint32(unsafe.Sizeof(resp)),
-	)
-	return resp, err
+	return c.hotPack(IoctlHotPackSave, &req)
 }
 
 func (c *Client) HotPackLoad(req HotPackRequest) (HotPackResponse, error) {
-	var resp HotPackResponse
-	_, err := c.call(
-		IoctlHotPackLoad,
-		(*byte)(unsafe.Pointer(&req)), uint32(unsafe.Sizeof(req)),
-		(*byte)(unsafe.Pointer(&resp)), uint32(unsafe.Sizeof(resp)),
-	)
-	return resp, err
+	return c.hotPack(IoctlHotPackLoad, &req)
 }
 
-// VolumeDiskInfo maps a drive letter (e.g. "C:") to its DiskNumber, PartitionNumber,
-// NTFS BytesPerCluster, and live NTFS $Mft byte offset (for HotPack offline-modification anchor).
-type VolumeDiskInfo struct {
-	DriveLetter      string
-	DiskNumber       uint32
-	PartitionNumber  uint32
-	BytesPerSector   uint32
-	BytesPerCluster  uint64
-	TotalClusters    uint64
-	VolumeBytes      uint64
-	MftByteOffset    uint64
-	NtfsSerialNumber uint64
+func (c *Client) hotPack(code uint32, req *HotPackRequest) (HotPackResponse, error) {
+	var resp HotPackResponse
+	want := uint32(unsafe.Sizeof(resp))
+	n, err := c.call(
+		code, (*byte)(unsafe.Pointer(req)), uint32(unsafe.Sizeof(*req)),
+		(*byte)(unsafe.Pointer(&resp)), want,
+	)
+	if err != nil {
+		return HotPackResponse{}, err
+	}
+	if n != want {
+		return HotPackResponse{}, fmt.Errorf("HotPack IOCTL %#x returned %d bytes, expected %d", code, n, want)
+	}
+	return resp, nil
 }
 
 func normalizeDriveLetter(driveLetter string) string {
@@ -198,8 +193,11 @@ func normalizeDriveLetter(driveLetter string) string {
 	return strings.ToUpper(dl)
 }
 
-func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
+func queryDrive(driveLetter string, requireNTFS bool) (VolumeDiskInfo, error) {
 	dl := normalizeDriveLetter(driveLetter)
+	if len(dl) != 2 || dl[1] != ':' || dl[0] < 'A' || dl[0] > 'Z' {
+		return VolumeDiskInfo{}, fmt.Errorf("expected a drive letter, got %q", driveLetter)
+	}
 	volPath := `\\.\` + dl
 	p, err := syscall.UTF16PtrFromString(volPath)
 	if err != nil {
@@ -219,67 +217,11 @@ func QueryDriveDiskInfo(driveLetter string) (VolumeDiskInfo, error) {
 	}
 	defer syscall.CloseHandle(h)
 
-	info := VolumeDiskInfo{
-		DriveLetter:     dl,
-		BytesPerSector:  512,
-		BytesPerCluster: 4096,
-	}
-
-	// 1. IOCTL_STORAGE_GET_DEVICE_NUMBER -> { DeviceType(u32), DeviceNumber(u32), PartitionNumber(u32) }
-	var devNum [12]byte
-	var ret uint32
-	if err := syscall.DeviceIoControl(h, ioctlStorageGetDevNumber, nil, 0, &devNum[0], uint32(len(devNum)), &ret, nil); err == nil && ret >= 12 {
-		info.DiskNumber = binary.LittleEndian.Uint32(devNum[4:8])
-		info.PartitionNumber = binary.LittleEndian.Uint32(devNum[8:12])
-	}
-
-	// 2. IOCTL_DISK_GET_LENGTH_INFO -> exact raw partition byte length matching kernel Ext->VolumeBytes
-	var lenBuf [8]byte
-	if err := syscall.DeviceIoControl(h, ioctlDiskGetLengthInfo, nil, 0, &lenBuf[0], 8, &ret, nil); err == nil && ret >= 8 {
-		info.VolumeBytes = binary.LittleEndian.Uint64(lenBuf[0:8])
-	}
-
-	// 3. FSCTL_GET_NTFS_VOLUME_DATA -> VolumeSerialNumber @ 0 (i64), TotalClusters @ 16 (i64),
-	//    BytesPerSector @ 40 (u32), BytesPerCluster @ 44 (u32), MftStartLcn @ 64 (i64)
-	var ntfsBuf [128]byte
-	if err := syscall.DeviceIoControl(h, fsctlGetNtfsVolumeData, nil, 0, &ntfsBuf[0], uint32(len(ntfsBuf)), &ret, nil); err == nil && ret >= 72 {
-		info.NtfsSerialNumber = binary.LittleEndian.Uint64(ntfsBuf[0:8])
-		totClust := int64(binary.LittleEndian.Uint64(ntfsBuf[16:24]))
-		bps := binary.LittleEndian.Uint32(ntfsBuf[40:44])
-		if bps >= 512 && bps <= 4096 {
-			info.BytesPerSector = bps
-		}
-		bpc := uint64(binary.LittleEndian.Uint32(ntfsBuf[44:48]))
-		if bpc >= 512 && bpc <= 65536 {
-			info.BytesPerCluster = bpc
-		}
-		if totClust > 0 {
-			info.TotalClusters = uint64(totClust)
-			if info.VolumeBytes == 0 {
-				info.VolumeBytes = uint64(totClust) * info.BytesPerCluster
-			}
-		}
-		mftLcn := binary.LittleEndian.Uint64(ntfsBuf[64:72])
-		if mftLcn > 0 {
-			info.MftByteOffset = mftLcn * info.BytesPerCluster
-		}
-	}
-
-	// 4. Read raw VBR sector 0 (512B @ offset 0) to extract exact 64-bit LE VolumeSerialNumber @ 0x48
-	//    matching kernel Phase-0 sector-0 identity verification byte-for-byte!
-	var sec0 [512]byte
-	var nRead uint32
-	var ov0 syscall.Overlapped
-	if rerr := syscall.ReadFile(h, sec0[:], &nRead, &ov0); rerr == nil && nRead == 512 {
-		if string(sec0[0x03:0x0B]) == "NTFS    " {
-			vbrSerial := binary.LittleEndian.Uint64(sec0[0x48:0x50])
-			if vbrSerial != 0 {
-				info.NtfsSerialNumber = vbrSerial
-			}
-		}
-	}
-
-	return info, nil
+	return readDriveInfo(dl, requireNTFS, func(code uint32, out []byte) (uint32, error) {
+		var ret uint32
+		err := syscall.DeviceIoControl(h, code, nil, 0, &out[0], uint32(len(out)), &ret, nil)
+		return ret, err
+	})
 }
 
 // QueryHandlePhysicalExtents extracts physical byte extents on the volume directly from an already-open
@@ -289,8 +231,8 @@ func QueryHandlePhysicalExtents(handle uintptr, label string, bytesPerCluster ui
 }
 
 func queryHandlePhysicalExtents(h syscall.Handle, label string, bytesPerCluster uint64) ([]CowExtent, error) {
-	if bytesPerCluster == 0 {
-		bytesPerCluster = 4096
+	if !validClusterBytes(bytesPerCluster) {
+		return nil, fmt.Errorf("%s: invalid NTFS cluster size %d", label, bytesPerCluster)
 	}
 	var extents []CowExtent
 	var startVcn int64 = 0
@@ -316,26 +258,29 @@ func queryHandlePhysicalExtents(h syscall.Handle, label string, bytesPerCluster 
 				return nil, fmt.Errorf("FSCTL_GET_RETRIEVAL_POINTERS failed on %s: %w", label, err)
 			}
 		}
-		if ret < 16 {
-			break
+		if ret < 16 || ret > uint32(len(outBuf)) {
+			return nil, fmt.Errorf("%s: invalid retrieval pointer length", label)
 		}
 		extentCount := binary.LittleEndian.Uint32(outBuf[0:4])
 		prevVcn := int64(binary.LittleEndian.Uint64(outBuf[8:16]))
+		if extentCount == 0 || extentCount > (ret-16)/16 || prevVcn != startVcn {
+			return nil, fmt.Errorf("%s: incomplete NTFS extent map", label)
+		}
 		for i := uint32(0); i < extentCount; i++ {
 			off := 16 + int(i)*16
-			if off+16 > int(ret) {
-				break
-			}
 			nextVcn := int64(binary.LittleEndian.Uint64(outBuf[off : off+8]))
 			lcn := int64(binary.LittleEndian.Uint64(outBuf[off+8 : off+16]))
 			clusters := nextVcn - prevVcn
 			if lcn < 0 {
 				return nil, fmt.Errorf("file %s contains sparse/unallocated hole; must be fully allocated", label)
 			}
-			if clusters > 0 {
-				ext := CowExtent{
-					StartByteOffset: uint64(lcn) * bytesPerCluster,
-					LengthBytes:     uint64(clusters) * bytesPerCluster,
+			if nextVcn <= prevVcn {
+				return nil, fmt.Errorf("%s: non-increasing VCN", label)
+			}
+			{
+				ext, xerr := physicalExtent(uint64(lcn), uint64(clusters), bytesPerCluster)
+				if xerr != nil {
+					return nil, xerr
 				}
 				// Merge contiguous adjacent extents automatically
 				if len(extents) > 0 {

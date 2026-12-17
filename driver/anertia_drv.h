@@ -36,10 +36,16 @@ IoGetDeviceAttachmentBaseRef(
 
 #include "../shared/anertia_ioctl.h"
 #include "../core/cache_core.h"
+#include "../core/read_epoch.h"
+#include "../core/boot_map.h"
+#include "../core/ram_pool.h"
 #include "../core/cow_log.h"
 #include "../core/hotpack.h"
+#include "read_window.h"
+#include "async_slots.h"
 
 /* Compile-time ABI layout verification (identical across x64 & ARM64) */
+C_ASSERT(sizeof(IC_IO_STATS) == 56);
 C_ASSERT(sizeof(IC_GLOBAL_STATUS) == 64);
 C_ASSERT(sizeof(IC_VOLUME_INFO) == 176);
 C_ASSERT(sizeof(IC_COW_ATTACH_REQUEST) == 1048);
@@ -63,31 +69,11 @@ C_ASSERT(sizeof(IC_ML_STATS) == 88);
 #define IC_SPINDLE_MASK              (IC_SPINDLE_SLOTS - 1u)
 #define IC_MAX_POPULATE_QUEUED       128L
 #define IC_POPULATE_MAX_BYTES        (128u * 1024u)
-#define IC_MAX_FREE_POPULATE_ITEMS   16L
-#define IC_MAX_READAHEAD_SLOTS       2u
-#define IC_MAX_INFLIGHT_ASYNC_WRITES 64u
-
-typedef struct _IC_ASYNC_WRITE_SLOT {
-    ULONGLONG Offset;
-    ULONGLONG End;
-    BOOLEAN   Active;
-} IC_ASYNC_WRITE_SLOT;
-
-struct _IC_POPULATE_ITEM;
-
-typedef struct _IC_READAHEAD_SLOT {
-    BOOLEAN                   Active;
-    ULONGLONG                 Offset;
-    ULONG                     Length;
-    struct _IC_POPULATE_ITEM *ReadyItem; /* Completed RA staged until consumed by foreground read */
-    KEVENT                    DoneEvent; /* NotificationEvent, initially signaled TRUE */
-} IC_READAHEAD_SLOT;
-
+#define IC_POPULATE_BUCKETS          3u
 /* Default registry parameter values */
 #define IC_DEFAULT_DEFER_MS       15000u
 #define IC_SAFE_DESKTOP_DEFER_MS  3000u
 #define IC_MIN_VOLUME_BYTES       (4ULL * 1024ULL * 1024ULL * 1024ULL) /* Skip tiny ESP/MSR/WinRE < 4 GiB */
-#define IC_MIN_BOOT_EXTENT_BYTES  (8ULL * 1024ULL * 1024ULL)            /* Minimum 8 MiB Phase-0 backing file */
 #define IC_DEFAULT_BOOT_WINDOW_MS 150000u
 
 /* Power-aware adaptive defer-write tiers */
@@ -119,8 +105,6 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_NONE = 0,
     IC_CMD_FLUSH,
     IC_CMD_SET_POLICY,
-    IC_CMD_LOW_MEMORY,
-    IC_CMD_MEM_RECOVERED,
     IC_CMD_GET_STATS,
     IC_CMD_GET_BOOT_TRACE,
     IC_CMD_PREFETCH,
@@ -136,12 +120,14 @@ typedef enum _IC_CMD_TYPE {
     IC_CMD_SET_ML_MODEL,
     IC_CMD_READ_ML_TRACE,
     IC_CMD_GET_ML_STATS,
+    IC_CMD_GET_IO_STATS,
     IC_CMD_SHUTDOWN_FLUSH
 } IC_CMD_TYPE;
 
 typedef struct _IC_WORKER_CMD {
     LIST_ENTRY  ListEntry;
     IC_CMD_TYPE Type;
+    ULONGLONG   OrderedBefore; /* snapshot of older ordered IRPs under QueueLock */
     KEVENT      DoneEvent;
     NTSTATUS    Status;
 
@@ -188,10 +174,12 @@ typedef struct _IC_VOLUME_EXT {
     BOOLEAN         SingleDiskExtent;
     BOOLEAN         IsRotationalHdd;
     BOOLEAN         IsRemovable;
-    BOOLEAN         UserCustomMaxRam;
     BOOLEAN         UserCustomDefer;
+    BOOLEAN         CowFailureWriteThrough;
     BOOLEAN         UserCustomHonorFlush;
     BOOLEAN         Phase0BootChecked;
+    BOOLEAN         BeforeCacheIo;      /* Data I/O forwarded before activation, protected by QueueLock */
+    volatile LONG   EarlyCowUnavailable;
     BOOLEAN         Phase0CowArmed;
     BOOLEAN         EarlyHotPackArmed;
     BOOLEAN         LowerFlushUnsupported;
@@ -199,8 +187,10 @@ typedef struct _IC_VOLUME_EXT {
     volatile LONG   EarlyHotPackLoaded;
     volatile LONG   MlEnabled;          /* 1 = ML GBDT engine active, 0 = Pure ARC */
     IC_COW_EXTENT   Phase0CowExtent;
-    IC_COW_EXTENT   EarlyHotPackExtent;
+    IC_COW_EXTENT   EarlyHotPackExtents[IC_BOOT_HOTPACK_EXTENTS];
+    ic_u32          EarlyHotPackCount;
     volatile LONG   CachingActive;      /* 1 = intercepted by worker thread, 0 = direct pass-through */
+    volatile LONG   PermanentBypass;    /* Confirmed non-rotating disk, immutable until detach */
     volatile LONG   StoppingCache;      /* 1 = stop/cleanup serialization guard */
     volatile LONG   Paused;             /* 1 = user paused */
     volatile LONG   LowMemShrunk;       /* 1 = shrunk under memory pressure */
@@ -218,46 +208,57 @@ typedef struct _IC_VOLUME_EXT {
     ULONG           UserDeferWriteMs;
     ULONG           MaxRamMb;
     ULONG           MinRamMb;
+    /* Requested caps and EWMA history are separate from applied worker limits. */
+    ic_u32          UserMaxBlocks;
+    ic_u32          UserMinBlocks;
+    IC_POOL_HISTORY PoolHistory;
     BOOLEAN         HonorAppFlush;
     BOOLEAN         UserHonorAppFlush;
 
     /* Non-paged IRP & control queues processed at PASSIVE_LEVEL by per-volume worker thread */
     KSPIN_LOCK      QueueLock;
+    IC_READ_EPOCH   ReadEpoch;
+    KEVENT          EpochEmpty;
+    KEVENT          PausedIoEmpty;
+    LONG            PausedIo;
+    LONG            PausedQueueOnly;    /* Direct paused I/O closed until queued fences finish */
+    ULONGLONG       OrderedIssued;
+    ULONGLONG       OrderedTaken;
+    IC_IO_STATS     IoStats;
     LIST_ENTRY      ReadQueue;          /* Foreground reads (highest priority!) */
     LIST_ENTRY      WriteQueue;         /* Writes & flushes */
     LIST_ENTRY      CmdQueue;           /* Synchronous maintenance / IOCTL commands */
     LIST_ENTRY      PopulateQueue;      /* Completed async clean reads queued for L1 population */
-    LIST_ENTRY      FreePopulateList;   /* Recycled 128 KiB NonPagedPoolNx bounce/populate pool */
+    LIST_ENTRY      FreePopulateList[IC_POPULATE_BUCKETS];
     volatile LONG   PendingReads;
     volatile LONG   PopulateQueued;     /* Bounded at IC_MAX_POPULATE_QUEUED */
-    volatile LONG   FreePopulateCount;  /* Bounded at IC_MAX_FREE_POPULATE_ITEMS (max 2 MiB/vol) */
+    ULONG           FreePopulateCount[IC_POPULATE_BUCKETS]; /* QueueLock protects 4/64/128 KiB bins */
+    IC_READ_WINDOW  ReadWindow;         /* Updated by worker with exclusive cache access */
     volatile LONG   InflightAsyncReads; /* Concurrent lower-driver NCQ async reads & read-aheads */
     volatile LONG   InflightAsyncWrites;/* Concurrent lower-driver NCQ async bypass writes */
-    IC_ASYNC_WRITE_SLOT AsyncWriteSlots[IC_MAX_INFLIGHT_ASYNC_WRITES]; /* Active async write ranges (prevents WAW reordering!) */
+    IC_ASYNC_IO_SLOT AsyncWriteSlots[IC_MAX_INFLIGHT_ASYNC_WRITES];
+    IC_ASYNC_IO_SLOT AsyncReadSlots[IC_MAX_INFLIGHT_ASYNC_READS];
+    KEVENT          RangeProgressEvent; /* Only the volume worker waits for conflicting ranges. */
+    BOOLEAN         RangeWaiter;        /* QueueLock protects slots and waiter registration. */
     IC_READAHEAD_SLOT   RaSlots[IC_MAX_READAHEAD_SLOTS];               /* Back-to-back async sequential read-ahead slots */
     ULONGLONG       SeqNextOff;         /* Worker-thread only: expected next sequential read offset */
     ULONG           SeqLastLen;         /* Worker-thread only: last sequential read length */
     ULONG           SeqStreak;          /* Worker-thread only: consecutive sequential read count */
     ULONGLONG       LastForegroundReadMs; /* Worker-thread only: timestamp of latest foreground read */
     volatile LONG64 WriteGen;           /* Monotonic write epoch guarding async L1 populate */
+    BOOLEAN         ActivationPublished;
+    KEVENT          ActivationReady;
     KEVENT          WorkEvent;
     KEVENT          AsyncIoDrainEvent;  /* NotificationEvent: signaled when both InflightAsync == 0 */
     PETHREAD        WorkerThreadObj;
 
-    /* Portable C11 cache & CoW engine (owned exclusively by the Volume Worker Thread -> zero lock contention!) */
+    /* Portable C11 cache & CoW engine (worker writes, epoch readers share a stable view) */
     IC_CACHE       *Cache;
     IC_COW_LOG     *CowLog;
     IC_DISK_OPS     DiskOps;
     PFILE_OBJECT    CowOwnerCtrlFileObj; /* Control device FILE_OBJECT when IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE is set */
     PFILE_OBJECT    CowBackingFileObj;   /* Kernel-referenced backing FILE_OBJECT pinning outer-track clusters */
 
-    /* Post-seal HotPack coherence tracking (owned exclusively by Volume Worker Thread!) */
-    BOOLEAN         HotPackSealed;
-    BOOLEAN         HotPackFinalizedOnDisk;
-    ULONG           HotPackExtentCount;
-    IC_COW_EXTENT   HotPackExtents[IC_MAX_COW_EXTENTS];
-    ic_u64         *HotPackPostSealDirty; /* Heap-allocated IC_HOTPACK_MAX_EXCLUDED entries */
-    ULONG           HotPackPostSealCount;
 } IC_VOLUME_EXT;
 
 /* Global driver state */
@@ -270,7 +271,8 @@ typedef struct _IC_GLOBALS {
     ULONG           RegDeferWriteMs;
     ULONG           RegMaxRamMb;
     ULONG           RegMinRamMb;
-    ULONG           RegHonorAppFlush;
+    volatile LONG   LegacyMaxRamMb;     /* ABI 1 per-volume caps until an explicit global policy */
+    volatile LONG   RegCowStrictFlush;   /* Applied only when CoW is attached and pinned */
     ULONG           RegForceAllDisks;        /* Debug/VM override: bypass !IsRotationalHdd SSD check only */
     ULONG           RegCacheNonSystemDisks;  /* 0 (default) = cache ONLY partitions on SystemDiskNumber */
     volatile LONG   RegPowerPolicyMode;      /* 0=Auto, 1=ForceAggressive15s, 2=ForceSafeDesktop3s */
@@ -280,16 +282,24 @@ typedef struct _IC_GLOBALS {
     /* Boot-Start Phase-0 persisted system-volume extents (verified against sector-0 NTFS serial!) */
     ULONGLONG       RegBootVolumeBytes;
     ULONGLONG       RegBootNtfsSerial;
-    ULONG           RegBootCowArmed;
+    volatile LONG   RegBootCowArmed;
     ULONGLONG       RegBootCowOffset;
     ULONGLONG       RegBootCowLength;
     ULONG           RegBootHotPackArmed;
     ULONGLONG       RegBootHotPackOffset;
     ULONGLONG       RegBootHotPackLength;
+    BOOLEAN         RegBootHotPackMapPresent;
+    UCHAR           RegBootHotPackMap[IC_BOOT_MAP_BYTES];
 
     volatile LONG   SystemDiskNumber;        /* Physical DiskNumber hosting \SystemRoot (-1 until resolved) */
     KMUTEX          ProbeMutex;              /* Serializes PASSIVE_LEVEL volume activation & system-disk discovery */
     KMUTEX          PowerMutex;              /* Serializes PASSIVE_LEVEL power-tier transitions & emergency flushes */
+
+    /* BudgetMutex serializes activation, demand sampling and shrink-before-grow.
+     * Keep the planning workspace here, off the kernel stack and available under pressure. */
+    KMUTEX          BudgetMutex;
+    BOOLEAN         BudgetPressure;
+    IC_POOL_ROW     BudgetRows[IC_MAX_VOLUMES];
 
     FAST_MUTEX      VolumeListLock;
     IC_VOLUME_EXT  *Volumes[IC_MAX_VOLUMES];
@@ -319,7 +329,9 @@ void      IcReloadDynamicPowerRegistryParams(void);
 void      IcClearBootCowArmedRegistry(void);
 NTSTATUS  IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext);
 void      IcTryResolveAndActivateSystemVolumes(void);
-void      IcRebalanceActiveVolumeBudgets(void);
+NTSTATUS  IcRebalanceActiveVolumeBudgets(const IC_POLICY_REQUEST *Policy);
+NTSTATUS  IcSetVolumePolicy(IC_POLICY_REQUEST *Policy);
+NTSTATUS  IcPollMemoryBudgets(BOOLEAN Pressure);
 void      IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty);
 NTSTATUS  IcSendSyncIoctl(
     PDEVICE_OBJECT TargetDevice,
@@ -339,8 +351,8 @@ NTSTATUS  IcShutdownVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcFlushAndInvalidateVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcPauseVolumeSync(IC_VOLUME_EXT *Ext);
 NTSTATUS  IcResizeVolumeSync(IC_VOLUME_EXT *Ext, ULONGLONG NewVolumeBytes);
-void      IcFlushAllVolumesSync(BOOLEAN DestageCow);
-void      IcShutdownAllVolumesSync(void);
+NTSTATUS  IcFlushAllVolumesSync(BOOLEAN DestageCow);
+NTSTATUS  IcShutdownAllVolumesSync(void);
 void      IcAutoDetachCowOnControlCleanup(PFILE_OBJECT CtrlFileObj);
 NTSTATUS  IcStartVolumeWorker(IC_VOLUME_EXT *Ext);
 void      IcStopVolumeWorker(IC_VOLUME_EXT *Ext);

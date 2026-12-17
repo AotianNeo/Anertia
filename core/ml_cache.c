@@ -63,6 +63,10 @@ struct _IC_ML_STATE {
     /* Lock-free 4096-entry per-volume trace ring buffer (64 KiB) */
     ic_u64            ring_head;
     ic_u64            ring_tail;
+    ic_u32            sample_pos;
+    ic_u32            demand_count;
+    ic_u32            context_left;
+    ic_u16            gap_pending;
     IC_ML_TRACE_EVENT ring[IC_ML_TRACE_RING_CAPACITY];
 
     /* Telemetry counters */
@@ -567,6 +571,13 @@ void ic_ml_set_cache_capacity(IC_ML_STATE *ml, ic_u32 target_blocks) {
 
 void ic_ml_set_enabled(IC_ML_STATE *ml, int enabled) {
     if (!ml) return;
+    if ((enabled != 0) != (ml->ml_enabled != 0)) {
+        ml->ring_tail = ml->ring_head;
+        ml->sample_pos = 0u;
+        ml->demand_count = 0u;
+        ml->context_left = 0u;
+        ml->gap_pending = IC_ML_EVT_GAP_BEFORE;
+    }
     ml->ml_enabled = enabled ? 1 : 0;
 }
 
@@ -867,8 +878,45 @@ void ic_ml_trace_push(
     ic_u32 zone_pct,
     ic_u32 fill_pct
 ) {
-    if (!ml) return;
-    if ((ml->ring_head - ml->ring_tail) >= (ic_u64)IC_ML_TRACE_RING_CAPACITY) {
+    if (!ml || !ml->ml_enabled) return;
+    const ic_u64 used = ml->ring_head - ml->ring_tail;
+    if (used >= IC_ML_TRACE_SAMPLE_START) {
+        /* Eviction notifications are never I/O in either the Markov or
+         * Belady stream. Suppress only metadata, keeping any real gap
+         * pending until a retained I/O can carry it. */
+        if ((flags & (IC_ML_EVT_EVICT | IC_ML_EVT_READ | IC_ML_EVT_WRITE)) == IC_ML_EVT_EVICT) {
+            if (flags & IC_ML_EVT_GAP_BEFORE) ml->gap_pending = IC_ML_EVT_GAP_BEFORE;
+            return;
+        }
+        /* The worker is the only producer and consumer. Occupancy provides
+         * backpressure without a clock read or a lock in the I/O path.
+         * Keep demand misses and reuse evidence even in a hot-hit flood. */
+        const int demand = (flags & IC_ML_EVT_READ) != 0u &&
+            (flags & IC_ML_EVT_BYPASS) == 0u &&
+            ((flags & (IC_ML_EVT_MISS | IC_ML_EVT_PARTIAL_HIT | IC_ML_EVT_SHADOW_HIT)) != 0u ||
+             (flags & (IC_ML_EVT_HIT | IC_ML_EVT_PREFETCH)) == (IC_ML_EVT_HIT | IC_ML_EVT_PREFETCH));
+        if (ml->context_left) {
+            /* Once started, retain the entire run across partial drains. */
+            --ml->context_left;
+        } else if (demand) {
+            /* Mixed traffic near saturation can otherwise leave only isolated
+             * misses. At most 511 extra records per 2048 high-water demands.
+             * A contiguous miss stream needs no additional context. */
+            if (used >= IC_ML_TRACE_HIGH_WATER) {
+                if (ml->demand_count < IC_ML_TRACE_CONTEXT_EVERY) ++ml->demand_count;
+                if (ml->demand_count == IC_ML_TRACE_CONTEXT_EVERY && ml->gap_pending) {
+                    ml->demand_count = 0u;
+                    ml->context_left = IC_ML_TRACE_SAMPLE_RUN - 1u;
+                }
+            }
+        } else if (used >= IC_ML_TRACE_HIGH_WATER ||
+                   (ml->sample_pos++ & (IC_ML_TRACE_SAMPLE_PERIOD - 1u)) >= IC_ML_TRACE_SAMPLE_RUN) {
+            /* Carry the boundary across partial drains and empty polls. */
+            ml->gap_pending = IC_ML_EVT_GAP_BEFORE;
+            return;
+        }
+    }
+    if (used >= (ic_u64)IC_ML_TRACE_RING_CAPACITY) {
         ml->ring_tail++;
         ml->stats.trace_dropped++;
     }
@@ -876,7 +924,8 @@ void ic_ml_trace_push(
     IC_ML_TRACE_EVENT *ev = &ml->ring[ml->ring_head & (ic_u64)IC_ML_TRACE_RING_MASK];
     ev->block_idx = block_idx;
     ev->sectors   = (sectors == 0u) ? 1u : ((sectors > 65535u) ? 65535u : (ic_u16)sectors);
-    ev->flags     = flags;
+    ev->flags     = (ic_u16)(flags | ml->gap_pending);
+    ml->gap_pending = 0u;
     if (reuse_ops == (~0ULL) || reuse_ops >= 65535ULL) {
         ev->delta_ops_bucket = 0xFFFFu;
     } else {
@@ -912,6 +961,13 @@ ic_u32 ic_ml_trace_drain(
         dst->reserved         = src->reserved;
     }
     ml->ring_tail += (ic_u64)take;
+    if (avail - take < IC_ML_TRACE_SAMPLE_START) {
+        /* A new pressure episode starts with a full ordinary window. A
+         * pending gap must still mark the first event after the drain. */
+        ml->sample_pos = 0u;
+        ml->demand_count = 0u;
+        ml->context_left = 0u;
+    }
     return take;
 }
 

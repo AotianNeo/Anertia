@@ -1,14 +1,13 @@
 package tuner
 
 import (
-	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestEnsurePreallocatedAndSuperblockZero(t *testing.T) {
+func TestEnsurePreallocatedAndPreserve(t *testing.T) {
 	tmp := t.TempDir()
 	fp := filepath.Join(tmp, CowFileName)
 
@@ -33,28 +32,6 @@ func TestEnsurePreallocatedAndSuperblockZero(t *testing.T) {
 		t.Fatalf("EnsurePreallocatedFileAtLeast(8) = (%v, %v), want (false, nil)", created, err)
 	}
 
-	// Write non-zero header, then ZeroCowSuperblock must wipe first 16 KiB while preserving file size
-	if err := os.WriteFile(fp, bytes.Repeat([]byte{0xAA}, 8*1024*1024), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := ZeroCowSuperblock(fp); err != nil {
-		t.Fatalf("ZeroCowSuperblock failed: %v", err)
-	}
-	raw, err := os.ReadFile(fp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(raw) != 8*1024*1024 {
-		t.Fatalf("len(raw) = %d, want %d", len(raw), 8*1024*1024)
-	}
-	for i := 0; i < 16*1024; i++ {
-		if raw[i] != 0 {
-			t.Fatalf("byte %d not zeroed: 0x%02x", i, raw[i])
-		}
-	}
-	if raw[16*1024] != 0xAA {
-		t.Fatalf("byte beyond 16 KiB altered: 0x%02x", raw[16*1024])
-	}
 }
 
 func TestComputeAdaptiveBackingSizes(t *testing.T) {

@@ -6,8 +6,6 @@ func EnableManageVolumePrivilege() {}
 
 func PreallocateFileAllocationSize(uintptr, int64) error { return nil }
 
-func FastPreallocateFileValidData(uintptr, int64) error { return errNotWindows }
-
 func ClearSystemHiddenAttrs(string) {}
 
 func EnsureContiguousOuterTrack(string, string, int, bool) (OuterTrackMetrics, error) {

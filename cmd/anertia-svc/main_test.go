@@ -14,7 +14,7 @@ func TestTG03_CowFailureWriteThroughFallbackPolicy(t *testing.T) {
 	if req.VolumeID != 3 {
 		t.Fatalf("VolumeID = %d, want 3", req.VolumeID)
 	}
-	if (req.SetMask&ioctl.PolicySetDeferMs) == 0 || (req.SetMask&ioctl.PolicySetHonorAppFlush) == 0 {
+	if req.SetMask != ioctl.PolicySetDeferMs|ioctl.PolicySetHonorAppFlush|ioctl.PolicyCowFallback {
 		t.Fatalf("fallback policy SetMask missing required bits: 0x%x", req.SetMask)
 	}
 	if req.DeferWriteMs != 0 || req.HonorAppFlush != 1 {

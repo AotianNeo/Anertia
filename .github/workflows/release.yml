@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.2)'
+        description: 'Release tag (e.g. v1.3.0)'
         required: true
         type: string
 
@@ -29,7 +29,7 @@ jobs:
           version: latest
       - name: Run C11 Core + ML ASan/UBSan Suites & 7200-RPM Physics A/B Benchmarks
         run: |
-          make test test-ml bench-physics bench-ml
+          make test test-ml test-optimized bench-physics bench-ml
           make clean
       - name: Run Go Tests & Windows Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
         working-directory: cmd
@@ -74,6 +74,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: latest
+
+      - name: Test native state directory, journal publication and recovery archive
+        shell: pwsh
+        working-directory: cmd
+        run: |
+          go test -count=1 -v -run '^(TestWindowsProtectedState|TestCowPublicationLockSurvivesStalePathAndSerializes|TestRemovalArchivesNativeParameters|TestCowPublicationFailureMatrix|TestCowPublishCannotClobberRacingCreator)$' ./internal/ioctl ./internal/tuner ./internal/peinject
+          if ($LASTEXITCODE -ne 0) { throw "Windows state and recovery checks failed" }
 
       - uses: NuGet/setup-nuget@v2
 
@@ -461,23 +468,16 @@ jobs:
           $zipX64   = "dist\Anertia-$tag-win-x64.zip"
           $zipArm64 = "dist\Anertia-$tag-win-arm64.zip"
           $notes = @"
-          ## Anertia $tag — Zero-Inertia Kernel Storage Engine for Windows 7 SP1, Windows 8.1, Windows 10, Windows 11 & WinPE (x64 & ARM64)
+          ## Anertia $tag for Windows x64 and ARM64
 
-          *Etymology: Greek **an-** ("without") + **inertia** ("mechanical rotational & actuator mass inertia").*
-
-          ### Highlights in $tag
-          - **Unified Windows 7 SP1 (KB4474419) / 8.1 / 10 / 11 x64 Driver & Zero-UCRT Native GUI (`v1.2.2`)**:
-            - **Single Universal x64 Kernel Binary**: Runtime `RtlGetVersion` NX pool & `MdlMappingNoExecute` opt-in (`NonPagedPoolNx` on NT >= 6.2, `NonPagedPool` on Win7 SP1), `/SUBSYSTEM:NATIVE,6.01` + `BufferOverflowK.lib` (zero `ExAllocatePool2`, zero `int 0x29` `__fastfail`).
-            - **Zero-UCRT Native Direct2D Installer & CLI/Service**: x64 binaries built with `go-legacy-win7` + `llvm-mingw msvcrt` import only inbox Win7 SP1 system DLLs (`d2d1`, `DWrite`, `GDI32`, `ole32`, `KERNEL32`, `msvcrt`), with 3-tier DPI cascade, DirectWrite font & software D2D fallbacks, Win7/8.1 `pnputil -e`/`-f -d` support, and PowerShell 2.0 script compatibility.
-            - **Live Windows 7 SP1 x64 7200-RPM Verification**: Booting real Win7 Ultimate SP1 (`6.1.7601`) off 7200-RPM PlatterSim AHCI `C:` — cold boot `97.19 s -> 63.57 s` (`-34.6%`, seeks `-48.9%`), pure-cold 256 MiB 128K seq read `1.43x`, System32 `6.98x`/`84.33x`, rand 4K `13.63x`, mixed 70R/30W `10.16x`, `0` BSODs, `0` SHA-256 mismatches, `0` uninstall residuals.
-          - **Zero-Missed-Revolution Cold Sequential Read Pipeline**:
-            - **Read-First Worker Preemption + 16-Slot Recycled 128 KiB Bounce Pool + 2-Slot Async Sequential Read-Ahead (`ReadyItem` single-copy) + 500 ms Foreground-Read Grace Window**: Eliminates sequential Q1 missed revolutions on spinning 7200-RPM platters (`2.14x` faster pure-cold 256 MiB 128 KB sequential read `43.52 -> 93.33 MB/s`, `-76.8%` missed revolutions; `anertia-ctl bench` flipped `0.23x -> 1.35x`) while preserving exact `T1` / TinyLFU / online GBDT accounting and full Q8/Q16 NCQ SATF concurrency.
-          - **Machine-Learning Cache Engine (Control-Plane ML, O(1) Zero-FP Kernel Data-Plane)**:
-            - **Zero-FPU Q10 Integer GBDT Admission & 4-Way Belady Eviction**: Blocks one-shot cold scans (Defender / backups) from polluting hot RAM (`1.54x` faster live 7200-RPM Scan+Hot, `-28.5%` seeks, `0.36%` false bypass) with automatic circuit-breaker fallback.
-            - **Online Markov App-Launch Elevator Prefetcher**: Learns scattered cold DLL/app launch chains in user-mode `AnertiaSvc` and prefetches upcoming blocks in ascending LBA order (`8.20x` faster tail launch, `96.8%` precision, `-67.1%` disk reads).
-          - **Sub-30s 7200-RPM Cold Boot & Fail-Closed HotPack Coherence**: Preserves partial 4 KiB NTFS/registry boot blocks via `valid_mask`, cutting real 7200-RPM Win10 cold boot from **`110.99 s` to `28.05 s` (`3.96x`, `-90.1%` seeks)** — backed by single-use Consume-on-Load and shutdown finalization for 100% crash/upgrade safety.
-          - **64-Block Batched CoW Elevator Destage & Instant Container Allocation**: Cuts heavy CoW destage + integrity verification by **`7.28x`** (`205.7 s -> 28.3 s`), with in-place contiguous `SetFileValidData` allocation (zero unnecessary outer-track copy churn).
-          - **Single-File Multi-Language Native Direct2D/DirectWrite GUI Installer (`Anertia-Setup-x64.exe` / `Anertia-Setup-arm64.exe`)**: Standalone zero-dependency GUI supporting English, Simplified Chinese, Traditional Chinese, Japanese, and Korean on Live Windows 7 SP1 / 8.1 / 10 / 11 and WinPE.
+          ### Changes
+          - ABI 2. Upgrade the driver, service and tools together, then reboot.
+          - Concurrent L1 hits, range-aware I/O ordering, reusable read packets and scan detection.
+          - Shared RAM budgets and per-volume controls. Review legacy limits after an upgrade.
+          - Application flushes may use a pinned CoW journal. Strict home writes remain configurable.
+          - Early recovery checks, journal preservation on removal and recovery warnings in the UI.
+          - HotPack stores address hints. Prefetch reads current volume data in bounded batches.
+          - Cold boot and disk throughput depend on the target system. Test on a recoverable volume first.
 
           ### Downloads
           - **`Anertia-Setup-x64.exe`** — Standalone 1-click GUI Installer for Windows 7 SP1 / 8.1 / 10 / 11 & WinPE (**x64**)

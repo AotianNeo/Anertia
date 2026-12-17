@@ -25,7 +25,7 @@ jobs:
 
       - name: Compile & Run C11 Core + ML ASan/UBSan Suites & 7200-RPM Physics A/B Benchmarks
         run: |
-          make test test-ml bench-physics bench-ml
+          make test test-ml test-optimized bench-physics bench-ml
           make clean
 
       - name: Run Go Unit Tests & Cross-Compile Vet (CGO=0 CLI/Svc + CGO+Zig Direct2D GUI)
@@ -65,6 +65,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: latest
+
+      - name: Test native state directory, journal publication and recovery archive
+        shell: pwsh
+        working-directory: cmd
+        run: |
+          go test -count=1 -v -run '^(TestWindowsProtectedState|TestCowPublicationLockSurvivesStalePathAndSerializes|TestRemovalArchivesNativeParameters|TestCowPublicationFailureMatrix|TestCowPublishCannotClobberRacingCreator)$' ./internal/ioctl ./internal/tuner ./internal/peinject
+          if ($LASTEXITCODE -ne 0) { throw "Windows state and recovery checks failed" }
 
       - uses: NuGet/setup-nuget@v2
 
@@ -107,12 +114,12 @@ jobs:
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK x64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.2.2.0
+          .\driver\build_wdk.ps1 -Arch x64 -OutDir dist\package-x64 -WdkPackagesDir packages -DriverVersion 1.3.0.0
 
       - name: Build, Catalog, Verify & Test-Sign anertia.sys (WDK ARM64)
         shell: pwsh
         run: |
-          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.2.2.0
+          .\driver\build_wdk.ps1 -Arch arm64 -OutDir dist\package-arm64 -WdkPackagesDir packages -DriverVersion 1.3.0.0
 
       - name: Verify PE Headers (x64 6.01 & ARM64 10.00) & Digital Signatures
         shell: pwsh

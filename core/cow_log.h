@@ -4,6 +4,9 @@
 #include "cache_platform.h"
 #include "cache_core.h"
 
+/* One-shot staging page: magic, LE64 generation, LE64 length, then zeroes.
+ * The service writes this only on a newly created temporary file. */
+#define IC_COW_STAGE_MAGIC       "ANESTG01"
 #define IC_COW_SUPER_MAGIC       "ANERCOW1"
 #define IC_COW_SEG_MAGIC         "ANERSEG1"
 #define IC_COW_WRAP_MAGIC        "ANERWRP1"
@@ -15,11 +18,13 @@
 /* Bit 31 of IC_COW_SEG_ENTRY.payload_offset marks a 0-payload Tombstone invalidation entry (prevents WAW time-travel!) */
 #define IC_COW_ENTRY_FLAG_INVALIDATE 0x80000000u
 
-/* Three-state open mode: Phase-0 boot replay MUST use IC_COW_OPEN_RECOVER_ONLY (zero disk writes if unformatted!) */
+/* Open mode: Phase-0 boot replay MUST use IC_COW_OPEN_RECOVER_ONLY (zero disk writes if unformatted!) */
 typedef enum _IC_COW_OPEN_MODE {
     IC_COW_OPEN_RECOVER_ONLY      = 0,
     IC_COW_OPEN_FORMAT_FRESH      = 1,
-    IC_COW_OPEN_RECOVER_OR_FORMAT = 2
+    IC_COW_OPEN_RECOVER_OR_FORMAT = 2,
+    IC_COW_OPEN_ATTACH_CLEAN      = 3,
+    IC_COW_OPEN_PREPARE_STAGED    = 4
 } IC_COW_OPEN_MODE;
 
 #pragma pack(push, 1)
@@ -86,7 +91,10 @@ typedef struct _IC_COW_LOG IC_COW_LOG;
  *   - IC_COW_OPEN_RECOVER_ONLY: replays valid committed segments using final-winner tombstone semantics;
  *     returns NULL + IC_ERR_CORRUPT with ZERO disk writes if no valid superblock exists!
  *   - IC_COW_OPEN_FORMAT_FRESH: formats a fresh superblock with bumped generation.
- *   - IC_COW_OPEN_RECOVER_OR_FORMAT: recovers if valid superblock exists, otherwise formats fresh.
+ *   - IC_COW_OPEN_RECOVER_OR_FORMAT: legacy offline recovery/format after two successful reads.
+ *   - IC_COW_OPEN_ATTACH_CLEAN: live attach, reject any uncheckpointed segment without replay.
+ *   - IC_COW_OPEN_PREPARE_STAGED: format a marked staging file before publication.
+ * A failed read of either superblock is an error in every mode.
  */
 IC_COW_LOG *ic_cow_open(
     const IC_DISK_OPS *ops,
@@ -103,7 +111,7 @@ void ic_cow_close(IC_COW_LOG *log, int destage_before_close);
 int ic_cow_overlaps_region(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
 int ic_cow_overlaps_range64(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u64 len);
 
-/* Returns 1 if any redirected CoW sector currently intersects [byte_offset, byte_offset+len) */
+/* Includes already destaged sectors still protected against replay until checkpoint. */
 int ic_cow_has_active_range(const IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
 
 /* Commit a batch of scattered slices in a SINGLE contiguous sequential write into the CoW ring */
@@ -116,9 +124,12 @@ IC_RESULT ic_cow_append_batch(IC_COW_LOG *log, const IC_COW_WRITE_SLICE *slices,
 IC_RESULT ic_cow_read_block(IC_COW_LOG *log, ic_u64 block_idx, ic_u32 want_mask, ic_u8 *block_buf, ic_u32 *out_filled_mask);
 
 /* Invalidate redirected sectors when a direct write-around overwrites home LBAs (commits WAW Tombstone!) */
-void ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
+IC_RESULT ic_cow_invalidate_range(IC_COW_LOG *log, ic_u64 byte_offset, ic_u32 len);
 void ic_cow_invalidate_begin_batch(IC_COW_LOG *log);
-void ic_cow_invalidate_end_batch(IC_COW_LOG *log);
+IC_RESULT ic_cow_invalidate_end_batch(IC_COW_LOG *log);
+/* For callers that have already flushed the home writes in this batch. */
+IC_RESULT ic_cow_invalidate_end_batch_durable(IC_COW_LOG *log);
+int ic_cow_invalidation_pending(const IC_COW_LOG *log);
 
 /* Update tracked volume size on online extend/shrink & discard RAM-redirected sectors >= new_volume_bytes before shrink flush */
 void ic_cow_set_volume_bytes(IC_COW_LOG *log, ic_u64 new_volume_bytes);

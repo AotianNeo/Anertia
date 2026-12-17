@@ -50,6 +50,7 @@ type InjectOptions struct {
 	ForceAllDisks       bool   // Debug/VM flag: accelerate even non-rotational virtual disks on the system disk
 	CacheNonSystemDisks bool   // Default false (0): strictly cache only partitions on SystemDiskNumber
 	DisableTestSign     bool   // Used by Uninject: also turn off testsigning in BCD
+	ForceRemoval        bool   // Emergency: remove filter bindings and service keys only
 }
 
 type InjectReport struct {
@@ -294,9 +295,8 @@ func ShouldDisableTestSigningOnUninstall(priorTS uint32, priorKnown bool, disabl
 	return false, ""
 }
 
-// CleanAnertiaStateDir removes all Anertia backing containers, persisted ML models/temp files,
-// boot traces, relief-tweak markers (`.tuned_v1`), and service logs under dataDir, then removes
-// dataDir itself if empty. Used on Windows uninstall & WinPE uninject so reinstalls start clean.
+// CleanAnertiaStateDir removes disposable state only. Never unlink the CoW
+// journal, even if the recovery flag is absent or an older driver cleared it.
 func CleanAnertiaStateDir(dataDir string, clearAttrs func(string)) {
 	if dataDir == "" {
 		return
@@ -308,10 +308,10 @@ func CleanAnertiaStateDir(dataDir string, clearAttrs func(string)) {
 		_ = os.Remove(fp)
 	}
 	for _, name := range []string{
-		"anertia_cow.bin",
 		"anertia_hotpack.bin",
 		"ml_model.bin",
 		".tuned_v1",
+		".cow-publication.lock",
 		"anertia-svc.log",
 	} {
 		removeOne(filepath.Join(dataDir, name))
@@ -326,10 +326,12 @@ func CleanAnertiaStateDir(dataDir string, clearAttrs func(string)) {
 			}
 		}
 	}
-	if clearAttrs != nil {
-		clearAttrs(dataDir)
+	if entries, err := os.ReadDir(dataDir); err == nil && len(entries) == 0 {
+		if clearAttrs != nil {
+			clearAttrs(dataDir)
+		}
+		_ = os.Remove(dataDir)
 	}
-	_ = os.Remove(dataDir)
 }
 
 // IsValidSHA1Thumbprint validates a 40-character hexadecimal SHA-1 certificate thumbprint

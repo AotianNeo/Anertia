@@ -10,20 +10,20 @@ import (
 )
 
 var (
-	advapi32SCM             = syscall.NewLazyDLL("advapi32.dll")
-	procOpenSCManagerW      = advapi32SCM.NewProc("OpenSCManagerW")
-	procOpenServiceW        = advapi32SCM.NewProc("OpenServiceW")
-	procCloseServiceHandle  = advapi32SCM.NewProc("CloseServiceHandle")
-	procQueryServiceStatus  = advapi32SCM.NewProc("QueryServiceStatus")
-	procStartServiceW       = advapi32SCM.NewProc("StartServiceW")
-	procControlService      = advapi32SCM.NewProc("ControlService")
+	advapi32SCM            = syscall.NewLazyDLL("advapi32.dll")
+	procOpenSCManagerW     = advapi32SCM.NewProc("OpenSCManagerW")
+	procOpenServiceW       = advapi32SCM.NewProc("OpenServiceW")
+	procCloseServiceHandle = advapi32SCM.NewProc("CloseServiceHandle")
+	procQueryServiceStatus = advapi32SCM.NewProc("QueryServiceStatus")
+	procStartServiceW      = advapi32SCM.NewProc("StartServiceW")
+	procControlService     = advapi32SCM.NewProc("ControlService")
 )
 
 const (
-	scManagerConnect     = 0x0001
-	serviceQueryStatus   = 0x0004
-	serviceStartAccess   = 0x0010
-	serviceStopAccess    = 0x0020
+	scManagerConnect   = 0x0001
+	serviceQueryStatus = 0x0004
+	serviceStartAccess = 0x0010
+	serviceStopAccess  = 0x0020
 
 	svcStateStopped      = 0x00000001
 	svcStateStartPending = 0x00000002
@@ -141,4 +141,18 @@ func StartServiceAndWait(name string, timeout time.Duration) error {
 		time.Sleep(150 * time.Millisecond)
 	}
 	return fmt.Errorf("timed out waiting for service %s to reach RUNNING state", name)
+}
+
+func serviceRunning(name string) (bool, error) {
+	scm, svc, err := openSCMService(name, serviceQueryStatus)
+	if err != nil {
+		return false, err
+	}
+	defer procCloseServiceHandle.Call(scm)
+	defer procCloseServiceHandle.Call(svc)
+	var st scmServiceStatus
+	if r, _, e := procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st))); r == 0 {
+		return false, fmt.Errorf("QueryServiceStatus(%s): %w", name, e)
+	}
+	return st.CurrentState == svcStateRunning || st.CurrentState == svcStateStartPending, nil
 }

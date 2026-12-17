@@ -3,9 +3,10 @@
 package ioctl
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
-	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -30,7 +31,6 @@ const (
 	// FILE_INFO_BY_HANDLE_CLASS: FileAllocationInfo = 5 (from minwinbase.h)
 	fileAllocationInfoClass = uint32(5)
 
-	errorInvalidFunction  = syscall.Errno(1)
 	errorSharingViolation = syscall.Errno(32)
 )
 
@@ -76,9 +76,8 @@ var (
 var (
 	kernel32DLL                    = syscall.NewLazyDLL("kernel32.dll")
 	procSetFileInformationByHandle = kernel32DLL.NewProc("SetFileInformationByHandle")
-	procSetFilePointerEx           = kernel32DLL.NewProc("SetFilePointerEx")
-	procSetEndOfFile               = kernel32DLL.NewProc("SetEndOfFile")
-	procSetFileValidData           = kernel32DLL.NewProc("SetFileValidData")
+	procFinalFilePath              = kernel32DLL.NewProc("GetFinalPathNameByHandleW")
+	procVolumeName                 = kernel32DLL.NewProc("GetVolumeNameForVolumeMountPointW")
 
 	advapi32DLL               = syscall.NewLazyDLL("advapi32.dll")
 	procOpenProcessToken      = advapi32DLL.NewProc("OpenProcessToken")
@@ -88,7 +87,7 @@ var (
 
 // EnableManageVolumePrivilege enables SeManageVolumePrivilege in the current process token
 // (present but disabled by default in elevated Administrator tokens; required by ntfs.sys for
-// FSCTL_MARK_HANDLE, SetFileValidData (MUST be enabled BEFORE CreateFile!), and volume FSCTLs).
+// FSCTL_MARK_HANDLE and volume FSCTLs).
 func EnableManageVolumePrivilege() {
 	enableManageVolumePrivilege()
 }
@@ -183,7 +182,7 @@ func readNtfsVolumeBitmap(hVol syscall.Handle, totalClusters uint64) ([]byte, er
 			return nil, err
 		}
 	}
-	if ret <= 16 {
+	if ret <= 16 || ret > uint32(len(buf)) || binary.LittleEndian.Uint64(buf[:8]) != 0 || binary.LittleEndian.Uint64(buf[8:16]) < totalClusters || uint64(ret-16)*8 < totalClusters {
 		return nil, fmt.Errorf("FSCTL_GET_VOLUME_BITMAP returned short buffer (%d bytes)", ret)
 	}
 	return buf[16:ret], nil
@@ -208,148 +207,150 @@ func PreallocateFileAllocationSize(handle uintptr, totalBytes int64) error {
 	return nil
 }
 
-// FastPreallocateFileValidData instantaneously materializes a non-sparse NTFS backing file of exact
-// totalBytes in < 10 ms (zero full-file platter zero-fill!) using SetEndOfFile + SetFileValidData
-// under SeManageVolumePrivilege. Caller MUST apply SYSTEM/Admin-only ACL lockdown BEFORE calling
-// and overwrite header/superblock pages at offset 0 so stale disk clusters are never exposed.
-func FastPreallocateFileValidData(handle uintptr, totalBytes int64) error {
-	if handle == 0 || totalBytes <= 0 {
-		return fmt.Errorf("invalid handle or size")
+// Set FileBasicInfo on the checked handle. A path-based update would
+// resolve a second object after the exclusive open.
+func setStateFileAttributes(h syscall.Handle, flags uint32) error {
+	var info struct {
+		Times      [4]int64
+		Attributes uint32
+		Reserved   uint32
 	}
-	enableManageVolumePrivilege()
-	var newPos int64
-	// FILE_BEGIN = 0
-	r1, _, err1 := procSetFilePointerEx.Call(
-		handle,
-		uintptr(totalBytes),
-		uintptr(unsafe.Pointer(&newPos)),
-		0,
-	)
-	if r1 == 0 {
-		return fmt.Errorf("SetFilePointerEx: %w", err1)
-	}
-	r2, _, err2 := procSetEndOfFile.Call(handle)
-	if r2 == 0 {
-		return fmt.Errorf("SetEndOfFile: %w", err2)
-	}
-	r3, _, err3 := procSetFileValidData.Call(handle, uintptr(totalBytes))
-	if r3 == 0 {
-		return fmt.Errorf("SetFileValidData: %w", err3)
+	info.Attributes = flags
+	ok, _, err := procSetFileInformationByHandle.Call(uintptr(h), 0,
+		uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+	if ok == 0 {
+		return err
 	}
 	return nil
 }
 
-// ClearSystemHiddenAttrs resets SYSTEM/HIDDEN attributes back to FILE_ATTRIBUTE_NORMAL when unlocked
-// so os.OpenFile(O_CREATE|O_TRUNC) does not fail with ERROR_ACCESS_DENIED during resizing.
+// ClearSystemHiddenAttrs is best-effort cleanup of old or staged state files.
 func ClearSystemHiddenAttrs(filePath string) {
-	if p, err := syscall.UTF16PtrFromString(filePath); err == nil {
-		_ = syscall.SetFileAttributes(p, syscall.FILE_ATTRIBUTE_NORMAL)
+	if h, err := openPrivateBackingFile(filePath); err == nil {
+		defer syscall.CloseHandle(h)
+		_ = setStateFileAttributes(h, syscall.FILE_ATTRIBUTE_NORMAL)
 	}
 }
 
-// EnsureContiguousOuterTrack inspects filePath's physical extents and:
-//   - Fast-paths immediately with zero disk-copy I/O if the file is ALREADY 1 single contiguous extent
-//     (len(extents) == 1) and forceOuter is false!
-//   - Invokes FSCTL_GET_VOLUME_BITMAP (scanning from LCN 0 upward — outermost platter tracks!) + FSCTL_MOVE_FILE
-//     to defragment/consolidate whenever len(extents) > 1 or forceOuter is true.
-func EnsureContiguousOuterTrack(driveLetter string, filePath string, maxSplits int, forceOuter bool) (OuterTrackMetrics, error) {
-	if maxSplits <= 0 {
-		maxSplits = DefaultMaxOuterSplits
+// An NTFS LCN only identifies storage on its own volume. Check the volume
+// GUID of the opened handle, including when a parent is a mount point.
+func verifyFileVolume(hFile syscall.Handle, drive string) error {
+	root, err := syscall.UTF16PtrFromString(drive + "\\")
+	if err != nil {
+		return err
 	}
-	dinfo, derr := QueryDriveDiskInfo(driveLetter)
-	if derr != nil {
-		dinfo = VolumeDiskInfo{
-			DriveLetter:     normalizeDriveLetter(driveLetter),
-			BytesPerSector:  512,
-			BytesPerCluster: 4096,
+	var volume [64]uint16
+	ok, _, err := procVolumeName.Call(uintptr(unsafe.Pointer(root)), uintptr(unsafe.Pointer(&volume[0])), uintptr(len(volume)))
+	if ok == 0 {
+		return fmt.Errorf("query volume GUID for %s: %w", drive, err)
+	}
+	const volumeNameGUID = 1
+	path := make([]uint16, 512)
+	for {
+		n, _, err := procFinalFilePath.Call(uintptr(hFile), uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)), volumeNameGUID)
+		if n == 0 {
+			return fmt.Errorf("query backing file volume: %w", err)
 		}
+		if n < uintptr(len(path)) {
+			path = path[:n]
+			break
+		}
+		if n > 32768 || n == uintptr(len(path)) {
+			return fmt.Errorf("backing file path too long")
+		}
+		path = make([]uint16, n)
 	}
+	guid := syscall.UTF16ToString(volume[:])
+	final := syscall.UTF16ToString(path)
+	if len(guid) == 0 || len(final) < len(guid) || !strings.EqualFold(final[:len(guid)], guid) {
+		return fmt.Errorf("backing file is not on %s", drive)
+	}
+	return nil
+}
 
-	curExtents, err := QueryFilePhysicalExtents(filePath, dinfo.BytesPerCluster)
+// EnsureContiguousOuterTrack keeps CoW in a single run. A HotPack can
+// use a few large front-zone extents even if a later single run exists.
+func EnsureContiguousOuterTrack(driveLetter, filePath string, maxSplits int, forceOuter bool) (OuterTrackMetrics, error) {
+	dinfo, err := QueryDriveDiskInfo(driveLetter)
+	if err != nil {
+		return OuterTrackMetrics{}, err
+	}
+	// Use the same exclusive handle when measuring the file and moving it.
+	hFile, err := openPrivateBackingFile(filePath)
+	if err != nil {
+		return OuterTrackMetrics{}, fmt.Errorf("open backing file for relocation: %w", err)
+	}
+	defer syscall.CloseHandle(hFile)
+	if err := verifyFileVolume(hFile, dinfo.DriveLetter); err != nil {
+		return OuterTrackMetrics{}, err
+	}
+	curExtents, err := queryHandlePhysicalExtents(hFile, filePath, dinfo.BytesPerCluster)
 	if err != nil {
 		return OuterTrackMetrics{}, err
 	}
 	metrics := ComputeOuterTrackMetrics(filePath, curExtents, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
-
-	// Contiguous-first policy (zero unnecessary outer-track relocation churn!):
-	// If the backing container is ALREADY 1 single contiguous extent anywhere on the platter
-	// (the 99% case after PreallocateFileAllocationSize), lock it in-place with zero disk-copy I/O!
-	// Only invoke FSCTL_MOVE_FILE when fragmented (len(curExtents) > 1) or --force-outer was explicitly requested.
-	if !forceOuter && len(curExtents) == 1 {
-		metrics.RelocateNote = fmt.Sprintf("in-place 1 contiguous extent (%.1f%% from LBA 0, zero migration)", metrics.OuterZonePct)
+	// Single-extent journals never opt in to a fragmented fallback.
+	hotPack := maxSplits > 1
+	if maxSplits > MaxBootHotPackExtents {
+		maxSplits = MaxBootHotPackExtents
+	}
+	if !hotPack {
+		maxSplits = 1
+	}
+	neededClusters := metrics.FileBytes / dinfo.BytesPerCluster
+	align := uint64(1)
+	if dinfo.BytesPerCluster < 4096 {
+		align = 4096 / dinfo.BytesPerCluster
+	}
+	zoneEnd := HotPackZoneEnd(dinfo.TotalClusters)
+	currentValid := ValidateBootExtents(curExtents, dinfo.VolumeBytes, maxSplits) == nil
+	if !forceOuter && currentValid && (!hotPack || inFrontZone(metrics, zoneEnd)) {
+		metrics.RelocateNote = "retained suitable existing placement"
 		return metrics, nil
 	}
-
-	if dinfo.TotalClusters == 0 || dinfo.BytesPerCluster == 0 {
-		metrics.RelocateNote = "non-NTFS volume; keeping existing extents"
-		return metrics, nil
-	}
-
-	neededClusters := (metrics.FileBytes + dinfo.BytesPerCluster - 1) / dinfo.BytesPerCluster
-	if neededClusters == 0 {
-		return metrics, nil
-	}
-
 	hVol, verr := openVolumeForFsctl(dinfo.DriveLetter, true)
 	if verr != nil {
 		metrics.RelocateNote = fmt.Sprintf("volume open skipped relocation: %v", verr)
 		return metrics, nil
 	}
 	defer syscall.CloseHandle(hVol)
-
 	bitmap, berr := readNtfsVolumeBitmap(hVol, dinfo.TotalClusters)
 	if berr != nil {
-		metrics.RelocateNote = fmt.Sprintf("FSCTL_GET_VOLUME_BITMAP skipped relocation: %v", berr)
+		metrics.RelocateNote = fmt.Sprintf("volume bitmap skipped relocation: %v", berr)
 		return metrics, nil
 	}
-
-	bestRuns := FindOutermostFreeRuns(bitmap, dinfo.TotalClusters, neededClusters, maxSplits)
-	curStartLCN := curExtents[0].StartByteOffset / dinfo.BytesPerCluster
-
-	if len(curExtents) == 1 {
-		if len(bestRuns) == 0 {
-			metrics.RelocateNote = "already 1 contiguous extent"
-			return metrics, nil
-		}
-		if len(bestRuns) == 1 && curStartLCN <= bestRuns[0].StartLCN+neededClusters {
-			metrics.RelocateNote = "already contiguous in outermost platter zone"
-			return metrics, nil
-		}
-		if len(bestRuns) > 1 {
-			metrics.RelocateNote = "preserving existing 1 contiguous extent over split holes"
-			return metrics, nil
-		}
-	}
+	bestRuns := findBootRuns(bitmap, dinfo.TotalClusters, neededClusters, maxSplits, align)
 	if len(bestRuns) == 0 {
-		metrics.RelocateNote = "no free run window available; keeping existing extents"
+		metrics.RelocateNote = "no suitable free layout, retaining verified extent map"
 		return metrics, nil
+	}
+	if currentValid && keepBootPlacement(metrics, bestRuns, zoneEnd) {
+		metrics.RelocateNote = "current placement preferred to available free runs"
+		return metrics, nil
+	}
+	// Retry within the original zone. A collision must not turn a small,
+	// ascending outer-zone plan into a long seek to the opposite end.
+	searchEnd := dinfo.TotalClusters
+	last := bestRuns[len(bestRuns)-1]
+	if hotPack && last.StartLCN+last.ClusterCount <= zoneEnd {
+		searchEnd = zoneEnd
+		if currentValid && inFrontZone(metrics, zoneEnd) && len(curExtents) < maxSplits {
+			maxSplits = len(curExtents)
+		}
+	} else {
+		maxSplits = 1
+		if currentValid && len(curExtents) == 1 {
+			searchEnd = metrics.StartLCN
+		}
 	}
 
-	fpPtr, err := syscall.UTF16PtrFromString(filePath)
-	if err != nil {
-		return metrics, nil
-	}
-	hFile, ferr := syscall.CreateFile(
-		fpPtr,
-		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
-		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
-		nil,
-		syscall.OPEN_EXISTING,
-		syscall.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if ferr != nil {
-		metrics.RelocateNote = fmt.Sprintf("file open for FSCTL_MOVE_FILE skipped: %v", ferr)
-		return metrics, nil
-	}
-	defer syscall.CloseHandle(hFile)
-
-	movedOK, _, lastMoveErr := ExecuteMoveRunsWithRetry(
+	movedOK, _, lastMoveErr := executeAlignedMove(
 		bestRuns,
-		dinfo.TotalClusters,
+		searchEnd,
 		neededClusters,
 		maxSplits,
 		3,
+		align,
 		func(startingVcn int64, startingLcn int64, clusterCount uint32) error {
 			mfd := moveFileData{
 				FileHandle:   uintptr(hFile),
@@ -369,13 +370,15 @@ func EnsureContiguousOuterTrack(driveLetter string, filePath string, maxSplits i
 			)
 		},
 		func() ([]byte, error) {
-			return readNtfsVolumeBitmap(hVol, dinfo.TotalClusters)
+			return readNtfsVolumeBitmap(hVol, searchEnd)
 		},
 	)
 
-	if updated, qerr := queryHandlePhysicalExtents(hFile, filePath, dinfo.BytesPerCluster); qerr == nil {
-		metrics = ComputeOuterTrackMetrics(filePath, updated, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
+	updated, qerr := queryHandlePhysicalExtents(hFile, filePath, dinfo.BytesPerCluster)
+	if qerr != nil {
+		return OuterTrackMetrics{}, fmt.Errorf("re-read layout after move: %w", qerr)
 	}
+	metrics = ComputeOuterTrackMetrics(filePath, updated, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
 	if movedOK {
 		metrics.Relocated = true
 	} else if lastMoveErr != nil {
@@ -392,41 +395,24 @@ func RelocateFileToOuterTrack(driveLetter string, filePath string, maxSplits int
 // OpenAndLockFileClusters marks filePath SYSTEM|HIDDEN|NOT_CONTENT_INDEXED, opens it exclusively
 // (dwShareMode = 0 -> blocks all external data opens, deletes, renames, truncates), pins its clusters
 // via FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS) so Windows Defragmenter / FSCTL_MOVE_FILE cannot
-// relocate a single cluster, and queries physical extents AFTER locking for 100% TOC-TOU safety.
+// relocate a single cluster, and queries physical extents after locking.
 func OpenAndLockFileClusters(driveLetter string, filePath string) (*LockedClusterFile, error) {
 	enableManageVolumePrivilege()
 	dl := normalizeDriveLetter(driveLetter)
 	dinfo, derr := QueryDriveDiskInfo(dl)
 	if derr != nil {
-		dinfo = VolumeDiskInfo{
-			DriveLetter:     dl,
-			BytesPerSector:  512,
-			BytesPerCluster: 4096,
-		}
+		return nil, derr
 	}
 
-	fpPtr, err := syscall.UTF16PtrFromString(filePath)
+	hFile, err := openPrivateBackingFile(filePath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("exclusive open of %s failed: %w", filePath, err)
 	}
-	_ = LockdownPathSystemAdminOnly(filepath.Dir(filePath))
-	_ = LockdownPathSystemAdminOnly(filePath)
-	_ = syscall.SetFileAttributes(fpPtr, fileAttrPinnedSystem)
-
-	hFile, err := syscall.CreateFile(
-		fpPtr,
-		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
-		0, // dwShareMode = 0 (exclusive handle!)
-		nil,
-		syscall.OPEN_EXISTING,
-		fileAttrPinnedSystem,
-		0,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("exclusive open %s (dwShareMode=0) failed: %w", filePath, err)
+	if err := setStateFileAttributes(hFile, fileAttrPinnedSystem); err != nil {
+		_ = syscall.CloseHandle(hFile)
+		return nil, fmt.Errorf("mark protected state file %s: %w", filePath, err)
 	}
 
-	clusterProtected := false
 	hVol, verr := openVolumeForFsctl(dl, false)
 	if verr != nil {
 		_ = syscall.CloseHandle(hFile)
@@ -448,18 +434,15 @@ func OpenAndLockFileClusters(driveLetter string, filePath string) (*LockedCluste
 	)
 	_ = syscall.CloseHandle(hVol)
 	if merr != nil {
-		if errno, ok := merr.(syscall.Errno); ok && errno == errorInvalidFunction {
-			// Non-NTFS filesystem that does not implement FSCTL_MARK_HANDLE; exclusive dwShareMode=0 still active.
-			clusterProtected = false
-		} else {
-			_ = syscall.CloseHandle(hFile)
-			return nil, fmt.Errorf("FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS) failed on %s: %w", filePath, merr)
-		}
-	} else {
-		clusterProtected = true
+		_ = syscall.CloseHandle(hFile)
+		return nil, fmt.Errorf("FSCTL_MARK_HANDLE(MARK_HANDLE_PROTECT_CLUSTERS) failed on %s: %w", filePath, merr)
 	}
 
-	// CRITICAL TOC-TOU SAFETY: Query physical LBA extents directly on hFile AFTER FSCTL_MARK_HANDLE succeeds!
+	if err := verifyFileVolume(hFile, dl); err != nil {
+		_ = syscall.CloseHandle(hFile)
+		return nil, err
+	}
+	// Query the extent map on the same handle after cluster protection succeeds.
 	extents, qerr := queryHandlePhysicalExtents(hFile, filePath, dinfo.BytesPerCluster)
 	if qerr != nil {
 		_ = syscall.CloseHandle(hFile)
@@ -467,13 +450,33 @@ func OpenAndLockFileClusters(driveLetter string, filePath string) (*LockedCluste
 	}
 
 	metrics := ComputeOuterTrackMetrics(filePath, extents, dinfo.BytesPerCluster, dinfo.VolumeBytes, uint64(dinfo.BytesPerSector))
-	metrics.ClusterProtected = clusterProtected
+	metrics.ClusterProtected = true
+	var fi syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(hFile, &fi); err != nil {
+		_ = syscall.CloseHandle(hFile)
+		return nil, err
+	}
+	size := uint64(fi.FileSizeHigh)<<32 | uint64(fi.FileSizeLow)
+	// Reject sparse, compressed and encrypted files. The backing store
+	// must be an exact byte mapping of all its protected NTFS clusters.
+	const incompatible = 0x200 | 0x800 | 0x4000
+	if fi.FileAttributes&incompatible != 0 || metrics.FileBytes != size {
+		_ = syscall.CloseHandle(hFile)
+		return nil, fmt.Errorf("%s is not an exact raw NTFS extent mapping", filePath)
+	}
+	if err := ValidateBootExtents(extents, dinfo.VolumeBytes, MaxCowExtents); err != nil {
+		_ = syscall.CloseHandle(hFile)
+		return nil, err
+	}
 
 	return &LockedClusterFile{
-		Handle:  uintptr(hFile),
-		Path:    filePath,
-		Drive:   dl,
-		Metrics: metrics,
+		Handle:           uintptr(hFile),
+		Path:             filePath,
+		Drive:            dl,
+		DiskNumber:       dinfo.DiskNumber,
+		PartitionNumber:  dinfo.PartitionNumber,
+		NtfsSerialNumber: dinfo.NtfsSerialNumber,
+		Metrics:          metrics,
 	}, nil
 }
 
@@ -495,11 +498,7 @@ func InspectFileOuterTrack(driveLetter string, filePath string) (OuterTrackMetri
 	dl := normalizeDriveLetter(driveLetter)
 	dinfo, derr := QueryDriveDiskInfo(dl)
 	if derr != nil {
-		dinfo = VolumeDiskInfo{
-			DriveLetter:     dl,
-			BytesPerSector:  512,
-			BytesPerCluster: 4096,
-		}
+		return OuterTrackMetrics{}, derr
 	}
 	extents, err := QueryFilePhysicalExtents(filePath, dinfo.BytesPerCluster)
 	if err != nil {

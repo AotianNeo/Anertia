@@ -142,8 +142,16 @@ func NewSplitMix64(seed uint64) SplitMix64 {
 	return SplitMix64{state: seed}
 }
 
+const splitMixStep = uint64(0x9e3779b97f4a7c15)
+
+// Each worker consumes a disjoint slice of the same stream. Advancing by
+// just one step per worker repeats nearly the entire preceding worker's I/O.
+func workerStream(seed uint64, worker, draws int) SplitMix64 {
+	return NewSplitMix64(seed + uint64(worker)*uint64(draws)*splitMixStep)
+}
+
 func (s *SplitMix64) Next() uint64 {
-	s.state += 0x9e3779b97f4a7c15
+	s.state += splitMixStep
 	z := s.state
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
@@ -160,7 +168,7 @@ func gcd64(a, b uint64) uint64 {
 // CoprimeStride returns a stride relatively prime to numSlots so `(i * stride) % numSlots`
 // for i = 0..numSlots-1 visits every 4 KiB slot once and only once in scattered non-sequential order.
 func CoprimeStride(numSlots uint64) uint64 {
-	if numSlots <= 1 {
+	if numSlots <= 2 {
 		return 1
 	}
 	// Golden-ratio derived starting stride
@@ -226,10 +234,18 @@ func FillDeterministicSlot4K(buf []byte, runSeed uint64, slotIdx uint64) {
 	for off := 24; off <= PageAlignBytes-16; off += 8 {
 		v := rng.Next()
 		binary.LittleEndian.PutUint64(buf[off:off+8], v)
-		checksum = (checksum*1099511628211) ^ v
+		checksum = (checksum * 1099511628211) ^ v
 	}
 	// Embed tail sentinel + FNV-mix checksum in final 8 bytes of the 4 KiB sector group
 	binary.LittleEndian.PutUint64(buf[PageAlignBytes-8:PageAlignBytes], checksum)
+}
+
+// A generation writes the same bytes to a given slot regardless of which
+// concurrent writer finishes last. The next generation uses fresh bytes.
+func fillGeneration(buf []byte, seed, firstSlot uint64, generation uint32) {
+	for offset := 0; offset < len(buf); offset += PageAlignBytes {
+		FillDeterministicSlot4K(buf[offset:offset+PageAlignBytes], seed+uint64(generation), firstSlot+uint64(offset/PageAlignBytes))
+	}
 }
 
 // ExpectedFileSHA256 computes the exact SHA-256 digest of a file stamped across 0..numSlots-1.
@@ -310,7 +326,7 @@ func FormatReportTable(r Report) string {
 		r.Drive, r.VolumeID, r.BenchFilePath, r.FileSizeMB, r.Threads)
 
 	writeSeqRow := func(label string, base, acc WorkloadMetrics, ratio float64) {
-		fmt.Fprintf(&b, "%-28s | %8.1f MB/s (%6.0f op/s) | %8.1f MB/s (%6.0f op/s) | %8.2fx\n",
+		fmt.Fprintf(&b, "%-28s | %8.1f MiB/s (%6.0f op/s) | %8.1f MiB/s (%6.0f op/s) | %8.2fx\n",
 			label,
 			base.ThroughputMBs, base.IOPS,
 			acc.ThroughputMBs, acc.IOPS,
@@ -322,7 +338,7 @@ func FormatReportTable(r Report) string {
 	}
 
 	writeIopsRow := func(label string, base, acc WorkloadMetrics, unit string, speedup float64) {
-		fmt.Fprintf(&b, "%-28s | %9.0f %-4s (%6.1fMB/s) | %9.0f %-4s (%6.1fMB/s) | %8.2fx\n",
+		fmt.Fprintf(&b, "%-28s | %9.0f %-4s (%6.1fMiB/s) | %9.0f %-4s (%6.1fMiB/s) | %8.2fx\n",
 			label,
 			base.IOPS, unit, base.ThroughputMBs,
 			acc.IOPS, unit, acc.ThroughputMBs,
@@ -349,15 +365,15 @@ func FormatReportTable(r Report) string {
 	writeIopsRow(fmt.Sprintf("%dT Random 4K Write", r.Threads), r.BaselineRandWrt, r.AccelRandWrt, "IOPS", r.WriteSpeedupX)
 	writeIopsRow("1T Sync 4K + FlushBuffers", r.BaselineSyncWrt, r.AccelSyncWrt, "cm/s", r.SyncSpeedupX)
 
-	fmt.Fprintf(&b, "\n=== %d-Thread Adversarial On-Platter Integrity Torture ===\n", r.Torture.ChaosThreads)
+	fmt.Fprintf(&b, "\n=== %d-Thread Concurrent Integrity Test ===\n", r.Torture.ChaosThreads)
 	fmt.Fprintf(&b, "Mixed Chaos Storm : %d concurrent unbuffered 4K/16K/64K/1.5MiB overlapping writes (write-around=%d)\n",
 		r.Torture.ChaosMixedWrites, r.Torture.WriteAroundOps)
 	fmt.Fprintf(&b, "Kernel Deltas     : absorbed=+%d, coalesced=+%d, write_around=+%d, cow_logged=+%d\n",
 		r.Torture.WriteAbsorbedDelta, r.Torture.WriteCoalescedDelta, r.Torture.WriteAroundDelta, r.Torture.CowBlocksLoggedDelta)
-	fmt.Fprintf(&b, "Stamped 4K Slots  : %d slots (%d MiB) -> FlushVolume(destage=true) -> Paused=true Raw Disk Read\n",
+	fmt.Fprintf(&b, "Stamped 4K Slots  : %d slots (%d MiB) -> mixed writes -> destage -> paused unbuffered read\n",
 		r.Torture.StampedSlots4K, r.FileSizeMB)
 	fmt.Fprintf(&b, "Expected SHA-256  : %s\n", r.Torture.ExpectedSHA256)
-	fmt.Fprintf(&b, "On-Platter SHA-256: %s\n", r.Torture.OnPlatterSHA256)
+	fmt.Fprintf(&b, "Readback SHA-256  : %s\n", r.Torture.OnPlatterSHA256)
 	if r.Torture.Passed {
 		fmt.Fprintf(&b, "[INTEGRITY_VERIFIED] 100%% byte-exact match across all %d unbuffered 4K slots (0 mismatches, %.1f ms)!\n",
 			r.Torture.StampedSlots4K, r.Torture.ElapsedMs)

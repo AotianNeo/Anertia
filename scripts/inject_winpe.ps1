@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Anertia v1.2.2 — WinPE / Offline Windows 7 SP1 / 8.1 / 10 / 11 Image Injector
+  Anertia v1.3.0 — WinPE / Offline Windows 7 SP1 / 8.1 / 10 / 11 Image Injector
 #>
 param(
     [string]$Target = "",

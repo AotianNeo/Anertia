@@ -20,6 +20,8 @@ static ic_u32 BuildVolumeFlags(IC_VOLUME_EXT *Ext) {
     if (Ext->SingleDiskExtent && sysDisk >= 0 && Ext->DiskNumber == (ULONG)sysDisk) {
         flags |= IC_VOL_FLAG_SYSTEM_DISK;
     }
+    if (InterlockedCompareExchange(&Ext->EarlyCowUnavailable, 0, 0))
+        flags |= IC_VOL_FLAG_EARLY_COW_UNAVAILABLE;
     if (InterlockedCompareExchange(&Ext->EarlyCowReplayed, 0, 0) != 0) {
         flags |= IC_VOL_FLAG_EARLY_COW_REPLAYED;
     }
@@ -150,6 +152,10 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             IC_GLOBAL_STATUS gs;
             RtlZeroMemory(&gs, sizeof(gs));
             gs.abi_version              = ANERTIA_ABI_VERSION;
+            gs.global_flags             = IC_GLOBAL_SAFE_BOOT_MAPS | IC_GLOBAL_IO_STATS | IC_GLOBAL_SHARED_BUDGET |
+                                          IC_GLOBAL_COW_LAYOUT_GUARD;
+            if (InterlockedCompareExchange(&g_Ic.LegacyMaxRamMb, 0, 0))
+                gs.global_flags |= IC_GLOBAL_LEGACY_RAM;
             gs.version_major            = ANERTIA_VERSION_MAJOR;
             gs.version_minor            = ANERTIA_VERSION_MINOR;
             gs.version_patch            = ANERTIA_VERSION_PATCH;
@@ -224,8 +230,7 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             IC_FLUSH_REQUEST req;
             RtlCopyMemory(&req, buf, sizeof(req));
             if (req.volume_id == 0xFFFFFFFFu) {
-                IcFlushAllVolumesSync(req.destage_cow != 0);
-                status = STATUS_SUCCESS;
+                status = IcFlushAllVolumesSync(req.destage_cow != 0);
             } else {
                 IC_VOLUME_EXT *v = AcquireVolumeById(req.volume_id, Irp);
                 if (v == NULL) {
@@ -246,31 +251,19 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             IC_POLICY_REQUEST req;
             RtlCopyMemory(&req, buf, sizeof(req));
 
-            IC_VOLUME_EXT *snap[IC_MAX_VOLUMES];
-            ULONG n = 0;
-            ExAcquireFastMutex(&g_Ic.VolumeListLock);
-            for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
-                IC_VOLUME_EXT *v = g_Ic.Volumes[i];
-                if (v != NULL && (req.volume_id == 0xFFFFFFFFu || v->VolumeId == req.volume_id)) {
-                    if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, Irp))) {
-                        snap[n++] = v;
-                    }
-                }
+            if ((req.set_mask & IC_POLICY_COW_FALLBACK) &&
+                (req.set_mask != (IC_POLICY_COW_FALLBACK | IC_POLICY_SET_DEFER_MS | IC_POLICY_SET_HONOR_APP_FLUSH) ||
+                 req.defer_write_ms != 0 || req.honor_app_flush != 1 || req.volume_id == 0xFFFFFFFFu)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
             }
-            ExReleaseFastMutex(&g_Ic.VolumeListLock);
-
-            status = (n > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
-            for (ULONG i = 0; i < n; ++i) {
-                if (InterlockedCompareExchange(&snap[i]->CachingActive, 0, 0) != 0) {
-                    IC_WORKER_CMD cmd;
-                    RtlZeroMemory(&cmd, sizeof(cmd));
-                    cmd.Type = IC_CMD_SET_POLICY;
-                    cmd.InPtr = &req;
-                    NTSTATUS cst = IcSubmitWorkerCommandSync(snap[i], &cmd);
-                    if (!NT_SUCCESS(cst)) status = cst;
-                }
-                IoReleaseRemoveLock(&snap[i]->RemoveLock, Irp);
+            if (((req.set_mask & IC_POLICY_SET_HONOR_APP_FLUSH) && req.honor_app_flush > 1u) ||
+                ((req.set_mask & IC_POLICY_SET_MAX_RAM) && req.max_ram_mb > IC_POOL_MAX_MB) ||
+                ((req.set_mask & IC_POLICY_SET_MIN_RAM) && req.min_ram_mb > IC_POOL_MAX_MB)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
             }
+            status = IcSetVolumePolicy(&req);
             break;
         }
 
@@ -346,7 +339,9 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 break;
             }
             const IC_COW_ATTACH_REQUEST *req = (const IC_COW_ATTACH_REQUEST *)buf;
-            if (req->extent_count == 0 || req->extent_count > IC_MAX_COW_EXTENTS) {
+            if (req->extent_count != 1u || req->format_fresh != 0u ||
+                (req->flags != 0u && req->flags != IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE &&
+                 req->flags != IC_COW_ATTACH_VALIDATE_ONLY && req->flags != IC_COW_ATTACH_PREPARE_ONLY)) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
@@ -432,7 +427,8 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             if (cmd.OutPtr != NULL) {
                 ObDereferenceObject(cmd.OutPtr);
             }
-            if (!NT_SUCCESS(status)) {
+            if (!NT_SUCCESS(status) ||
+                (req->flags & (IC_COW_ATTACH_VALIDATE_ONLY | IC_COW_ATTACH_PREPARE_ONLY)) != 0u) {
                 ObDereferenceObject(backingFileObj);
             }
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
@@ -605,6 +601,28 @@ NTSTATUS IcDispatchControlIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 status = STATUS_SUCCESS;
                 info = sizeof(IC_ML_TRACE_RESPONSE);
             }
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            break;
+        }
+
+        case IOCTL_ANERTIA_GET_IO_STATS: {
+            if (!buf || inLen < sizeof(ic_u32) || outLen < sizeof(IC_IO_STATS)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            ic_u32 id;
+            RtlCopyMemory(&id, buf, sizeof(id));
+            IC_VOLUME_EXT *v = AcquireVolumeById(id, Irp);
+            if (!v) {
+                status = STATUS_NOT_FOUND;
+                break;
+            }
+            IC_WORKER_CMD cmd;
+            RtlZeroMemory(&cmd, sizeof(cmd));
+            cmd.Type = IC_CMD_GET_IO_STATS;
+            cmd.OutPtr = buf;
+            status = IcSubmitWorkerCommandSync(v, &cmd);
+            if (NT_SUCCESS(status)) info = sizeof(IC_IO_STATS);
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
             break;
         }

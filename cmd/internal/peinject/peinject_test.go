@@ -244,13 +244,12 @@ func TestTG01_MultiInstanceVolumeScrubPriorTestSigningCertAndVSS(t *testing.T) {
 	}
 }
 
-func TestU06_CleanAnertiaStateDirRemovesAllStateAndMarkerFiles(t *testing.T) {
+func TestU06_CleanAnertiaStateDirRemovesDisposableStateAndMarkerFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ProgramData", "Anertia")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	files := []string{
-		"anertia_cow.bin",
 		"anertia_hotpack.bin",
 		"ml_model.bin",
 		"ml_model_d0_p4.bin",

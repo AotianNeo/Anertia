@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Anertia v1.2.2 — Live Windows 7 SP1 / 8.1 / 10 / 11 PowerShell Installer (Administrator Required)
+  Anertia v1.3.0 — Live Windows 7 SP1 / 8.1 / 10 / 11 PowerShell Installer (Administrator Required)
 #>
 param(
     [ValidateSet("auto", "aggressive", "safe-desktop")]

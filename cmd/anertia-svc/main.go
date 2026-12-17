@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,7 +24,7 @@ import (
 func cowAttachFailurePolicyRequest(volID uint32) ioctl.PolicyRequest {
 	return ioctl.PolicyRequest{
 		VolumeID:      volID,
-		SetMask:       ioctl.PolicySetDeferMs | ioctl.PolicySetHonorAppFlush,
+		SetMask:       ioctl.PolicySetDeferMs | ioctl.PolicySetHonorAppFlush | ioctl.PolicyCowFallback,
 		DeferWriteMs:  0,
 		HonorAppFlush: 1,
 	}
@@ -140,14 +141,30 @@ func (r *deferredHotPackRunner) IsStopping() bool {
 	return r.stopping
 }
 
-func setupServiceLogger(osDrive string, foreground bool) *os.File {
-	logDir := tuner.DataDirForDrive(osDrive)
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
-		return nil
+// Called only after the private state directory has been verified. Never
+// truncate a prior log or follow a link when reopening it after a restart.
+func openServiceLog(dir string) (*os.File, error) {
+	path := filepath.Join(dir, "anertia-svc.log")
+	flags := os.O_WRONLY | os.O_APPEND
+	f, err := os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0o600)
+	if !errors.Is(err, os.ErrExist) {
+		return f, err
 	}
-	_ = ioctl.LockdownPathSystemAdminOnly(logDir)
-	logPath := filepath.Join(logDir, "anertia-svc.log")
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("service log must be a regular file")
+	}
+	if err := ioctl.LockdownStateFile(path); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, flags, 0)
+}
+
+func setupServiceLogger(dir string, foreground bool) *os.File {
+	f, err := openServiceLog(dir)
 	if err != nil {
 		return nil
 	}
@@ -164,7 +181,11 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 	if osDrive == "" {
 		osDrive = "C:"
 	}
-	if logFile := setupServiceLogger(osDrive, foreground); logFile != nil {
+	dataDir := tuner.DataDirForDrive(osDrive)
+	dirErr := ioctl.EnsurePrivateStateDir(dataDir)
+	if dirErr != nil {
+		log.Printf("Private state directory unavailable: %v", dirErr)
+	} else if logFile := setupServiceLogger(dataDir, foreground); logFile != nil {
 		defer func() {
 			if foreground {
 				log.SetOutput(os.Stderr)
@@ -194,17 +215,34 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 		return
 	}
 
+	if gs, err := client.GetGlobalStatus(); err != nil || gs.ABIVersion != ioctl.ABIVersion {
+		log.Printf("Driver ABI check failed (got %d, need %d, error %v). Upgrade the driver and restart Windows.", gs.ABIVersion, ioctl.ABIVersion, err)
+		_ = client.Close()
+		return
+	}
+
+	if dirErr != nil {
+		// Leave all existing files and boot records untouched. Even when the
+		// machine requests aggressive caching, do not defer unjournaled writes.
+		if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && vol.Flags&ioctl.VolFlagCachingActive != 0 {
+			if err := client.SetPolicy(cowAttachFailurePolicyRequest(vol.VolumeID)); err != nil {
+				log.Printf("Unable to enforce write-through on %s: %v", osDrive, err)
+			}
+		}
+		_ = client.Close()
+		return
+	}
+
 	var (
-		lockedCow     *ioctl.LockedClusterFile
-		lockedHotPack *ioctl.LockedClusterFile
-		hpMu          sync.Mutex
-		hpRunner      deferredHotPackRunner
-		activeVolID   uint32
-		hasOSVol      bool
-		cowAttached   bool
-		mlCtrls       []*ml.Controller
-		mlStopCh      chan struct{}
-		mlWG          sync.WaitGroup
+		lockedCow    *ioctl.LockedClusterFile
+		activeSerial uint64
+		hpRunner     deferredHotPackRunner
+		activeVolID  uint32
+		hasOSVol     bool
+		cowAttached  bool
+		mlCtrls      []*ml.Controller
+		mlStopCh     chan struct{}
+		mlWG         sync.WaitGroup
 	)
 
 	stopBackgroundWorkers := func() {
@@ -218,7 +256,7 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 
 	// Deterministic LIFO-safe teardown:
 	// Join deferred HotPack & ALL ML goroutines FIRST, then detach CoW in kernel, THEN close
-	// lockedCow & lockedHotPack, THEN close client (outer defer detaches log before closing logFile).
+	// the CoW file and finally the client.
 	// Sudden taskkill /F triggers kernel IRP_MJ_CLEANUP on client -> destages & detaches CoW before releasing PFILE_OBJECT!
 	defer func() {
 		stopBackgroundWorkers()
@@ -226,7 +264,7 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			if err := client.DetachCowLog(activeVolID, true); err != nil {
 				log.Printf("CoW detach on shutdown note (vol #%d): %v", activeVolID, err)
 			} else {
-				_ = peinject.DisarmBootPhase0Cow()
+				// Successful detach disarms the matching map in the kernel.
 				log.Printf("Destaged and detached L2 Sequential CoW Write-Log on %s (vol #%d)", osDrive, activeVolID)
 			}
 			cowAttached = false
@@ -235,19 +273,17 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 			_ = lockedCow.Close()
 			lockedCow = nil
 		}
-		hpMu.Lock()
-		if lockedHotPack != nil {
-			_ = lockedHotPack.Close()
-			lockedHotPack = nil
-		}
-		hpMu.Unlock()
 		_ = client.Close()
 	}()
 
 	// 2. Discover active HDD OS volume (typically C:)
-	if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
+	if vol, d, err := tuner.MatchNTFSVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
 		activeVolID = vol.VolumeID
+		activeSerial = d.NtfsSerialNumber
 		hasOSVol = true
+		if vol.Flags&ioctl.VolFlagEarlyCowUnavailable != 0 {
+			log.Printf("WARNING: early CoW recovery was unavailable on %s. Only an existing journal verified clean by the driver can be attached.", osDrive)
+		}
 		if (vol.Flags & ioctl.VolFlagEarlyCowReplayed) != 0 {
 			log.Printf("Kernel Boot-Start Phase-0 replayed & healed pre-crash CoW journal before NTFS mount!")
 		}
@@ -262,63 +298,64 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 				osDrive, lc.Path, ioctl.FormatOuterTrackSummary(lc.Metrics))
 		} else {
 			log.Printf("CoW cluster-pinned attach failed on %s (%v); enforcing 0 ms Write-Through + strict flush!", osDrive, cerr)
-			_ = client.SetPolicy(cowAttachFailurePolicyRequest(vol.VolumeID))
-		}
-
-		// 2b. Check whether Boot-Start Phase-0 already preloaded HotPack in kernel ~10s before services.exe;
-		// otherwise stream any existing sealed cold-boot HotPack into L1 RAM T2 BEFORE adaptive container upgrade!
-		// Always disarm BootHotPackArmed in registry immediately after boot so a crash, power loss,
-		// Stop-Service, or live upgrade can never replay a stale mid-session HotPack on next boot.
-		loadedHotPack := false
-		if (vol.Flags & ioctl.VolFlagEarlyHotPackLoaded) != 0 {
-			loadedHotPack = true
-			log.Printf("Kernel Boot-Start Phase-0 already preloaded HotPack into RAM T2 (skipping duplicate user-mode load)")
-		} else {
-			hpPath := filepath.Join(tuner.DataDirForDrive(osDrive), tuner.HotPackFileName)
-			if st, serr := os.Stat(hpPath); serr == nil && st.Size() >= int64(tuner.MinBackingSizeMB)*1024*1024 {
-				if resp, herr := tuner.LoadHotPackForDrive(client, osDrive); herr == nil && resp.BlocksProcessed > 0 {
-					loadedHotPack = true
-					log.Printf("Cold-boot HotPack preloaded %d hot 16 KiB blocks (%.1f MiB) into RAM T2",
-						resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
-				}
+			if err := client.SetPolicy(cowAttachFailurePolicyRequest(vol.VolumeID)); err != nil {
+				log.Printf("Could not enforce strict write-through on %s: %v", osDrive, err)
 			}
 		}
-		_ = peinject.DisarmBootPhase0HotPack()
 
+		// Phase-0 and user-mode loads both use the index as read hints only.
+		// A missing or unusable index falls back to the existing boot trace.
+		loadedHotPack := vol.Flags&ioctl.VolFlagEarlyHotPackLoaded != 0
 		hpPath := filepath.Join(tuner.DataDirForDrive(osDrive), tuner.HotPackFileName)
-		hpTargetBytes := int64(tuner.AutoHotPackSizeMB(client, osDrive)) * 1024 * 1024
-		hpExistsReady := false
-		if st, serr := os.Stat(hpPath); serr == nil && st.Size() >= hpTargetBytes && (st.Size()%4096) == 0 {
-			hpExistsReady = true
-		}
-
-		initAndPinHotPack := func(trigger string) {
-			hpMu.Lock()
-			defer hpMu.Unlock()
-			if hpRunner.IsStopping() || lockedHotPack != nil {
-				return
+		st, statErr := os.Stat(hpPath)
+		ready := statErr == nil && st.Size() >= int64(tuner.MinBackingSizeMB)<<20 && st.Size()%4096 == 0
+		if loadedHotPack {
+			log.Printf("Kernel Phase-0 accepted the HotPack index for prefetch")
+		} else if ready {
+			resp, err := tuner.LoadHotPackForDrive(client, osDrive)
+			if err != nil {
+				log.Printf("HotPack load on %s: %v", osDrive, err)
+			} else if resp.BlocksProcessed > 0 {
+				loadedHotPack = true
+				log.Printf("HotPack prefetched %d current volume blocks on %s", resp.BlocksProcessed, osDrive)
 			}
-			// Only prepare & cluster-pin the HotPack backing container mid-session;
-			// sealing & arming BootHotPackArmed=1 happens EXCLUSIVELY on clean shutdown!
-			if lhp, _, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
-				lockedHotPack = lhp
-				log.Printf("Pinned HotPack container (%s) on %s (%s, %.0f MiB) — %s",
-					trigger, osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
-					ioctl.FormatOuterTrackSummary(lhp.Metrics))
-			} else {
-				log.Printf("HotPack lock note (%s) on %s: %v", trigger, osDrive, lerr)
+		} else if statErr != nil && !os.IsNotExist(statErr) {
+			log.Printf("HotPack stat on %s: %v", osDrive, statErr)
+		}
+		if vol.Flags&ioctl.VolFlagSystemBoot != 0 {
+			if err := peinject.DisarmBootPhase0HotPackForVolume(vol.VolumeBytes, d.NtfsSerialNumber); err != nil {
+				log.Printf("HotPack boot map disarm on %s: %v", osDrive, err)
 			}
 		}
 
-		if hpExistsReady {
-			// Existing container: zero allocation/copy I/O, pin clusters immediately (< 2 ms).
-			initAndPinHotPack("startup")
-		} else {
-			// First-ever boot (or container upgrade): defer allocation/pinning by 45s so Windows boot reads
-			// experience zero container-creation disk contention; tracked via hpRunner so shutdown joins cleanly.
-			log.Printf("Deferring new HotPack container preparation by 45s to keep first cold boot contention-free")
+		// Allow explicit CLI loads/saves while the service is idle. Each
+		// transfer pins and verifies its own fresh mapping. Never retain an
+		// unprotected physical offset between preparation and shutdown.
+		if !ready || !loadedHotPack {
 			hpRunner.Start(45*time.Second, stopCh, func() {
-				initAndPinHotPack("post-boot-idle")
+				if hpRunner.IsStopping() {
+					return
+				}
+				// Rebuild an old fragmented layout only when its current map
+				// cannot be used for a 1..4 extent read. A concurrent CLI
+				// save may already have repaired or created the container.
+				if hp, err := ioctl.OpenAndLockFileClusters(osDrive, hpPath); err == nil {
+					_, mapErr := tuner.HotPackIndexExtents(vol, d, hp)
+					usable := mapErr == nil
+					_ = hp.Close()
+					if usable {
+						return
+					}
+				}
+				hp, _, err := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0)
+				if err != nil {
+					log.Printf("HotPack preparation on %s: %v", osDrive, err)
+					return
+				}
+				log.Printf("Prepared HotPack index on %s, %d extent(s)", osDrive, len(hp.Metrics.Extents))
+				if err := hp.Close(); err != nil {
+					log.Printf("HotPack close: %v", err)
+				}
 			})
 		}
 		if !loadedHotPack {
@@ -333,11 +370,17 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 
 		// 2c. Apply one-time non-destructive Windows 10/11 HDD relief tweaks
 		marker := filepath.Join(tuner.DataDirForDrive(osDrive), ".tuned_v1")
-		if _, merr := os.Stat(marker); os.IsNotExist(merr) {
+		if _, merr := os.Lstat(marker); os.IsNotExist(merr) {
 			actions := tuner.ApplyWinHddReliefTweaks()
 			log.Printf("Applied Win10/11 HDD relief tweaks: %v", actions)
-			_ = os.MkdirAll(filepath.Dir(marker), 0o755)
-			_ = os.WriteFile(marker, []byte("ok\n"), 0o600)
+			f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				_, err = f.WriteString("ok\n")
+				err = errors.Join(err, f.Close())
+			}
+			if err != nil {
+				log.Printf("Could not record tuning result: %v", err)
+			}
 		}
 	}
 
@@ -369,31 +412,42 @@ func runServiceLoop(stopCh <-chan struct{}, foreground bool) {
 		for _, ctrl := range mlCtrls {
 			_ = ctrl.SaveCheckpoint(reason)
 		}
-		if vol, _, err := tuner.MatchVolumeForDrive(client, osDrive); err == nil && (vol.Flags&ioctl.VolFlagCachingActive) != 0 {
-			activeVolID = vol.VolumeID
+		vol, d, matchErr := tuner.MatchNTFSVolumeForDrive(client, osDrive)
+		if hasOSVol && matchErr == nil && vol.VolumeID == activeVolID && d.NtfsSerialNumber == activeSerial && vol.Flags&ioctl.VolFlagCachingActive != 0 {
 			if blks, terr := client.GetBootTrace(vol.VolumeID, ioctl.MaxPrefetchBlocks); terr == nil && len(blks) > 0 {
 				tracePath := filepath.Join(tuner.DataDirForDrive(osDrive), fmt.Sprintf("boot_trace_v%d.bin", vol.VolumeID))
-				_ = tuner.SaveBootTraceFile(tracePath, blks)
+				if err := tuner.SaveBootTraceFile(tracePath, blks); err != nil {
+					log.Printf("Boot trace checkpoint: %v", err)
+				}
 			}
 			if shouldSealHotPackOnCheckpoint(reason) {
-				hpMu.Lock()
-				if lockedHotPack == nil {
-					if lhp, _, lerr := tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0); lerr == nil {
-						lockedHotPack = lhp
-						log.Printf("Pinned HotPack container (%s) on %s (%s, %.0f MiB) — %s",
-							reason, osDrive, lhp.Path, float64(lhp.Metrics.FileBytes)/(1024.0*1024.0),
-							ioctl.FormatOuterTrackSummary(lhp.Metrics))
+				// Reuse an already prepared file without doing a bitmap scan
+				// during shutdown. Re-pin after any intervening CLI operation.
+				hpPath := filepath.Join(tuner.DataDirForDrive(osDrive), tuner.HotPackFileName)
+				hp, err := ioctl.OpenAndLockFileClusters(osDrive, hpPath)
+				if errors.Is(err, os.ErrNotExist) {
+					hp, _, err = tuner.PrepareAndLockHotPackForDrive(client, osDrive, 0)
+				}
+				if err != nil {
+					log.Printf("HotPack lock on %s: %v", osDrive, err)
+				} else {
+					resp, saveErr := tuner.SaveHotPackLocked(client, osDrive, hp)
+					if saveErr != nil {
+						log.Printf("HotPack checkpoint on %s: %v", osDrive, saveErr)
+					} else {
+						log.Printf("HotPack checkpoint on %s: %d hints (file has %d extent(s))", osDrive, resp.BlocksProcessed, len(hp.Metrics.Extents))
+					}
+					if err := hp.Close(); err != nil {
+						log.Printf("HotPack close: %v", err)
 					}
 				}
-				lhpCur := lockedHotPack
-				hpMu.Unlock()
-				if resp, herr := tuner.SaveHotPackLocked(client, osDrive, lhpCur); herr == nil {
-					log.Printf("HotPack checkpoint (%s): sealed %d blocks (%.1f MiB)",
-						reason, resp.BlocksProcessed, float64(resp.BlocksProcessed)*16.0/1024.0)
-				}
 			}
+		} else if hasOSVol {
+			log.Printf("Skipping boot checkpoint because %s no longer matches the startup volume (query error %v)", osDrive, matchErr)
 		}
-		_ = client.FlushVolume(ioctl.AllVolumesID, true)
+		if err := client.FlushVolume(ioctl.AllVolumesID, true); err != nil {
+			log.Printf("Cache flush (%s): %v", reason, err)
+		}
 	}
 
 	for {

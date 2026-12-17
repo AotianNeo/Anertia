@@ -102,18 +102,21 @@ type uiStrings struct {
 	itemBootAccel   string
 
 	// Status values (human-friendly, zero raw flags)
-	stActiveFmt     string // "Active (v%d.%d.%d)"
-	stPendingReboot string
-	stNotInstalled  string
-	stStandby       string
-	stDrivesFmt     string // "%d Drive(s) · %.1f / %.1f GB"
-	stPwrSmartBat   string
-	stPwrSafeDesk   string
-	stPwrLowBat     string
-	stPwrAuto       string
-	stBootHotPack   string
-	stBootJournal   string
-	stBootReady     string
+	stActiveFmt       string // "Active (v%d.%d.%d)"
+	stRegistered      string
+	stNotInstalled    string
+	stStandby         string
+	stDrivesFmt       string // "%d Drive(s) · %.1f / %.1f GB"
+	stPwrSmartBat     string
+	stPwrSafeDesk     string
+	stPwrLowBat       string
+	stPwrAuto         string
+	stBootHotPack     string
+	stBootJournal     string
+	stBootRecovery    string
+	stUnavailable     string
+	stVersionMismatch string
+	stPaused          string
 
 	// Offline Card 1 fields
 	itemTargetVol   string
@@ -195,6 +198,7 @@ type uiStrings struct {
 	logDiagSummary      string
 	logDiagVolFmt       string
 	logDiagNotRunning   string
+	logDiagRecovery     string
 	errMissingTarget    string
 	errMissingHive      string
 	errArchMismatchFmt  string
@@ -220,9 +224,9 @@ func getStrings(lang string) uiStrings {
 			itemEngine:          "内核加速引擎",
 			itemCachePool:       "弹性内存缓存",
 			itemPowerSafety:     "断电保护策略",
-			itemBootAccel:       "开机预热状态",
+			itemBootAccel:       "启动与日志",
 			stActiveFmt:         "运行中 (v%d.%d.%d)",
-			stPendingReboot:     "已安装 (重启生效)",
+			stRegistered:        "已注册，未运行",
 			stNotInstalled:      "未安装",
 			stStandby:           "待命",
 			stDrivesFmt:         "%d 个分区 · %.1f / %.1f GB",
@@ -230,9 +234,12 @@ func getStrings(lang string) uiStrings {
 			stPwrSafeDesk:       "台式机安全模式 (3秒)",
 			stPwrLowBat:         "低电量直写保护",
 			stPwrAuto:           "智能自适应",
-			stBootHotPack:       "开机秒速预热已就绪",
-			stBootJournal:       "顺序防碎日志运行中",
-			stBootReady:         "重启后自动激活",
+			stBootHotPack:       "已启动预热",
+			stBootJournal:       "写入日志已挂接",
+			stBootRecovery:      "启动恢复未完成",
+			stUnavailable:       "无法读取状态",
+			stVersionMismatch:   "驱动版本不匹配",
+			stPaused:            "已暂停",
 			itemTargetVol:       "目标系统位置",
 			itemArchGuard:       "架构一致性校验",
 			itemSysRegistry:     "离线系统配置",
@@ -304,6 +311,7 @@ func getStrings(lang string) uiStrings {
 			logDiagSummary:      "状态检查完成：引擎 v%d.%d.%d 运行中，已加速 %d 个分区，内存缓存 %.0f / %.0f MB。",
 			logDiagVolFmt:       "  · 磁盘 %d 分区 %d：缓存 %.0f MB | 命中 %d 次 | 吸收写入 %d 次 | 延迟 %d ms",
 			logDiagNotRunning:   "当前系统尚未运行 Anertia 加速引擎。",
+			logDiagRecovery:     "磁盘 %d 分区 %d 的启动恢复未完成。请保留原卷和写入日志，离线核查后再操作。",
 			errMissingTarget:    "请先选择有效的离线 Windows 目标盘符或目录。",
 			errMissingHive:      "目标位置「%s」中未找到 Windows 系统注册表文件。",
 			errArchMismatchFmt:  "架构不匹配：目标系统为 %s，当前安装包为 %s，已自动阻止跨架构注入。",
@@ -327,9 +335,9 @@ func getStrings(lang string) uiStrings {
 			itemEngine:          "核心加速引擎",
 			itemCachePool:       "彈性記憶體快取",
 			itemPowerSafety:     "斷電保護策略",
-			itemBootAccel:       "開機預熱狀態",
+			itemBootAccel:       "啟動與日誌",
 			stActiveFmt:         "運行中 (v%d.%d.%d)",
-			stPendingReboot:     "已安裝 (重啟生效)",
+			stRegistered:        "已註冊，未執行",
 			stNotInstalled:      "未安裝",
 			stStandby:           "待命",
 			stDrivesFmt:         "%d 個分割區 · %.1f / %.1f GB",
@@ -337,9 +345,12 @@ func getStrings(lang string) uiStrings {
 			stPwrSafeDesk:       "桌機安全模式 (3秒)",
 			stPwrLowBat:         "低電量直寫保護",
 			stPwrAuto:           "智慧自適應",
-			stBootHotPack:       "開機極速預熱已就緒",
-			stBootJournal:       "循序防碎日誌運行中",
-			stBootReady:         "重啟後自動啟用",
+			stBootHotPack:       "已啟動預熱",
+			stBootJournal:       "寫入日誌已掛載",
+			stBootRecovery:      "啟動復原未完成",
+			stUnavailable:       "無法讀取狀態",
+			stVersionMismatch:   "驅動版本不符",
+			stPaused:            "已暫停",
 			itemTargetVol:       "目標系統位置",
 			itemArchGuard:       "架構一致性校驗",
 			itemSysRegistry:     "離線系統登錄檔",
@@ -411,6 +422,7 @@ func getStrings(lang string) uiStrings {
 			logDiagSummary:      "狀態檢查完成：引擎 v%d.%d.%d 運行中，已加速 %d 個分割區，記憶體快取 %.0f / %.0f MB。",
 			logDiagVolFmt:       "  · 磁碟 %d 分割區 %d：快取 %.0f MB | 命中 %d 次 | 吸收寫入 %d 次 | 延遲 %d ms",
 			logDiagNotRunning:   "目前系統尚未執行 Anertia 加速引擎。",
+			logDiagRecovery:     "磁碟 %d 分割區 %d 的啟動復原未完成。請保留原磁碟區和寫入日誌，離線檢查後再操作。",
 			errMissingTarget:    "請先選擇有效的離線 Windows 目標磁碟機代號或目錄。",
 			errMissingHive:      "目標位置「%s」中找不到 Windows 系統登錄檔。",
 			errArchMismatchFmt:  "架構不相符：目標系統為 %s，目前安裝程式為 %s，已自動阻擋跨架構注入。",
@@ -434,9 +446,9 @@ func getStrings(lang string) uiStrings {
 			itemEngine:          "カーネルエンジン",
 			itemCachePool:       "メモリキャッシュ",
 			itemPowerSafety:     "電源保護ポリシー",
-			itemBootAccel:       "起動プリロード",
+			itemBootAccel:       "起動とログ",
 			stActiveFmt:         "稼働中 (v%d.%d.%d)",
-			stPendingReboot:     "登録済み (再起動待ち)",
+			stRegistered:        "登録済み・停止中",
 			stNotInstalled:      "未インストール",
 			stStandby:           "待機中",
 			stDrivesFmt:         "%d ボリューム · %.1f / %.1f GB",
@@ -444,9 +456,12 @@ func getStrings(lang string) uiStrings {
 			stPwrSafeDesk:       "デスクトップ安全 (3秒)",
 			stPwrLowBat:         "低残量・即時書込み",
 			stPwrAuto:           "自動最適化",
-			stBootHotPack:       "高速起動キャッシュ有効",
-			stBootJournal:       "シーケンシャルログ稼働中",
-			stBootReady:         "再起動後に有効化",
+			stBootHotPack:       "先読みを開始",
+			stBootJournal:       "書き込みログ接続済み",
+			stBootRecovery:      "起動時の復旧未完了",
+			stUnavailable:       "状態を取得できません",
+			stVersionMismatch:   "ドライバーの版が不一致",
+			stPaused:            "一時停止中",
 			itemTargetVol:       "対象システム",
 			itemArchGuard:       "アーキテクチャ検証",
 			itemSysRegistry:     "システムレジストリ",
@@ -518,6 +533,7 @@ func getStrings(lang string) uiStrings {
 			logDiagSummary:      "診断結果：エンジン v%d.%d.%d 稼働中 | 対象 %d ボリューム | キャッシュ %.0f / %.0f MB",
 			logDiagVolFmt:       "  · ディスク %d パーティション %d：キャッシュ %.0f MB | ヒット %d | 書込み統合 %d | 遅延 %d ms",
 			logDiagNotRunning:   "Anertia カーネルエンジンは現在稼働していません。",
+			logDiagRecovery:     "ディスク %d パーティション %d の起動時の復旧が未完了です。元のボリュームと書き込みログを保存し、オフラインで確認してください。",
 			errMissingTarget:    "有効なオフライン Windows ドライブまたはフォルダーを選択してください。",
 			errMissingHive:      "対象「%s」に Windows システムレジストリが見つかりません。",
 			errArchMismatchFmt:  "アーキテクチャ不一致：対象は %s ですが、本インストーラーは %s 用です。",
@@ -541,9 +557,9 @@ func getStrings(lang string) uiStrings {
 			itemEngine:          "커널 가속 엔진",
 			itemCachePool:       "메모리 캐시 풀",
 			itemPowerSafety:     "전원 보호 정책",
-			itemBootAccel:       "부팅 프리로드",
+			itemBootAccel:       "부팅 및 로그",
 			stActiveFmt:         "실행 중 (v%d.%d.%d)",
-			stPendingReboot:     "설치됨 (재부팅 필요)",
+			stRegistered:        "등록됨, 미실행",
 			stNotInstalled:      "미설치",
 			stStandby:           "대기 중",
 			stDrivesFmt:         "%d개 볼륨 · %.1f / %.1f GB",
@@ -551,9 +567,12 @@ func getStrings(lang string) uiStrings {
 			stPwrSafeDesk:       "데스크톱 안전 (3초)",
 			stPwrLowBat:         "저전력 즉시 쓰기",
 			stPwrAuto:           "스마트 자동",
-			stBootHotPack:       "초고속 부팅 캐시 활성",
-			stBootJournal:       "순차 쓰기 로그 활성",
-			stBootReady:         "재부팅 시 활성화",
+			stBootHotPack:       "미리 읽기 시작",
+			stBootJournal:       "쓰기 로그 연결됨",
+			stBootRecovery:      "부팅 복구 미완료",
+			stUnavailable:       "상태 확인 불가",
+			stVersionMismatch:   "드라이버 버전 불일치",
+			stPaused:            "일시 중지됨",
 			itemTargetVol:       "대상 위치",
 			itemArchGuard:       "아키텍처 검증",
 			itemSysRegistry:     "시스템 레지스트리",
@@ -625,6 +644,7 @@ func getStrings(lang string) uiStrings {
 			logDiagSummary:      "진단 완료: 엔진 v%d.%d.%d 실행 중 | %d개 볼륨 가속 | 캐시 %.0f / %.0f MB",
 			logDiagVolFmt:       "  · 디스크 %d 파티션 %d: 캐시 %.0f MB | 적중 %d회 | 쓰기 병합 %d회 | 지연 %d ms",
 			logDiagNotRunning:   "현재 시스템에서 Anertia 엔진이 실행 중이지 않습니다.",
+			logDiagRecovery:     "디스크 %d 파티션 %d에서 부팅 복구를 완료하지 못했습니다. 원본 볼륨과 쓰기 로그를 보존하고 오프라인에서 확인하세요.",
 			errMissingTarget:    "올바른 오프라인 Windows 드라이브 또는 폴더를 선택하세요.",
 			errMissingHive:      "대상 위치 「%s」에서 Windows 시스템 레지스트리를 찾을 수 없습니다.",
 			errArchMismatchFmt:  "아키텍처 불일치: 대상 시스템은 %s이지만 이 설치 파일은 %s용입니다.",
@@ -648,9 +668,9 @@ func getStrings(lang string) uiStrings {
 			itemEngine:          "Kernel Engine",
 			itemCachePool:       "Elastic RAM Cache",
 			itemPowerSafety:     "Power Protection",
-			itemBootAccel:       "Boot Preload",
+			itemBootAccel:       "Boot and journal",
 			stActiveFmt:         "Active (v%d.%d.%d)",
-			stPendingReboot:     "Installed (Reboot Pending)",
+			stRegistered:        "Registered, inactive",
 			stNotInstalled:      "Not Installed",
 			stStandby:           "Standby",
 			stDrivesFmt:         "%d Drive(s) · %.1f / %.1f GB",
@@ -658,9 +678,12 @@ func getStrings(lang string) uiStrings {
 			stPwrSafeDesk:       "Safe Desktop (3s)",
 			stPwrLowBat:         "Low-Battery Direct",
 			stPwrAuto:           "Smart Adaptive",
-			stBootHotPack:       "Instant Boot Ready",
-			stBootJournal:       "Sequential Journal Active",
-			stBootReady:         "Activates on Reboot",
+			stBootHotPack:       "Prefetch started",
+			stBootJournal:       "Journal attached",
+			stBootRecovery:      "Recovery incomplete",
+			stUnavailable:       "Status unavailable",
+			stVersionMismatch:   "Driver mismatch",
+			stPaused:            "Paused",
 			itemTargetVol:       "Target System",
 			itemArchGuard:       "Architecture Check",
 			itemSysRegistry:     "System Registry",
@@ -729,9 +752,10 @@ func getStrings(lang string) uiStrings {
 			logRemovingOffline:  "Removing Anertia from offline target '%s'...",
 			logRemoveDone:       "Cleanly removed Anertia from offline target '%s'.",
 			logRemoveFail:       "Offline removal failed: %v",
-			logDiagSummary:      "Status OK: Engine v%d.%d.%d running | %d active volume(s) | Cache %.0f / %.0f MB",
+			logDiagSummary:      "Engine v%d.%d.%d running | %d active volume(s) | Cache %.0f / %.0f MB",
 			logDiagVolFmt:       "  · Disk %d Partition %d: Cache %.0f MB | Read Hits %d | Writes Coalesced %d | Defer %d ms",
 			logDiagNotRunning:   "Anertia kernel engine is not currently running on this PC.",
+			logDiagRecovery:     "Disk %d partition %d did not complete boot recovery. Keep the original volume and write journal for offline checks.",
 			errMissingTarget:    "Please select a valid offline Windows drive or directory.",
 			errMissingHive:      "No Windows system registry hive found under '%s'.",
 			errArchMismatchFmt:  "Architecture mismatch: target Windows is %s, while this installer is built for %s.",

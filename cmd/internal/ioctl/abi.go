@@ -3,7 +3,8 @@ package ioctl
 import "unsafe"
 
 const (
-	ABIVersion      = 1
+	ABIVersion      = 2
+	GlobalLegacyRAM = uint32(1 << 3)
 	DeviceType      = 0x8055
 	MethodBuffered  = 0
 	FileReadAccess  = 1
@@ -25,7 +26,7 @@ var (
 	IoctlGetGlobalStatus = ctlCode(DeviceType, 0x800, MethodBuffered, FileReadAccess)
 	IoctlListVolumes     = ctlCode(DeviceType, 0x801, MethodBuffered, FileReadAccess)
 	IoctlFlushVolume     = ctlCode(DeviceType, 0x802, MethodBuffered, FileWriteAccess)
-	IoctlSetPolicy       = ctlCode(DeviceType, 0x803, MethodBuffered, FileWriteAccess)
+	IoctlSetPolicy       = ctlCode(DeviceType, 0x80F, MethodBuffered, FileWriteAccess)
 	IoctlGetBootTrace    = ctlCode(DeviceType, 0x804, MethodBuffered, FileReadAccess)
 	IoctlPrefetchBlocks  = ctlCode(DeviceType, 0x805, MethodBuffered, FileWriteAccess)
 	IoctlAttachCowLog    = ctlCode(DeviceType, 0x806, MethodBuffered, FileWriteAccess)
@@ -35,23 +36,24 @@ var (
 )
 
 const (
-	VolFlagRotational     = uint32(1 << 0)
-	VolFlagCachingActive  = uint32(1 << 1)
-	VolFlagDeferWrite     = uint32(1 << 2)
-	VolFlagPaused         = uint32(1 << 3)
-	VolFlagLowMemShrink   = uint32(1 << 4)
-	VolFlagCowLogAttached = uint32(1 << 5)
-	VolFlagBootTracing    = uint32(1 << 6)
-	VolFlagHasPaging      = uint32(1 << 7)
-	VolFlagHonorAppFlush  = uint32(1 << 8)
-	VolFlagCowPinned          = uint32(1 << 9)
-	VolFlagSystemBoot         = uint32(1 << 10)
-	VolFlagSystemDisk         = uint32(1 << 11)
-	VolFlagEarlyCowReplayed   = uint32(1 << 12)
-	VolFlagEarlyHotPackLoaded = uint32(1 << 13)
-	VolFlagPowerBatteryOK     = uint32(1 << 14)
-	VolFlagPowerSafeDesktop   = uint32(1 << 15)
-	VolFlagPowerLowBatteryWT  = uint32(1 << 16)
+	VolFlagRotational          = uint32(1 << 0)
+	VolFlagCachingActive       = uint32(1 << 1)
+	VolFlagDeferWrite          = uint32(1 << 2)
+	VolFlagPaused              = uint32(1 << 3)
+	VolFlagLowMemShrink        = uint32(1 << 4)
+	VolFlagCowLogAttached      = uint32(1 << 5)
+	VolFlagBootTracing         = uint32(1 << 6)
+	VolFlagHasPaging           = uint32(1 << 7)
+	VolFlagHonorAppFlush       = uint32(1 << 8)
+	VolFlagCowPinned           = uint32(1 << 9)
+	VolFlagSystemBoot          = uint32(1 << 10)
+	VolFlagSystemDisk          = uint32(1 << 11)
+	VolFlagEarlyCowUnavailable = uint32(1 << 18)
+	VolFlagEarlyCowReplayed    = uint32(1 << 12)
+	VolFlagEarlyHotPackLoaded  = uint32(1 << 13)
+	VolFlagPowerBatteryOK      = uint32(1 << 14)
+	VolFlagPowerSafeDesktop    = uint32(1 << 15)
+	VolFlagPowerLowBatteryWT   = uint32(1 << 16)
 
 	CowAttachAutoDetachOnClose = uint32(1 << 0)
 
@@ -60,6 +62,7 @@ const (
 	PolicySetMaxRam        = uint32(1 << 2)
 	PolicySetMinRam        = uint32(1 << 3)
 	PolicySetHonorAppFlush = uint32(1 << 4)
+	PolicyCowFallback      = uint32(1 << 5)
 )
 
 // Exact binary ABI mirrors of shared/anertia_ioctl.h (#pragma pack(push, 8))

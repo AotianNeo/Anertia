@@ -114,16 +114,16 @@ func (c MarkovConfig) normalized() MarkovConfig {
 
 // MarkovStats captures live telemetry & memory footprint of the Markov prefetcher.
 type MarkovStats struct {
-	Order1States       int
-	Order2States       int
-	TotalEdges         int
-	CooldownEntries    int
-	ApproxMemoryBytes  int64
-	EventsObserved     uint64
-	TriggerFires       uint64
-	BlocksEmitted      uint64
-	DecayPasses        uint64
-	Evictions          uint64
+	Order1States      int
+	Order2States      int
+	TotalEdges        int
+	CooldownEntries   int
+	ApproxMemoryBytes int64
+	EventsObserved    uint64
+	TriggerFires      uint64
+	BlocksEmitted     uint64
+	DecayPasses       uint64
+	Evictions         uint64
 }
 
 type order2Key struct {
@@ -243,7 +243,7 @@ func (m *MarkovPrefetcher) ObserveRead(blockIdx uint64, now time.Time) []uint64 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tsNs, hasTime := timeToNs(now)
-	return m.observeReadLocked(blockIdx, tsNs, hasTime, true)
+	return m.observeReadLocked(blockIdx, tsNs, hasTime, m.cfg.MaxEmit)
 }
 
 // ObserveTraceEvents filters a batch of kernel IC_ML_TRACE_EVENT records to real application reads
@@ -263,6 +263,11 @@ func (m *MarkovPrefetcher) ObserveTraceEvents(events []ioctl.MLTraceEvent, now t
 	var seen map[uint64]struct{}
 
 	for _, ev := range events {
+		// A sampling gap may precede a filtered write or eviction. Break the
+		// sequence before filtering, without forgetting real issued I/O.
+		if ev.Flags&ioctl.MLEvtGapBefore != 0 {
+			m.breakSequenceLocked()
+		}
 		if (ev.Flags & ioctl.MLEvtRead) == 0 {
 			continue
 		}
@@ -283,7 +288,11 @@ func (m *MarkovPrefetcher) ObserveTraceEvents(events []ioctl.MLTraceEvent, now t
 		canTrigger := (ev.Flags&(ioctl.MLEvtMiss|ioctl.MLEvtPartialHit|ioctl.MLEvtPrefetch)) != 0 ||
 			(ev.Flags&ioctl.MLEvtHit) == 0
 
-		preds := m.observeReadLocked(ev.BlockIdx, tsNs, hasTime, canTrigger)
+		remaining := 0
+		if canTrigger {
+			remaining = m.cfg.MaxEmit - len(merged)
+		}
+		preds := m.observeReadLocked(ev.BlockIdx, tsNs, hasTime, remaining)
 		if len(preds) == 0 || len(merged) >= m.cfg.MaxEmit {
 			continue
 		}
@@ -333,7 +342,7 @@ func (m *MarkovPrefetcher) ObserveReadBatch(blocks []uint64, now time.Time) []ui
 	var seen map[uint64]struct{}
 
 	for _, b := range blocks {
-		preds := m.observeReadLocked(b, tsNs, hasTime, true)
+		preds := m.observeReadLocked(b, tsNs, hasTime, m.cfg.MaxEmit-len(merged))
 		if len(preds) == 0 {
 			continue
 		}
@@ -378,7 +387,7 @@ func (m *MarkovPrefetcher) Predict(blockIdx uint64, now time.Time) []uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tsNs, hasTime := timeToNs(now)
-	return m.predictLocked(blockIdx, tsNs, hasTime, false)
+	return m.predictLocked(blockIdx, tsNs, hasTime, m.cfg.MaxEmit, false)
 }
 
 // ResetCooldown clears the prefetch cooldown map (useful in tests or after explicit cache flush).
@@ -393,13 +402,17 @@ func (m *MarkovPrefetcher) ResetCooldown() {
 func (m *MarkovPrefetcher) ResetTransientState() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.breakSequenceLocked()
+	clear(m.cooldown)
+}
+
+func (m *MarkovPrefetcher) breakSequenceLocked() {
 	m.burst = m.burst[:0]
 	m.hasLastRead = false
 	m.lastReadBlock = 0
 	m.lastReadOp = 0
 	m.lastReadTsNs = 0
 	m.seqRunLen = 0
-	clear(m.cooldown)
 }
 
 // Stats returns current state/edge counts, approximate RAM usage, and prediction counters.
@@ -426,7 +439,7 @@ func (m *MarkovPrefetcher) Stats() MarkovStats {
 	}
 }
 
-func (m *MarkovPrefetcher) observeReadLocked(blockIdx uint64, tsNs int64, hasTime bool, allowPredict bool) []uint64 {
+func (m *MarkovPrefetcher) observeReadLocked(blockIdx uint64, tsNs int64, hasTime bool, remaining int) []uint64 {
 	m.eventsObserved++
 	burstNs := m.cfg.BurstWindow.Nanoseconds()
 
@@ -460,8 +473,8 @@ func (m *MarkovPrefetcher) observeReadLocked(blockIdx uint64, tsNs int64, hasTim
 	// 1. Predict BEFORE incrementing Visits for this new occurrence of blockIdx so that
 	//    confidence reflects completed prior bursts (support >= MinSupport & conf >= MinConfidence).
 	var emitted []uint64
-	if allowPredict {
-		emitted = m.predictLocked(blockIdx, tsNs, hasTime, true)
+	if remaining > 0 {
+		emitted = m.predictLocked(blockIdx, tsNs, hasTime, remaining, true)
 	}
 
 	// 2. Prune expired triggers from the sliding burst window (500ms / 64-op bound).
@@ -567,7 +580,7 @@ func (m *MarkovPrefetcher) observeReadLocked(blockIdx uint64, tsNs int64, hasTim
 	return emitted
 }
 
-func (m *MarkovPrefetcher) predictLocked(blockIdx uint64, tsNs int64, hasTime bool, recordCooldown bool) []uint64 {
+func (m *MarkovPrefetcher) predictLocked(blockIdx uint64, tsNs int64, hasTime bool, remaining int, recordCooldown bool) []uint64 {
 	cands := make(map[uint64]candScore, m.cfg.MaxEmit)
 	burstNs := m.cfg.BurstWindow.Nanoseconds()
 
@@ -618,8 +631,8 @@ func (m *MarkovPrefetcher) predictLocked(blockIdx uint64, tsNs int64, hasTime bo
 		scored = append(scored, c)
 	}
 
-	// If more than MaxEmit candidates pass threshold, retain the strongest predictions.
-	if len(scored) > m.cfg.MaxEmit {
+	// Limit candidates before cooldown accounting so discarded predictions never suppress later requests.
+	if len(scored) > remaining {
 		sort.Slice(scored, func(i, j int) bool {
 			if scored[i].order2 != scored[j].order2 {
 				return scored[i].order2
@@ -632,7 +645,7 @@ func (m *MarkovPrefetcher) predictLocked(blockIdx uint64, tsNs int64, hasTime bo
 			}
 			return scored[i].block < scored[j].block
 		})
-		scored = scored[:m.cfg.MaxEmit]
+		scored = scored[:remaining]
 	}
 
 	out := make([]uint64, len(scored))
@@ -1243,7 +1256,6 @@ func (m *MarkovPrefetcher) UnmarshalBinary(data []byte) error {
 	m.burst = m.burst[:0]
 	m.hasLastRead = false
 	m.seqRunLen = 0
-	clear(m.cooldown)
 	return nil
 }
 

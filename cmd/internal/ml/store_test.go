@@ -105,3 +105,18 @@ func TestStoreSaveMarkovOnly(t *testing.T) {
 		t.Fatalf("unexpected markov-only reload: model=%v meta=%+v", loadedModel, meta)
 	}
 }
+
+func TestRejectLinkedMLState(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "original")
+	if err := SaveState(target, nil, NewMarkovPrefetcher(DefaultMarkovConfig())); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ModelStoreFileName)
+	if err := os.Symlink(target, path); err != nil {
+		t.Skip(err)
+	}
+	if _, _, err := LoadState(path, nil); err == nil {
+		t.Fatal("followed a link to ML state")
+	}
+}

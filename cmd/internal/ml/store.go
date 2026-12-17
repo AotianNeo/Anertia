@@ -28,6 +28,7 @@ const (
 // ModelStorePathForVolume returns the distinct persisted ML state file path for vol under dataDir:
 //   - Primary OS/SystemBoot volume: <dataDir>/ml_model.bin
 //   - Additional active HDD partitions / secondary disks: <dataDir>/ml_model_d<disk>_p<part>.bin
+//
 // Keeping paths distinct prevents concurrent multi-volume controllers from clobbering each other.
 func ModelStorePathForVolume(dataDir string, vol ioctl.VolumeInfo, isPrimaryOS bool) string {
 	if isPrimaryOS {
@@ -98,16 +99,17 @@ func SaveState(path string, model *ioctl.MLModelBlob, markov *MarkovPrefetcher) 
 	binary.LittleEndian.PutUint32(buf[8:12], crc)
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("mkdir %s failed: %w", dir, err)
+	if err := ioctl.EnsurePrivateStateDir(dir); err != nil {
+		return fmt.Errorf("protect ML directory %s: %w", dir, err)
 	}
-	_ = ioctl.LockdownPathSystemAdminOnly(dir)
 
-	tmpPath := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Same-directory, exclusive temporary file. A stale temp after power loss
+	// cannot be mistaken for a committed snapshot or reused by another writer.
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
 	if err != nil {
-		return fmt.Errorf("create temp ML store %s failed: %w", tmpPath, err)
+		return fmt.Errorf("create temp ML store for %s failed: %w", path, err)
 	}
+	tmpPath := f.Name()
 	if _, err := f.Write(buf); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -124,21 +126,29 @@ func SaveState(path string, model *ioctl.MLModelBlob, markov *MarkovPrefetcher) 
 	}
 
 	// Lock down ACL BEFORE atomic rename so there is zero window with relaxed permissions.
-	_ = ioctl.LockdownPathSystemAdminOnly(tmpPath)
+	if err := ioctl.LockdownStateFile(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("protect temporary ML state: %w", err)
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("atomic rename %s -> %s failed: %w", tmpPath, path, err)
 	}
-	_ = ioctl.LockdownPathSystemAdminOnly(path)
 	return nil
 }
 
 // LoadState reads and CRC32C-verifies ml_model.bin, loading any persisted Markov graph
 // into markov (if non-nil) and returning any validated GBDT model blob (or nil if absent).
 func LoadState(path string, markov *MarkovPrefetcher) (*ioctl.MLModelBlob, SavedStateMetadata, error) {
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, SavedStateMetadata{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, SavedStateMetadata{}, fmt.Errorf("expected a regular ML state file")
+	}
+	if err := ioctl.LockdownStateFile(path); err != nil {
+		return nil, SavedStateMetadata{}, fmt.Errorf("protect existing ML state: %w", err)
 	}
 	if st.Size() < storeHeaderSize || st.Size() > storeMaxFileBytes {
 		return nil, SavedStateMetadata{}, fmt.Errorf("invalid ML store file size %d", st.Size())

@@ -111,6 +111,15 @@ type Controller struct {
 	kernelModelVersion uint32
 	emptyBursts        int
 	dirtyState         bool
+	lastDropped        uint64
+	traceGap           bool
+
+	// The trainer may have a newly accepted model whose IOCTL failed.
+	// Only checkpoint the last published model, or one loaded from disk.
+	publishedModel *ioctl.MLModelBlob
+	saveMu         sync.Mutex
+	saveDone       chan struct{}
+	saveRequested  bool
 }
 
 // NewController constructs a new ML Controller for a single active HDD volume.
@@ -142,6 +151,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 		}
 	}
 
+	defer c.waitForCheckpoint()
 	c.loadPersistedState()
 
 	nextWait := c.cfg.IdleDrainPeriod
@@ -165,6 +175,8 @@ func (c *Controller) Step(now time.Time) time.Duration {
 	if c.client == nil {
 		return c.cfg.IdleDrainPeriod
 	}
+	reenabled := false
+	maxDrain := c.cfg.MaxDrainBatch
 
 	// Check kernel ml_enabled state periodically (every 1s or whenever previously disabled)
 	// so `anertia-ctl ml-toggle --disable` immediately silences Markov prefetching & model pushes
@@ -188,7 +200,7 @@ func (c *Controller) Step(now time.Time) time.Duration {
 				c.mu.Lock()
 				if c.trainer.CurrentModel() != nil {
 					c.trainer.ClearCurrentModel()
-					c.dirtyState = true
+					c.publishLocked(nil)
 					c.cfg.Logger("Detected kernel ML model reset-default (vol #%d); cleared persisted GBDT baseline", c.cfg.VolumeID)
 				}
 				c.mu.Unlock()
@@ -198,13 +210,12 @@ func (c *Controller) Step(now time.Time) time.Duration {
 		}
 
 		if prevKnown && !prevEnabled && c.mlEnabledCache {
-			// Clean 0 -> 1 A/B transition: drain full ring (4096) & discard stale trace events
-			// accumulated while ML was disabled, reset transient Markov state, and push any
-			// persisted/pending GBDT model that wasn't uploaded while ML was disabled.
-			_, _, _ = c.client.ReadMLTrace(c.cfg.VolumeID, ioctl.MLTraceRingCapacity)
+			// New kernels flush on toggle and mark the first fresh event.
+			// Drain the entire ring once for compatibility with older kernels.
+			reenabled = true
+			maxDrain = ioctl.MLTraceRingCapacity
 			c.markov.ResetTransientState()
-			c.syncPendingModelToKernel()
-			return c.cfg.BurstDrainPeriod
+			c.traceGap = true
 		}
 	}
 
@@ -216,9 +227,24 @@ func (c *Controller) Step(now time.Time) time.Duration {
 	// Retry/sync any persisted or newly trained GBDT model not yet active in kernel.
 	c.syncPendingModelToKernel()
 
-	_, events, err := c.client.ReadMLTrace(c.cfg.VolumeID, c.cfg.MaxDrainBatch)
+	hdr, events, err := c.client.ReadMLTrace(c.cfg.VolumeID, maxDrain)
 	if err != nil {
+		c.traceGap = true
 		return c.cfg.IdleDrainPeriod
+	}
+	// FIFO overwrite removes a prefix of the next batch. Keep this
+	// discontinuity pending across empty reads and driver restarts.
+	if hdr.DroppedTotal != c.lastDropped {
+		c.traceGap = true
+		c.lastDropped = hdr.DroppedTotal
+	}
+	if reenabled && (len(events) == 0 || events[0].Flags&ioctl.MLEvtGapBefore == 0) {
+		// Unmarked events may have accumulated during an old driver's disabled period.
+		return c.cfg.BurstDrainPeriod
+	}
+	if len(events) > 0 && c.traceGap {
+		events[0].Flags |= ioctl.MLEvtGapBefore
+		c.traceGap = false
 	}
 
 	if len(events) > 0 {
@@ -266,6 +292,9 @@ func (c *Controller) syncPendingModelToKernel() {
 		return
 	}
 	c.kernelModelVersion = m.Version
+	c.mu.Lock()
+	c.publishLocked(m)
+	c.mu.Unlock()
 	c.cfg.Logger("Synced persisted/pending GBDT v%d to kernel (vol #%d)", m.Version, c.cfg.VolumeID)
 }
 
@@ -289,6 +318,7 @@ func (c *Controller) loadPersistedState() {
 	}
 	if model != nil {
 		c.trainer.SetCurrentModel(model)
+		c.publishedModel = model
 	}
 	c.mu.Unlock()
 
@@ -352,12 +382,54 @@ func (c *Controller) maybeRetrainAndPush(now time.Time) {
 	}
 	c.kernelModelVersion = res.Blob.Version
 	c.mu.Lock()
-	c.dirtyState = true
+	c.publishLocked(&res.Blob)
 	c.mu.Unlock()
 
 	c.cfg.Logger("ML GBDT hot-pushed v%d (vol #%d): AUC=%.4f (base=%.4f), thr=%d, trueBypass=%.1f%%, falseBypass=%.1f%%, trained in %v",
 		res.Blob.Version, c.cfg.VolumeID, res.HoldoutAUC, res.BaselineAUC,
 		res.Blob.AdmitThreshold, res.HoldoutTrueBypassPct*100, res.HoldoutFalseBypassPct*100, res.TrainDuration)
+}
+
+// publishLocked runs after a successful model push (including retries) or
+// an explicit reset. A single writer per volume coalesces overlapping saves.
+// Only immutable model copies are shared with the writer. Markov serializes
+// its own snapshot under its own mutex before any file I/O.
+func (c *Controller) publishLocked(model *ioctl.MLModelBlob) {
+	if model != nil {
+		cp := *model
+		model = &cp
+	}
+	c.publishedModel = model
+	c.dirtyState = true
+	if c.cfg.StorePath == "" {
+		return
+	}
+	c.saveRequested = true
+	if c.saveDone != nil {
+		return
+	}
+	c.saveDone = make(chan struct{})
+	go func() {
+		c.mu.Lock()
+		for c.saveRequested {
+			c.saveRequested = false
+			c.mu.Unlock()
+			_ = c.saveCheckpointNow("model")
+			c.mu.Lock()
+		}
+		close(c.saveDone)
+		c.saveDone = nil
+		c.mu.Unlock()
+	}()
+}
+
+func (c *Controller) waitForCheckpoint() {
+	c.mu.Lock()
+	done := c.saveDone
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // SaveCheckpoint atomically persists learned GBDT model & Markov graph to StorePath.
@@ -366,24 +438,32 @@ func (c *Controller) SaveCheckpoint(reason string) error {
 	if c == nil || c.cfg.StorePath == "" {
 		return nil
 	}
+	c.waitForCheckpoint()
+	return c.saveCheckpointNow(reason)
+}
+
+func (c *Controller) saveCheckpointNow(reason string) error {
+	// Serialize periodic and hot-push writers before taking their snapshots.
+	// Never hold the controller lock during sync/rename on a slow disk.
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	c.mu.Lock()
-	model := c.trainer.CurrentModel()
-	hasLearned := c.dirtyState || model != nil || c.markov.Stats().Order1States > 0
-	if !hasLearned {
-		c.mu.Unlock()
+	model := c.publishedModel
+	dirty := c.dirtyState
+	c.dirtyState = false
+	c.mu.Unlock()
+	if !dirty && model == nil && c.markov.Stats().Order1States == 0 {
 		return nil
 	}
 	err := SaveState(c.cfg.StorePath, model, c.markov)
-	if err == nil {
-		c.dirtyState = false
-	}
-	mst := c.markov.Stats()
-	c.mu.Unlock()
-
 	if err != nil {
+		c.mu.Lock()
+		c.dirtyState = true
+		c.mu.Unlock()
 		c.cfg.Logger("ML state checkpoint (%s) failed: %v", reason, err)
 		return err
 	}
+	mst := c.markov.Stats()
 	ver := uint32(0)
 	if model != nil {
 		ver = model.Version

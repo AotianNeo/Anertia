@@ -1,4 +1,5 @@
 #include "anertia_drv.h"
+#include "boot_policy.h"
 
 /* Forward declaration of lower-driver disk callbacks defined in io_path.c */
 extern IC_RESULT IcLowerDiskRead(void *ctx, ic_u64 byte_offset, void *buf, ic_u32 len);
@@ -29,7 +30,7 @@ ULONGLONG IcQueryTotalPhysicalRamBytes(void) {
     return total;
 }
 
-static ULONG ReadRegDword(HANDLE Key, PCWSTR ValueName, ULONG DefaultVal) {
+static NTSTATUS QueryRegDword(HANDLE Key, PCWSTR ValueName, ULONG *Value) {
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, ValueName);
     UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -38,12 +39,17 @@ static ULONG ReadRegDword(HANDLE Key, PCWSTR ValueName, ULONG DefaultVal) {
     if (NT_SUCCESS(st)) {
         PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
         if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
-            ULONG val = 0;
-            RtlCopyMemory(&val, info->Data, sizeof(ULONG));
-            return val;
+            RtlCopyMemory(Value, info->Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
         }
+        return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    return DefaultVal;
+    return st;
+}
+
+static ULONG ReadRegDword(HANDLE Key, PCWSTR ValueName, ULONG DefaultVal) {
+    ULONG value = 0;
+    return NT_SUCCESS(QueryRegDword(Key, ValueName, &value)) ? value : DefaultVal;
 }
 
 static ULONGLONG ReadRegQword(HANDLE Key, PCWSTR ValueName, ULONGLONG DefaultVal) {
@@ -68,11 +74,27 @@ static ULONGLONG ReadRegQword(HANDLE Key, PCWSTR ValueName, ULONGLONG DefaultVal
     return DefaultVal;
 }
 
+/* Only a missing value permits an old single-extent map. An unreadable,
+ * incomplete or corrupt new map must never revive a stale legacy offset. */
+static void ReadBootHotPackMap(HANDLE key) {
+    UNICODE_STRING name;
+    ULONG buf[(sizeof(KEY_VALUE_PARTIAL_INFORMATION) + IC_BOOT_MAP_BYTES + 3u) / 4u];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    ULONG used = 0;
+    RtlInitUnicodeString(&name, L"BootHotPackMap");
+    NTSTATUS st = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buf, sizeof(buf), &used);
+    if (st == STATUS_OBJECT_NAME_NOT_FOUND) return;
+    g_Ic.RegBootHotPackMapPresent = TRUE;
+    if (NT_SUCCESS(st) && info->Type == REG_BINARY && info->DataLength == IC_BOOT_MAP_BYTES)
+        RtlCopyMemory(g_Ic.RegBootHotPackMap, info->Data, IC_BOOT_MAP_BYTES);
+}
+
 void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     g_Ic.RegDeferWriteMs        = IC_DEFAULT_DEFER_MS;
     g_Ic.RegMaxRamMb            = 0; /* 0 = automatic elastic sizing */
     g_Ic.RegMinRamMb            = 0;
-    g_Ic.RegHonorAppFlush       = 1; /* Safe default: never swallow flushes without CoW! */
+    g_Ic.LegacyMaxRamMb         = 0;
+    g_Ic.RegCowStrictFlush      = 0; /* No CoW always implies strict flush. */
     g_Ic.RegForceAllDisks       = 0;
     g_Ic.RegCacheNonSystemDisks = 0;
     g_Ic.RegPowerPolicyMode     = 0;
@@ -85,6 +107,8 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     g_Ic.RegBootHotPackArmed    = 0;
     g_Ic.RegBootHotPackOffset   = 0;
     g_Ic.RegBootHotPackLength   = 0;
+    g_Ic.RegBootHotPackMapPresent = FALSE;
+    RtlZeroMemory(g_Ic.RegBootHotPackMap, sizeof(g_Ic.RegBootHotPackMap));
 
     if (RegistryPath == NULL || RegistryPath->Length == 0) return;
 
@@ -105,9 +129,12 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
     HANDLE hKey = NULL;
     if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa))) {
         g_Ic.RegDeferWriteMs        = ReadRegDword(hKey, L"DeferWriteMs", IC_DEFAULT_DEFER_MS);
-        g_Ic.RegMaxRamMb            = ReadRegDword(hKey, L"MaxRamMB", 0);
-        g_Ic.RegMinRamMb            = ReadRegDword(hKey, L"MinRamMB", 0);
-        g_Ic.RegHonorAppFlush       = ReadRegDword(hKey, L"HonorAppFlush", 1);
+        ULONG sharedMb = 0;
+        NTSTATUS sharedStatus = QueryRegDword(hKey, L"PoolMaxRamMB", &sharedMb);
+        ULONG legacyMb = sharedStatus == STATUS_OBJECT_NAME_NOT_FOUND
+                       ? ReadRegDword(hKey, L"MaxRamMB", 0) : 0;
+        IcInitializeRamPolicy(sharedStatus, sharedMb, legacyMb, ReadRegDword(hKey, L"MinRamMB", 0));
+        g_Ic.RegCowStrictFlush      = ReadRegDword(hKey, L"CowStrictFlush", 0) ? 1 : 0;
         g_Ic.RegForceAllDisks       = ReadRegDword(hKey, L"ForceEnableOnAllDisks", 0);
         g_Ic.RegCacheNonSystemDisks = ReadRegDword(hKey, L"CacheNonSystemDisks", 0);
         g_Ic.RegPowerPolicyMode     = (LONG)ReadRegDword(hKey, L"PowerPolicyMode", 0);
@@ -115,12 +142,13 @@ void IcLoadRegistryParameters(PUNICODE_STRING RegistryPath) {
 
         g_Ic.RegBootVolumeBytes     = ReadRegQword(hKey, L"BootVolumeBytes", 0);
         g_Ic.RegBootNtfsSerial      = ReadRegQword(hKey, L"BootNtfsSerial", 0);
-        g_Ic.RegBootCowArmed        = ReadRegDword(hKey, L"BootCowArmed", 0);
+        g_Ic.RegBootCowArmed        = ReadRegDword(hKey, L"BootCowArmed", 0) ? 1 : 0;
         g_Ic.RegBootCowOffset       = ReadRegQword(hKey, L"BootCowOffset", 0);
         g_Ic.RegBootCowLength       = ReadRegQword(hKey, L"BootCowLength", 0);
         g_Ic.RegBootHotPackArmed    = ReadRegDword(hKey, L"BootHotPackArmed", 0);
         g_Ic.RegBootHotPackOffset   = ReadRegQword(hKey, L"BootHotPackOffset", 0);
         g_Ic.RegBootHotPackLength   = ReadRegQword(hKey, L"BootHotPackLength", 0);
+        if (g_Ic.RegBootHotPackArmed) ReadBootHotPackMap(hKey);
         ZwClose(hKey);
     }
     ic_free(buf, IC_DRV_POOL_TAG);
@@ -179,11 +207,12 @@ void IcClearBootCowArmedRegistry(void) {
         UNICODE_STRING valName;
         ULONG zeroVal = 0u;
         RtlInitUnicodeString(&valName, L"BootCowArmed");
-        (void)ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &zeroVal, sizeof(zeroVal));
-        (void)ZwFlushKey(hKey);
+        if (NT_SUCCESS(ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &zeroVal, sizeof(zeroVal))) &&
+            NT_SUCCESS(ZwFlushKey(hKey))) {
+            InterlockedExchange(&g_Ic.RegBootCowArmed, 0);
+        }
         ZwClose(hKey);
     }
-    g_Ic.RegBootCowArmed = 0;
     ic_free(buf, IC_DRV_POOL_TAG);
 }
 
@@ -489,7 +518,7 @@ static BOOLEAN CheckIsVolumeSystemBoot(IC_VOLUME_EXT *Ext, const UNICODE_STRING 
 }
 
 static BOOLEAN IcIsVolumeEligibleToCache(IC_VOLUME_EXT *Ext) {
-    if (!Ext || !Ext->Probed) return FALSE;
+    if (!Ext || !Ext->Probed || ReadAcquire(&Ext->PermanentBypass)) return FALSE;
     if (InterlockedCompareExchange(&Ext->Removing, 0, 0) != 0) return FALSE;
     if (Ext->IsRemovable || Ext->VolumeBytes < IC_MIN_VOLUME_BYTES) return FALSE;
     if (!Ext->SingleDiskExtent || Ext->DiskNumber == 0xFFFFFFFFu) return FALSE;
@@ -504,44 +533,32 @@ static BOOLEAN IcIsVolumeEligibleToCache(IC_VOLUME_EXT *Ext) {
     return TRUE;
 }
 
-void IcRebalanceActiveVolumeBudgets(void) {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    if (g_Ic.RegMaxRamMb > 0) return;
+#include "budget_plan.h"
 
-    IC_VOLUME_EXT *snapshot[IC_MAX_VOLUMES];
-    ULONG n = 0;
+/* Activation and policy publication use the same mutex. No caller holds a
+ * spin lock or a list lock while waiting for the worker or for this mutex. */
+NTSTATUS IcSetVolumePolicy(IC_POLICY_REQUEST *Policy) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    KeWaitForSingleObject(&g_Ic.BudgetMutex, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS st = IcApplyPolicyLocked(Policy);
+    KeReleaseMutex(&g_Ic.BudgetMutex, FALSE);
+    return st;
+}
 
-    ExAcquireFastMutex(&g_Ic.VolumeListLock);
-    for (ULONG i = 0; i < IC_MAX_VOLUMES; ++i) {
-        IC_VOLUME_EXT *v = g_Ic.Volumes[i];
-        if (v != NULL &&
-            InterlockedCompareExchange(&v->Removing, 0, 0) == 0 &&
-            InterlockedCompareExchange(&v->CachingActive, 0, 0) != 0) {
-            if (NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, (PVOID)snapshot))) {
-                snapshot[n++] = v;
-            }
-        }
-    }
-    ExReleaseFastMutex(&g_Ic.VolumeListLock);
+NTSTATUS IcRebalanceActiveVolumeBudgets(const IC_POLICY_REQUEST *Policy) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    KeWaitForSingleObject(&g_Ic.BudgetMutex, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS st = IcPlanBudgetsLocked(Policy, FALSE, NULL);
+    KeReleaseMutex(&g_Ic.BudgetMutex, FALSE);
+    return st;
+}
 
-    if (n == 0) return;
-
-    IC_RAM_BUDGET budget = ic_compute_auto_ram_budget(g_Ic.TotalPhysicalRamBytes, (ic_u32)n);
-    if (g_Ic.RegMinRamMb > 0) {
-        ic_u32 customMin = (ic_u32)(((ULONGLONG)g_Ic.RegMinRamMb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
-        if (customMin >= 32u && customMin <= budget.target_blocks) {
-            budget.min_blocks = customMin;
-        }
-    }
-
-    for (ULONG i = 0; i < n; ++i) {
-        IC_WORKER_CMD cmd;
-        RtlZeroMemory(&cmd, sizeof(cmd));
-        cmd.Type = IC_CMD_REBALANCE_BUDGET;
-        cmd.InPtr = &budget;
-        (void)IcSubmitWorkerCommandSync(snapshot[i], &cmd);
-        IoReleaseRemoveLock(&snapshot[i]->RemoveLock, (PVOID)snapshot);
-    }
+NTSTATUS IcPollMemoryBudgets(BOOLEAN Pressure) {
+    KeWaitForSingleObject(&g_Ic.BudgetMutex, Executive, KernelMode, FALSE, NULL);
+    g_Ic.BudgetPressure = Pressure;
+    NTSTATUS st = IcPlanBudgetsLocked(NULL, TRUE, NULL);
+    KeReleaseMutex(&g_Ic.BudgetMutex, FALSE);
+    return st;
 }
 
 static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
@@ -552,30 +569,12 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
         return FALSE;
     }
 
-    LONG estCount = InterlockedCompareExchange(&g_Ic.ActiveHddCount, 0, 0) + 1;
-    if (estCount < 1) estCount = 1;
-
-    /* Size hash table for 1-volume peak so later partition deletion & re-expansion remain O(1) */
-    IC_RAM_BUDGET peakBudget = ic_compute_auto_ram_budget(g_Ic.TotalPhysicalRamBytes, 1u);
-    IC_RAM_BUDGET budget = ic_compute_auto_ram_budget(g_Ic.TotalPhysicalRamBytes, (ic_u32)estCount);
-
-    if (g_Ic.RegMaxRamMb > 0) {
-        ic_u32 customMax = (ic_u32)(((ULONGLONG)g_Ic.RegMaxRamMb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
-        if (customMax >= 64u) {
-            peakBudget.max_blocks = customMax;
-            budget.max_blocks = customMax;
-            budget.target_blocks = customMax;
-        }
-    }
-    if (g_Ic.RegMinRamMb > 0) {
-        ic_u32 customMin = (ic_u32)(((ULONGLONG)g_Ic.RegMinRamMb * 1024ULL * 1024ULL) / IC_BLOCK_SIZE);
-        if (customMin >= 32u && customMin <= budget.target_blocks) {
-            budget.min_blocks = customMin;
-        }
-    }
-
-    Ext->MaxRamMb      = (ULONG)(((ULONGLONG)budget.max_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
-    Ext->MinRamMb      = (ULONG)(((ULONGLONG)budget.min_blocks * IC_BLOCK_SIZE) / (1024ULL * 1024ULL));
+    IC_RAM_BUDGET budget;
+    if (!NT_SUCCESS(IcPlanBudgetsLocked(NULL, FALSE, &budget))) return FALSE;
+    Ext->MaxRamMb = budget.max_blocks / IC_POOL_BLOCKS_PER_MB;
+    Ext->MinRamMb = budget.min_blocks / IC_POOL_BLOCKS_PER_MB;
+    InterlockedExchange(&Ext->LowMemShrunk, g_Ic.BudgetPressure ? 1 : 0);
+    RtlZeroMemory(&Ext->PoolHistory, sizeof(Ext->PoolHistory));
     Ext->SpindleSlot   = (Ext->DiskNumber != 0xFFFFFFFFu)
                          ? (LONG)(Ext->DiskNumber & IC_SPINDLE_MASK) : -1;
 
@@ -594,7 +593,7 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
             Ext->HonorAppFlush = TRUE;
         } else if (mode == 1) {
             Ext->DeferWriteMs  = g_Ic.RegDeferWriteMs;
-            Ext->HonorAppFlush = TRUE; /* Switches to FALSE automatically once CowLog attaches! */
+            Ext->HonorAppFlush = TRUE; /* Follow the configured flush policy once a journal is attached. */
         } else {
             Ext->DeferWriteMs  = 0u;
             Ext->HonorAppFlush = TRUE;
@@ -617,35 +616,13 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
      */
     if (Ext->IsSystemBoot && !Ext->Phase0BootChecked) {
         Ext->Phase0BootChecked = TRUE;
-        if (VerifyBootNtfsIdentityForLength(Ext, Ext->VolumeBytes)) {
-            if (g_Ic.RegBootCowArmed != 0 &&
-                g_Ic.RegBootCowLength >= IC_MIN_BOOT_EXTENT_BYTES &&
-                (g_Ic.RegBootCowOffset & 4095ULL) == 0 &&
-                (g_Ic.RegBootCowLength & 4095ULL) == 0 &&
-                g_Ic.RegBootCowOffset < Ext->VolumeBytes &&
-                g_Ic.RegBootCowLength <= (Ext->VolumeBytes - g_Ic.RegBootCowOffset)) {
-                Ext->Phase0CowExtent.start_byte_offset = g_Ic.RegBootCowOffset;
-                Ext->Phase0CowExtent.length_bytes      = g_Ic.RegBootCowLength;
-                Ext->Phase0CowArmed                    = TRUE;
-            }
-
-            if (g_Ic.RegBootHotPackArmed != 0 &&
-                g_Ic.RegBootHotPackLength >= IC_MIN_BOOT_EXTENT_BYTES &&
-                (g_Ic.RegBootHotPackOffset & 4095ULL) == 0 &&
-                (g_Ic.RegBootHotPackLength & 4095ULL) == 0 &&
-                g_Ic.RegBootHotPackOffset < Ext->VolumeBytes &&
-                g_Ic.RegBootHotPackLength <= (Ext->VolumeBytes - g_Ic.RegBootHotPackOffset)) {
-                Ext->EarlyHotPackExtent.start_byte_offset = g_Ic.RegBootHotPackOffset;
-                Ext->EarlyHotPackExtent.length_bytes      = g_Ic.RegBootHotPackLength;
-                Ext->EarlyHotPackArmed                    = TRUE;
-            }
-        }
+        IcSelectBootMaps(Ext, VerifyBootNtfsIdentityForLength(Ext, Ext->VolumeBytes));
     }
 
     IC_CONFIG cfg;
     RtlZeroMemory(&cfg, sizeof(cfg));
     cfg.volume_bytes         = Ext->VolumeBytes;
-    cfg.max_blocks           = peakBudget.max_blocks;
+    cfg.max_blocks           = budget.max_blocks;
     cfg.target_blocks        = budget.target_blocks;
     cfg.min_blocks           = budget.min_blocks;
     cfg.defer_write_ms       = Ext->DeferWriteMs;
@@ -661,9 +638,14 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
         return FALSE;
     }
     InterlockedExchange(&Ext->MlEnabled, ic_cache_get_ml_enabled(Ext->Cache) ? 1 : 0);
-    (void)ic_cache_set_limits(Ext->Cache, budget.max_blocks, budget.target_blocks, budget.min_blocks);
 
-    InterlockedExchange(&Ext->StoppingCache, 0);
+    /* Never reset PnP's one-way stop flag. Removal can start while the
+     * budget is being computed, before thread creation, or before publish. */
+    if (ReadAcquire(&Ext->Removing) || ReadAcquire(&Ext->StoppingCache)) {
+        ic_cache_destroy(Ext->Cache);
+        Ext->Cache = NULL;
+        return FALSE;
+    }
     NTSTATUS st = IcStartVolumeWorker(Ext);
     if (!NT_SUCCESS(st)) {
         ic_cache_destroy(Ext->Cache);
@@ -671,8 +653,20 @@ static BOOLEAN IcActivateVolumeCacheLocked(IC_VOLUME_EXT *Ext) {
         return FALSE;
     }
 
+    KIRQL irql;
+    KeAcquireSpinLock(&Ext->QueueLock, &irql);
+    if (Ext->Removing || Ext->StoppingCache) {
+        KeReleaseSpinLock(&Ext->QueueLock, irql);
+        IcStopVolumeWorker(Ext);
+        ic_cache_destroy(Ext->Cache);
+        Ext->Cache = NULL;
+        return FALSE;
+    }
     InterlockedIncrement(&g_Ic.ActiveHddCount);
     InterlockedExchange(&Ext->CachingActive, 1);
+    Ext->ActivationPublished = TRUE;
+    KeSetEvent(&Ext->ActivationReady, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&Ext->QueueLock, irql);
     return TRUE;
 }
 
@@ -703,6 +697,13 @@ void IcTryResolveAndActivateSystemVolumes(void) {
         IC_VOLUME_EXT *v = snap[i];
         if (v->Probed && !v->IsSystemBoot) {
             if (CheckIsVolumeSystemBoot(v, hasSysName ? &sysVolName : NULL)) {
+                /* A non-system volume may already be cached before SystemRoot
+                 * resolves. Never attempt late recovery behind mounted NTFS. */
+                if (InterlockedCompareExchange(&v->CachingActive, 0, 0) && !v->Phase0BootChecked) {
+                    v->Phase0BootChecked = TRUE;
+                    if (InterlockedCompareExchange(&g_Ic.RegBootCowArmed, 0, 0))
+                        InterlockedExchange(&v->EarlyCowUnavailable, 1);
+                }
                 v->IsSystemBoot = TRUE;
             }
         }
@@ -714,13 +715,12 @@ void IcTryResolveAndActivateSystemVolumes(void) {
         ic_free(sysBuf, IC_DRV_POOL_TAG);
     }
 
-    BOOLEAN activatedAny = FALSE;
     for (ULONG i = 0; i < n; ++i) {
         IC_VOLUME_EXT *v = snap[i];
         if (InterlockedCompareExchange(&v->CachingActive, 0, 0) == 0 && IcIsVolumeEligibleToCache(v)) {
-            if (IcActivateVolumeCacheLocked(v)) {
-                activatedAny = TRUE;
-            }
+            KeWaitForSingleObject(&g_Ic.BudgetMutex, Executive, KernelMode, FALSE, NULL);
+            (void)IcActivateVolumeCacheLocked(v);
+            KeReleaseMutex(&g_Ic.BudgetMutex, FALSE);
         }
     }
 
@@ -729,10 +729,6 @@ void IcTryResolveAndActivateSystemVolumes(void) {
     }
 
     KeReleaseMutex(&g_Ic.ProbeMutex, FALSE);
-
-    if (activatedAny) {
-        IcRebalanceActiveVolumeBudgets();
-    }
 }
 
 NTSTATUS IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext) {
@@ -809,6 +805,12 @@ NTSTATUS IcProbeAndStartVolumeCache(IC_VOLUME_EXT *Ext) {
     Ext->IsRemovable      = isRemovable;
     Ext->IsRotationalHdd  = (probedPenalty && isHdd) ? TRUE : FALSE;
     Ext->Probed           = TRUE;
+    /* ProbeMutex also serializes activation. This decision is sticky for
+     * this device extension. Unknown seek penalty, removable media and
+     * force-enabled disks retain the normal activation/ordering path. */
+    if (probedPenalty && !isHdd && !isRemovable && !g_Ic.RegForceAllDisks &&
+        !Ext->CachingActive && !Ext->StoppingCache && !Ext->Removing)
+        InterlockedExchange(&Ext->PermanentBypass, 1);
     KeReleaseMutex(&g_Ic.ProbeMutex, FALSE);
 
     /* Resolve system disk (if C: just arrived) and activate all eligible system-disk partitions */
@@ -828,7 +830,13 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
          *   atomically under QueueLock BEFORE CachingActive drops to 0!
          */
         if (FlushDirty && Ext->WorkerThreadObj != NULL) {
-            (void)IcPauseVolumeSync(Ext);
+            NTSTATUS pauseStatus = IcPauseVolumeSync(Ext);
+            if (!NT_SUCCESS(pauseStatus)) {
+                /* IRP_MN_REMOVE_DEVICE cannot be vetoed. */
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "Anertia: final pause failed on volume %lu (0x%08X)\n",
+                           Ext->VolumeId, pauseStatus);
+            }
         }
 
         KIRQL oldIrql;
@@ -839,14 +847,6 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
         IcStopVolumeWorker(Ext);
         IcDiscardReadyReadAhead(Ext);
         IcFreePopulatePool(Ext);
-        if (Ext->HotPackPostSealDirty != NULL) {
-            ic_free(Ext->HotPackPostSealDirty, IC_DRV_POOL_TAG);
-            Ext->HotPackPostSealDirty = NULL;
-        }
-        Ext->HotPackSealed          = FALSE;
-        Ext->HotPackFinalizedOnDisk = FALSE;
-        Ext->HotPackExtentCount     = 0u;
-        Ext->HotPackPostSealCount   = 0u;
         if (Ext->Cache != NULL) {
             ic_cache_destroy(Ext->Cache);
             Ext->Cache = NULL;
@@ -864,6 +864,6 @@ void IcStopAndCleanupVolumeCache(IC_VOLUME_EXT *Ext, BOOLEAN FlushDirty) {
             }
         }
         InterlockedDecrement(&g_Ic.ActiveHddCount);
-        IcRebalanceActiveVolumeBudgets();
+        (void)IcRebalanceActiveVolumeBudgets(NULL);
     }
 }

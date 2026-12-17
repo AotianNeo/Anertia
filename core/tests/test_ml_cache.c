@@ -816,6 +816,62 @@ static ML_TEST_NOINLINE void test_ml06_shadow_false_bypass_circuit_breaker(void)
 
 /* ==================== T-ML07: Trace Ring Wrap-Around & Drain ==================== */
 
+static ML_TEST_NOINLINE void test_ml07_pressure_windows(void) {
+    const ic_u16 hit = IC_ML_EVT_READ | IC_ML_EVT_HIT;
+    const ic_u16 miss = IC_ML_EVT_READ | IC_ML_EVT_MISS;
+    IC_ML_STATE *ml = ic_ml_create();
+    IC_ML_TRACE_EVENT *events = (IC_ML_TRACE_EVENT *)malloc(sizeof(*events) * IC_ML_TRACE_RING_CAPACITY);
+    assert(ml && events);
+    IC_ML_STATS st;
+    ic_u64 seq = 0u;
+
+    /* Keep enough contiguous I/O for complete GBDT labels, while retaining
+     * exactly 1/16 of ordinary events between half and 3/4 occupancy. */
+    for (ic_u32 i = 0; i < IC_ML_TRACE_SAMPLE_START + 2u * IC_ML_TRACE_SAMPLE_PERIOD; ++i)
+        ic_ml_trace_push(ml, ++seq, 32u, hit, 1u, 0u, 0u);
+    ic_u32 n = ic_ml_trace_drain(ml, events, IC_ML_TRACE_RING_CAPACITY);
+    assert(n == IC_ML_TRACE_HIGH_WATER);
+    assert(IC_ML_TRACE_SAMPLE_RUN > 64u + 256u);
+    for (ic_u32 i = IC_ML_TRACE_SAMPLE_START; i < n; ++i) {
+        ic_u32 j = i - IC_ML_TRACE_SAMPLE_START;
+        assert(events[i].block_idx == IC_ML_TRACE_SAMPLE_START + 1u +
+            j / IC_ML_TRACE_SAMPLE_RUN * IC_ML_TRACE_SAMPLE_PERIOD + j % IC_ML_TRACE_SAMPLE_RUN);
+        assert(((events[i].flags & IC_ML_EVT_GAP_BEFORE) != 0) == (j == IC_ML_TRACE_SAMPLE_RUN));
+    }
+
+    /* A backlog of isolated demand reads starts exactly one bounded window.
+     * Keep the whole run even across a partial drain. A later hit-only flood
+     * must not earn another window, or the oldest demand data would be lost. */
+    for (ic_u32 i = 0; i < IC_ML_TRACE_HIGH_WATER; ++i)
+        ic_ml_trace_push(ml, ++seq, 32u, miss, ~0ULL, 0u, 0u);
+    for (ic_u32 i = 0; i < IC_ML_TRACE_CONTEXT_EVERY; ++i) {
+        ic_ml_trace_push(ml, ++seq, 32u, hit, 1u, 0u, 0u);
+        ic_ml_trace_push(ml, 0u, 32u, IC_ML_EVT_EVICT, 0u, 0u, 0u);
+        ic_ml_trace_push(ml, ++seq, 32u, miss, ~0ULL, 0u, 0u);
+    }
+    const ic_u64 first = seq;
+    for (ic_u32 i = 0; i < 31u; ++i) {
+        ic_ml_trace_push(ml, 0u, 32u, IC_ML_EVT_EVICT, 0u, 0u, 0u);
+        ic_ml_trace_push(ml, ++seq, 32u, hit, 1u, 0u, 0u);
+    }
+    assert(ic_ml_trace_drain(ml, events, 129u) == 129u);
+    for (ic_u32 i = 0; i < 100000u; ++i)
+        ic_ml_trace_push(ml, ++seq, 32u, hit, 1u, 0u, 0u);
+    ic_ml_get_stats(ml, &st);
+    assert(st.trace_dropped == IC_ML_TRACE_HIGH_WATER + IC_ML_TRACE_CONTEXT_EVERY +
+        IC_ML_TRACE_SAMPLE_RUN - 1u - 129u - IC_ML_TRACE_RING_CAPACITY);
+    n = ic_ml_trace_drain(ml, events, IC_ML_TRACE_RING_CAPACITY);
+    assert(n == IC_ML_TRACE_RING_CAPACITY);
+    assert((events[n - IC_ML_TRACE_SAMPLE_RUN - 1u].flags & IC_ML_EVT_GAP_BEFORE) != 0u);
+    for (ic_u32 i = 0; i < IC_ML_TRACE_SAMPLE_RUN; ++i) {
+        IC_ML_TRACE_EVENT *ev = &events[n - IC_ML_TRACE_SAMPLE_RUN + i];
+        assert(ev->block_idx == first + i);
+        assert(((ev->flags & IC_ML_EVT_GAP_BEFORE) != 0) == (i == 0));
+    }
+    free(events);
+    ic_ml_destroy(ml);
+}
+
 static ML_TEST_NOINLINE void test_ml07_trace_ring_wrap_and_drain(void) {
     IC_ML_STATE *ml = ic_ml_create();
     assert(ml != NULL);
@@ -869,12 +925,40 @@ static ML_TEST_NOINLINE void test_ml07_trace_ring_wrap_and_drain(void) {
         assert(got == 700u);
         for (ic_u32 i = 0; i < got; ++i) {
             if (have_seen) assert(out[i].block_idx > last_seen);
-            if (i > 0u) assert(out[i].block_idx == out[i - 1u].block_idx + 1ULL);
+            if (have_seen) {
+                int sampled_gap = (out[i].flags & IC_ML_EVT_GAP_BEFORE) != 0u;
+                assert(sampled_gap == (out[i].block_idx != last_seen + 1ULL));
+            }
             assert(out[i].delta_ops_bucket == 0xFFFFu);
             last_seen = out[i].block_idx;
             have_seen = 1;
         }
     }
+
+    /* A hit-heavy burst must neither overwrite the oldest demand read nor
+     * consume the reserve for upcoming cold reads. */
+    (void)ic_ml_trace_drain(ml, out, IC_ML_TRACE_RING_CAPACITY);
+    ic_ml_trace_push(ml, 1ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_MISS, ~0ULL, 0u, 0u);
+    for (ic_u32 i = 0; i < 100000u; ++i) {
+        ic_ml_trace_push(ml, 2ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_HIT, 2u, 0u, 0u);
+    }
+    ic_ml_trace_push(ml, 3ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_MISS, ~0ULL, 0u, 0u);
+    ic_ml_trace_push(ml, 4ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_PARTIAL_HIT, 1u, 0u, 0u);
+    ic_ml_trace_push(ml, 5ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_MISS | IC_ML_EVT_BYPASS, ~0ULL, 0u, 0u);
+    ic_u32 burst = ic_ml_trace_drain(ml, out, IC_ML_TRACE_RING_CAPACITY);
+    assert(burst == IC_ML_TRACE_HIGH_WATER + 2u);
+    assert(out[0].block_idx == 1ULL);
+    assert(out[burst - 2u].block_idx == 3ULL && (out[burst - 2u].flags & IC_ML_EVT_GAP_BEFORE));
+    assert(out[burst - 1u].block_idx == 4ULL && !(out[burst - 1u].flags & IC_ML_EVT_GAP_BEFORE));
+    ic_ml_get_stats(ml, &st);
+    assert(st.trace_dropped == (ic_u64)(total_push - IC_ML_TRACE_RING_CAPACITY));
+    /* Pending gaps survive a full drain and are consumed exactly once. */
+    ic_ml_trace_push(ml, 6ULL, 8u, IC_ML_EVT_WRITE, 1u, 0u, 0u);
+    assert(ic_ml_trace_drain(ml, out, 1u) == 1u);
+    assert(out[0].flags == (IC_ML_EVT_WRITE | IC_ML_EVT_GAP_BEFORE));
+    ic_ml_set_enabled(ml, 0);
+    ic_ml_trace_push(ml, 7ULL, 8u, IC_ML_EVT_READ | IC_ML_EVT_MISS, ~0ULL, 0u, 0u);
+    assert(ic_ml_trace_drain(ml, out, 1u) == 0u);
 
     /* End-to-end IC_CACHE trace drain metadata check */
     ML_MOCK_DISK *disk = mock_disk_create(4ULL * 1024ULL * 1024ULL);
@@ -905,7 +989,7 @@ static ML_TEST_NOINLINE void test_ml07_trace_ring_wrap_and_drain(void) {
     mock_disk_destroy(disk);
     free(out);
     ic_ml_destroy(ml);
-    printf("[PASS] T-ML07: 4096-entry trace ring wrap-around, drops (904), multi-wrap FIFO & IC_CACHE metadata OK\n");
+    printf("[PASS] T-ML07: 4096-entry trace ring wrap-around, drops (904), 100K hot burst sampled, gap markers & IC_CACHE metadata OK\n");
 }
 
 /* ==================== T-ML08: Prefetch Hit Accounting ==================== */
@@ -1409,6 +1493,7 @@ int main(void) {
     test_ml04_toggle_off_pure_arc_parity();
     test_ml05_tinylfu_sketch_decay();
     test_ml06_shadow_false_bypass_circuit_breaker();
+    test_ml07_pressure_windows();
     test_ml07_trace_ring_wrap_and_drain();
     test_ml08_prefetch_hit_accounting();
     test_ml09_eviction_rescue();

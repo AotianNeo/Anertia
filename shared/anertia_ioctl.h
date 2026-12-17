@@ -35,10 +35,15 @@ typedef int64_t  ic_i64;
 #endif
 #endif
 
-#define ANERTIA_ABI_VERSION          1u
+#define ANERTIA_ABI_VERSION          2u
+#define IC_GLOBAL_COW_LAYOUT_GUARD   (1u << 4) /* Clean probes reject pending writes outside a changed layout */
+#define IC_GLOBAL_LEGACY_RAM         (1u << 3) /* MaxRamMB still means a per-volume cap */
+#define IC_GLOBAL_SHARED_BUDGET      (1u << 2)
+#define IC_GLOBAL_IO_STATS           (1u << 1)
+#define IC_GLOBAL_SAFE_BOOT_MAPS     1u /* Validate-only CoW and multi-extent HotPack boot hints */
 #define ANERTIA_VERSION_MAJOR        1u
-#define ANERTIA_VERSION_MINOR        2u
-#define ANERTIA_VERSION_PATCH        2u
+#define ANERTIA_VERSION_MINOR        3u
+#define ANERTIA_VERSION_PATCH        0u
 
 #define ANERTIA_DEVICE_TYPE          0x8055u
 #define ANERTIA_NT_DEVICE_NAME       L"\\Device\\AnertiaCtl"
@@ -55,8 +60,9 @@ typedef int64_t  ic_i64;
 #define IOCTL_ANERTIA_FLUSH_VOLUME \
     CTL_CODE(ANERTIA_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/* Retire ABI 1 function 0x803 so old tools cannot reinterpret a per-volume cap as a pool. */
 #define IOCTL_ANERTIA_SET_POLICY \
-    CTL_CODE(ANERTIA_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+    CTL_CODE(ANERTIA_DEVICE_TYPE, 0x80F, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 #define IOCTL_ANERTIA_GET_BOOT_TRACE \
     CTL_CODE(ANERTIA_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -88,6 +94,10 @@ typedef int64_t  ic_i64;
 #define IOCTL_ANERTIA_GET_ML_STATS \
     CTL_CODE(ANERTIA_DEVICE_TYPE, 0x80D, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/* Input: a single ic_u32 volume_id. Output: IC_IO_STATS. */
+#define IOCTL_ANERTIA_GET_IO_STATS \
+    CTL_CODE(ANERTIA_DEVICE_TYPE, 0x80E, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 /* Volume flags */
 #define IC_VOL_FLAG_ROTATIONAL           (1u << 0)  /* Seek penalty detected (mechanical HDD) */
 #define IC_VOL_FLAG_CACHING_ACTIVE       (1u << 1)  /* L1 RAM cache currently active */
@@ -102,10 +112,11 @@ typedef int64_t  ic_i64;
 #define IC_VOL_FLAG_SYSTEM_BOOT          (1u << 10) /* Windows \SystemRoot boot partition (C:) */
 #define IC_VOL_FLAG_SYSTEM_DISK          (1u << 11) /* Partition resides on the system physical disk */
 #define IC_VOL_FLAG_EARLY_COW_REPLAYED   (1u << 12) /* Boot-Start Phase-0 replayed pre-crash CoW before NTFS mount */
-#define IC_VOL_FLAG_EARLY_HOTPACK_LOADED (1u << 13) /* Boot-Start Phase-0 preloaded HotPack into RAM T2 */
+#define IC_VOL_FLAG_EARLY_HOTPACK_LOADED (1u << 13) /* Phase-0 accepted hints, including a scheduled idle continuation */
 #define IC_VOL_FLAG_POWER_BATTERY_OK     (1u << 14) /* Battery/UPS backed (AC or >=25%) -> 15s defer-write */
 #define IC_VOL_FLAG_POWER_SAFE_DESKTOP   (1u << 15) /* No battery/UPS -> safe 3s defer + sync flush barrier */
 #define IC_VOL_FLAG_POWER_LOW_BATTERY_WT (1u << 16) /* On battery <25% -> emergency flushed + 0ms write-through */
+#define IC_VOL_FLAG_EARLY_COW_UNAVAILABLE (1u << 18) /* Recovery failed or ordinary volume I/O already began */
 #define IC_VOL_FLAG_ML_ENABLED           (1u << 17) /* Control-plane ML integer data-plane active */
 
 /* ML Data-Plane ABI Constants (Pure-Integer Fixed-Point Q10 GBDT + 16B Trace Ring) */
@@ -154,12 +165,27 @@ typedef int64_t  ic_i64;
 #define IC_ML_EVT_BOOT_WINDOW            (1u << 7)
 #define IC_ML_EVT_PARTIAL_HIT            (1u << 8)
 #define IC_ML_EVT_SHADOW_HIT             (1u << 9)
+/* First retained event after intentional sampling. Consumers must not infer
+ * adjacency across this boundary. No change to the 16-byte record layout. */
+#define IC_ML_EVT_GAP_BEFORE             (1u << 10)
 
 #define IC_MAX_VOLUMES               16u
 #define IC_MAX_COW_EXTENTS           64u
 #define IC_MAX_PREFETCH_BLOCKS       65536u
 
 #pragma pack(push, 8)
+
+/* Per-volume counts since attachment. Read counters use requests, not blocks.
+ * Packet counts include speculative read-ahead. Range waits count sleeps. */
+typedef struct _IC_IO_STATS {
+    ic_u64 inline_hits;
+    ic_u64 inline_bypasses;
+    ic_u64 worker_reads;
+    ic_u64 packet_allocations;
+    ic_u64 packet_reuses;
+    ic_u64 scan_bypasses;
+    ic_u64 range_waits;
+} IC_IO_STATS;
 
 typedef struct _IC_GLOBAL_STATUS {
     ic_u32 abi_version;
@@ -222,8 +248,8 @@ typedef struct _IC_POLICY_REQUEST {
     ic_u32 set_mask;       /* Bitmask of fields to update */
     ic_u32 paused;         /* bit 0: 1=pause (flushes & invalidates first), 0=resume */
     ic_u32 defer_write_ms; /* bit 1: defer write latency in ms (0=write-through, 1000..60000) */
-    ic_u32 max_ram_mb;     /* bit 2: max elastic RAM budget per volume (0=auto) */
-    ic_u32 min_ram_mb;     /* bit 3: min elastic RAM floor under low memory */
+    ic_u32 max_ram_mb;     /* bit 2: global pool if all, otherwise volume ceiling (0=auto) */
+    ic_u32 min_ram_mb;     /* bit 3: global or volume floor, subject to pool limits */
     ic_u32 honor_app_flush;/* bit 4: 1=strict flush barrier, 0=smart coalescing */
     ic_u32 reserved;
 } IC_POLICY_REQUEST;
@@ -233,6 +259,9 @@ typedef struct _IC_POLICY_REQUEST {
 #define IC_POLICY_SET_MAX_RAM         (1u << 2)
 #define IC_POLICY_SET_MIN_RAM         (1u << 3)
 #define IC_POLICY_SET_HONOR_APP_FLUSH (1u << 4)
+/* ABI 2: temporary write-through after service attach failure. Never
+ * overwrite manual policy. Cleared by a successful pinned attach. */
+#define IC_POLICY_COW_FALLBACK        (1u << 5)
 
 typedef struct _IC_BOOT_TRACE_REQUEST {
     ic_u32 volume_id;
@@ -259,13 +288,15 @@ typedef struct _IC_COW_EXTENT {
 } IC_COW_EXTENT;
 
 #define IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE (1u << 0)
+#define IC_COW_ATTACH_VALIDATE_ONLY        (1u << 1) /* No runtime attachment or replay */
+#define IC_COW_ATTACH_PREPARE_ONLY         (1u << 2) /* Only for a new marked staging file. No live attach. */
 
 typedef struct _IC_COW_ATTACH_REQUEST {
     ic_u32 volume_id;
-    ic_u32 extent_count;        /* 1..IC_MAX_COW_EXTENTS */
-    ic_u32 format_fresh;        /* 1 = initialize fresh superblock, 0 = recover existing */
-    ic_u32 flags;               /* bit 0: IC_COW_ATTACH_AUTO_DETACH_ON_CLOSE */
-    ic_u64 backing_file_handle; /* Optional Win32 HANDLE to open MARK_HANDLE_PROTECT_CLUSTERS file (0 if none) */
+    ic_u32 extent_count;        /* Exactly one for a boot-recoverable log */
+    ic_u32 format_fresh;        /* Reserved in ABI 2. Must be zero. */
+    ic_u32 flags;               /* Zero or one IC_COW_ATTACH_* flag */
+    ic_u64 backing_file_handle; /* Required, protected Win32 backing file handle */
     IC_COW_EXTENT extents[IC_MAX_COW_EXTENTS];
 } IC_COW_ATTACH_REQUEST;
 

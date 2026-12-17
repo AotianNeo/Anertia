@@ -24,7 +24,7 @@ func TestAllocAlignedBuffer4096(t *testing.T) {
 }
 
 func TestCoprimeStrideBijection(t *testing.T) {
-	for _, n := range []uint64{64, 1000, 4096, 12288, 65536} {
+	for _, n := range []uint64{1, 2, 3, 64, 1000, 4096, 12288, 65536} {
 		stride := CoprimeStride(n)
 		seen := make([]bool, n)
 		for i := uint64(0); i < n; i++ {
@@ -116,7 +116,7 @@ func TestComputeLatencyStatsAndReportTable(t *testing.T) {
 	rep := Report{
 		Drive:               "C:",
 		VolumeID:            3,
-		BenchFilePath:       `C:\AnertiaBench\bench.dat`,
+		BenchFilePath:       `C:\AnertiaBench-123.dat`,
 		FileSizeMB:          256,
 		Threads:             16,
 		BaselineColdSeq1M:   WorkloadMetrics{IOPS: 1952, ThroughputMBs: 1952.0, AvgLatUs: 512.0, P99LatUs: 820.0},
@@ -168,5 +168,44 @@ func TestComputeLatencyStatsAndReportTable(t *testing.T) {
 		if !strings.Contains(txt, want) {
 			t.Fatalf("FormatReportTable missing expected marker %q:\n%s", want, txt)
 		}
+	}
+}
+
+func TestWorkerStreamsCoverOneContiguousSequence(t *testing.T) {
+	const seed = 0xB22DF112C113D114
+	serial := NewSplitMix64(seed)
+	seen := make(map[uint64]bool)
+	draws := DefaultOps / DefaultThreads
+	for id := 0; id < DefaultThreads; id++ {
+		rng := workerStream(seed, id, draws)
+		for n := 0; n < draws; n++ {
+			x := rng.Next()
+			if x != serial.Next() {
+				t.Fatalf("discontinuous stream at worker %d draw %d", id, n)
+			}
+			seen[x%(DefaultSizeMB*1024*1024/PageAlignBytes)] = true
+		}
+	}
+	if len(seen) < 13000 {
+		t.Fatalf("low default slot coverage: %d", len(seen))
+	}
+}
+
+func TestGenerationOverlapAndStaleDetection(t *testing.T) {
+	var buf [3 * PageAlignBytes]byte
+	var one [PageAlignBytes]byte
+	fillGeneration(buf[:], 71, 4, 1)
+	fillGeneration(one[:], 71, 5, 1)
+	middle := buf[PageAlignBytes : 2*PageAlignBytes]
+	if !bytes.Equal(middle, one[:]) {
+		t.Fatal("overlap in a generation must be deterministic")
+	}
+	fillGeneration(one[:], 71, 5, 2)
+	if bytes.Equal(middle, one[:]) {
+		t.Fatal("stale generation was accepted")
+	}
+	first := buf[:PageAlignBytes]
+	if bytes.Equal(first, middle) {
+		t.Fatal("misdirected slot was accepted")
 	}
 }

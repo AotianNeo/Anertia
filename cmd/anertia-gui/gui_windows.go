@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -19,8 +20,6 @@ import (
 	"github.com/AotianNeo/Anertia/internal/ioctl"
 	"github.com/AotianNeo/Anertia/internal/peinject"
 )
-
-const appVersion = "1.2.2"
 
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
@@ -467,20 +466,6 @@ func getPalette(dark bool) uiPalette {
 	}
 }
 
-type liveTelemetry struct {
-	driverRunning  bool
-	driverRegFound bool
-	verMaj         uint32
-	verMin         uint32
-	verPat         uint32
-	activeVols     int
-	totalVols      int
-	usedBytes      uint64
-	budgetBytes    uint64
-	dirtyBytes     uint64
-	flagsUnion     uint32
-}
-
 type guiApp struct {
 	hwnd             uintptr
 	hInstance        uintptr
@@ -780,31 +765,29 @@ func (a *guiApp) queryLiveTelemetry() liveTelemetry {
 	}
 	cli, err := ioctl.Open()
 	if err != nil {
+		st.queryFailed = !errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) && !errors.Is(err, syscall.ERROR_PATH_NOT_FOUND)
 		return st
 	}
 	defer cli.Close()
-
-	gs, gerr := cli.GetGlobalStatus()
-	if gerr != nil {
+	gs, err := cli.GetGlobalStatus()
+	if err != nil {
+		st.queryFailed = true
 		return st
 	}
 	st.driverRunning = true
-	st.verMaj = gs.VersionMajor
-	st.verMin = gs.VersionMinor
-	st.verPat = gs.VersionPatch
+	st.verMaj, st.verMin, st.verPat = gs.VersionMajor, gs.VersionMinor, gs.VersionPatch
+	if gs.ABIVersion != ioctl.ABIVersion {
+		st.incompatible = true
+		return st
+	}
 	st.usedBytes = gs.TotalCacheUsedBytes
 	st.budgetBytes = gs.TotalCacheBudgetBytes
-	st.dirtyBytes = gs.TotalDirtyBytes
-
-	if vols, verr := cli.ListVolumes(); verr == nil {
-		st.totalVols = len(vols)
-		for _, v := range vols {
-			st.flagsUnion |= v.Flags
-			if (v.Flags & ioctl.VolFlagCachingActive) != 0 {
-				st.activeVols++
-			}
-		}
+	vols, err := cli.ListVolumes()
+	if err != nil {
+		st.queryFailed = true
+		return st
 	}
+	st.setVolumes(vols)
 	return st
 }
 
@@ -1024,6 +1007,9 @@ func (a *guiApp) createControls(hwnd uintptr) {
 		a.pushLog(a.str.logReadyWinPE)
 	} else {
 		a.pushLog(a.str.logReadyLive)
+		if !a.isOfflineMode {
+			a.logRecoveryWarnings()
+		}
 	}
 	if !a.isAdmin {
 		a.pushLog(a.str.logNeedAdmin)
@@ -1780,16 +1766,7 @@ func (a *guiApp) startUninstallOrRemove() {
 
 		if !isOffline {
 			a.pushLog(str.logUninstalling)
-			if cli, oerr := ioctl.Open(); oerr == nil {
-				if vols, lerr := cli.ListVolumes(); lerr == nil {
-					for _, v := range vols {
-						if (v.Flags & ioctl.VolFlagCachingActive) != 0 {
-							_ = cli.FlushVolume(v.VolumeID, true)
-						}
-					}
-				}
-				_ = cli.Close()
-			}
+			// UninstallLive checks recovery status before issuing any flush.
 			rep, uerr := peinject.UninstallLive(a.cli.DisableTestSigning)
 			if uerr != nil {
 				opErr = uerr
@@ -1818,8 +1795,19 @@ func (a *guiApp) startUninstallOrRemove() {
 	}()
 }
 
+func (a *guiApp) logRecoveryWarnings() {
+	for _, line := range a.liveStat.recoveryWarnings(a.str) {
+		a.pushLog("[!] " + line)
+	}
+}
+
 func (a *guiApp) runDiagnostics() {
 	a.refreshAllStatus()
+	if a.liveStat.queryFailed || a.liveStat.incompatible {
+		label, _ := a.liveStat.bootStatus(a.str)
+		a.pushLog("[!] " + label)
+		return
+	}
 	if !a.liveStat.driverRunning {
 		a.pushLog(a.str.logDiagNotRunning)
 		return
@@ -1830,18 +1818,11 @@ func (a *guiApp) runDiagnostics() {
 		float64(a.liveStat.usedBytes)/(1024*1024),
 		float64(a.liveStat.budgetBytes)/(1024*1024),
 	))
-	if cli, err := ioctl.Open(); err == nil {
-		defer cli.Close()
-		if vols, lerr := cli.ListVolumes(); lerr == nil {
-			for _, v := range vols {
-				a.pushLog(fmt.Sprintf(a.str.logDiagVolFmt,
-					v.DiskNumber, v.PartitionNumber,
-					float64(v.CacheUsedBytes)/(1024*1024),
-					v.ReadHits, v.WriteAbsorbed, v.DeferWriteMs,
-				))
-			}
-		}
+	for _, v := range a.liveStat.volumes {
+		a.pushLog(fmt.Sprintf(a.str.logDiagVolFmt, v.DiskNumber, v.PartitionNumber,
+			float64(v.CacheUsedBytes)/(1024*1024), v.ReadHits, v.WriteAbsorbed, v.DeferWriteMs))
 	}
+	a.logRecoveryWarnings()
 }
 
 // ---------- Pure Direct2D + DirectWrite Window Rendering (Zero GDI Fallback) ----------
@@ -1986,16 +1967,22 @@ func (a *guiApp) drawStatusCard() {
 
 	if !a.isOfflineMode {
 		engDot, engVal := a.pal.grayDot, a.str.stNotInstalled
-		if a.liveStat.driverRunning {
+		if a.liveStat.incompatible {
+			engDot, engVal = a.pal.amberDot, a.str.stVersionMismatch
+		} else if a.liveStat.queryFailed {
+			engDot, engVal = a.pal.amberDot, a.str.stUnavailable
+		} else if a.liveStat.driverRunning {
 			engDot = a.pal.greenDot
 			engVal = fmt.Sprintf(a.str.stActiveFmt, a.liveStat.verMaj, a.liveStat.verMin, a.liveStat.verPat)
 		} else if a.liveStat.driverRegFound {
 			engDot = a.pal.amberDot
-			engVal = a.str.stPendingReboot
+			engVal = a.str.stRegistered
 		}
 
 		cacheDot, cacheVal := a.pal.grayDot, a.str.stStandby
-		if a.liveStat.driverRunning && a.liveStat.activeVols > 0 {
+		if a.liveStat.queryFailed || a.liveStat.incompatible {
+			cacheDot, cacheVal = a.pal.amberDot, a.str.stUnavailable
+		} else if a.liveStat.driverRunning && a.liveStat.activeVols > 0 {
 			cacheDot = a.pal.greenDot
 			cacheVal = fmt.Sprintf(a.str.stDrivesFmt,
 				a.liveStat.activeVols,
@@ -2004,8 +1991,10 @@ func (a *guiApp) drawStatusCard() {
 			)
 		}
 
-		pwrDot, pwrVal := a.pal.grayDot, a.str.stPwrAuto
-		if a.liveStat.driverRunning {
+		pwrDot, pwrVal := a.pal.grayDot, a.str.stStandby
+		if a.liveStat.queryFailed || a.liveStat.incompatible {
+			pwrDot, pwrVal = a.pal.amberDot, a.str.stUnavailable
+		} else if a.liveStat.driverRunning && a.liveStat.activeVols > 0 {
 			switch {
 			case (a.liveStat.flagsUnion & ioctl.VolFlagPowerLowBatteryWT) != 0:
 				pwrDot, pwrVal = a.pal.amberDot, a.str.stPwrLowBat
@@ -2018,13 +2007,15 @@ func (a *guiApp) drawStatusCard() {
 			}
 		}
 
-		bootDot, bootVal := a.pal.grayDot, a.str.stBootReady
-		if a.liveStat.driverRunning {
-			if (a.liveStat.flagsUnion & ioctl.VolFlagEarlyHotPackLoaded) != 0 {
-				bootDot, bootVal = a.pal.greenDot, a.str.stBootHotPack
-			} else if (a.liveStat.flagsUnion & ioctl.VolFlagCowLogAttached) != 0 {
-				bootDot, bootVal = a.pal.greenDot, a.str.stBootJournal
-			}
+		bootVal, level := a.liveStat.bootStatus(a.str)
+		bootDot := a.pal.grayDot
+		switch level {
+		case healthy:
+			bootDot = a.pal.greenDot
+		case caution:
+			bootDot = a.pal.amberDot
+		case critical:
+			bootDot = a.pal.redDot
 		}
 
 		a.drawStatusItem(32, 174, 286, a.str.itemEngine, engVal, engDot)

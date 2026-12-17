@@ -148,6 +148,12 @@ func TestControllerEndToEndMarkovPrefetchGBDTTrainAndPersistence(t *testing.T) {
 		t.Fatalf("uploaded model version = %d, want 1", fake.uploadedModels[0].Version)
 	}
 
+	ctrl.waitForCheckpoint()
+	saved, meta, err := LoadState(storePath, nil)
+	if err != nil || saved == nil || *saved != fake.uploadedModels[0] || !meta.HasMarkov {
+		t.Fatalf("hot push did not persist the published model before shutdown: %v, %+v", err, meta)
+	}
+
 	// Save checkpoint and verify fresh controller reloads GBDT + Markov after reboot!
 	if err := ctrl.SaveCheckpoint("shutdown"); err != nil {
 		t.Fatalf("SaveCheckpoint failed: %v", err)

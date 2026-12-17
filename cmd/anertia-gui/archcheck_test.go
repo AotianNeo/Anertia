@@ -311,6 +311,9 @@ func TestEmbeddedSysoResourcesPresent(t *testing.T) {
 		if gotMach != tc.machine {
 			t.Fatalf("%s COFF machine 0x%04X != 0x%04X", tc.file, gotMach, tc.machine)
 		}
+		if !strings.Contains(string(raw), `<assemblyIdentity version="`+appVersion+`.0"`) {
+			t.Fatalf("%s is stale, regenerate both resources with go run ./anertia-gui/genrsrc -out ./anertia-gui", tc.file)
+		}
 		if !strings.Contains(string(raw), "Microsoft.Windows.Common-Controls") {
 			t.Fatalf("%s missing Common-Controls v6 manifest", tc.file)
 		}

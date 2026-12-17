@@ -130,6 +130,17 @@ void   ic_ml_record_prefetch_hit(IC_ML_STATE *ml);
 ic_u64 ic_ml_next_op(IC_ML_STATE *ml);
 ic_u64 ic_ml_total_ops(const IC_ML_STATE *ml);
 
+/* Capture complete 512-I/O windows for 256 labels with a 256-op horizon.
+ * Dropped eviction metadata doesn't consume this I/O budget.
+ * Ordinary events keep the 1/16 sampling rate at moderate pressure.
+ * At high pressure only demand I/O can earn another context window.
+ * trace_dropped counts actual FIFO overwrites, not intentional sampling. */
+#define IC_ML_TRACE_SAMPLE_START   (IC_ML_TRACE_RING_CAPACITY / 2u)
+#define IC_ML_TRACE_HIGH_WATER     (IC_ML_TRACE_RING_CAPACITY * 3u / 4u)
+#define IC_ML_TRACE_SAMPLE_PERIOD  8192u
+#define IC_ML_TRACE_SAMPLE_RUN     512u
+#define IC_ML_TRACE_CONTEXT_EVERY  2048u
+
 /* Lock-free 4096-entry per-volume trace ring buffer */
 void ic_ml_trace_push(
     IC_ML_STATE *ml,
