@@ -17,12 +17,11 @@ func TestWindowsProtectedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer token.Close()
-	var b [4]byte
-	var n uint32
-	if err := syscall.GetTokenInformation(token, syscall.TokenElevation, &b[0], 4, &n); err != nil {
+	var elevated, n uint32
+	if err := syscall.GetTokenInformation(token, syscall.TokenElevation, (*byte)(unsafe.Pointer(&elevated)), 4, &n); err != nil {
 		t.Fatal(err)
 	}
-	if b[0] == 0 {
+	if elevated == 0 {
 		t.Skip("requires an elevated Windows token")
 	}
 	root := t.TempDir()
